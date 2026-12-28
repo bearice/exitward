@@ -19,3 +19,11 @@ suricata:
   eve_path: "/var/log/suricata/eve.json"
   poll_interval_ms: 250
   max_line_bytes: 1048576
+  start_at_end: true
+
+# Optional Linux neighbor table (ARP/NDP) IP -> MAC sync for merging IPv6 SLAAC privacy addresses.
+neighbors:
+  enabled: true
+  interfaces:
+    - "lan0"
+  poll_interval_sec: 30

@@ -444,6 +444,124 @@ func runPassiveMVPGate(t *testing.T, st store.Store) {
 	}
 }
 
+func TestNoiseReductionAndNeighborSync(t *testing.T) {
+	for _, st := range openTestStores(t) {
+		t.Run(st.Driver(), func(t *testing.T) {
+			ctx := context.Background()
+			cfg := &config.ServerConfig{
+				Limits: config.LimitsConfig{
+					MaxEventsPerBatch:          500,
+					MaxDNSAnswersPerEvent:      64,
+					MaxNewBaselinesPerHostHour: 50,
+					MaxActiveReviewsPerHost:    50,
+					DNSReconcileGraceSec:       0,
+				},
+				Networks: []config.NetworkConfig{
+					{ID: "net-a", Name: "LAN", LocalCIDRs: []string{"192.0.2.0/24", "2001:db8:1::/64"}},
+				},
+				StaticHosts: []config.StaticHostConfig{
+					{ID: "ws-1", NetworkID: "net-a", DisplayName: "Workstation 1", Role: "workstation", Mode: "observe", Protected: false, AgentAutonomy: "suggest_only", MAC: "aa:bb:cc:dd:ee:01", IPs: []string{"192.0.2.50", "2001:db8:1::50"}},
+					{ID: "p2p-srv", NetworkID: "net-a", DisplayName: "P2P Node", Role: "server", Mode: "observe", Protected: true, AgentAutonomy: "suggest_only", IPs: []string{"192.0.2.13"}},
+				},
+				Agents: []config.AgentCredConfig{
+					{ID: "gw-a", NetworkID: "net-a", Name: "GW A", Role: "ingest_only", Token: "tok-a"},
+				},
+				Triage: config.TriageConfig{
+					IgnoreAlertSIDs:        []int{3300298},
+					SuppressZeroReplyRawIP: true,
+					RawIPLowRiskPorts: []config.PortRule{
+						{Proto: "udp", DstPort: 123},
+						{Proto: "icmp", DstPort: 0},
+					},
+					ExemptFlows: []config.FlowExemptRule{
+						{NetworkID: "net-a", HostID: "p2p-srv", Proto: "udp", SrcPorts: []int{4929}, Reason: "P2P UDP discovery"},
+						{NetworkID: "net-a", HostID: "p2p-srv", Proto: "tcp", DstPorts: []int{30303}, Reason: "P2P TCP peers"},
+					},
+				},
+			}
+			cor := correlator.New(st, cfg)
+			if err := cor.SeedStaticInventory(ctx); err != nil {
+				t.Fatal(err)
+			}
+
+			now := time.Now().UTC()
+			principal := &authz.AgentPrincipal{AgentID: "gw-a", NetworkID: "net-a", Name: "GW A", Role: "ingest_only"}
+			events := []protocol.TelemetryEvent{
+				// 1. Neighbor table binds rotating IPv6 privacy address to ws-1 via MAC.
+				{
+					Kind: protocol.EventKindHostBinding, EventID: "nb-1", SensorInstanceID: "s1", ObservedAt: now.Add(-1 * time.Minute),
+					HostBinding: &protocol.HostBindingObservation{IP: "2001:db8:1:0:1234:5678:9abc:def0", MAC: "AA:BB:CC:DD:EE:01", Interface: "lan0", State: "REACHABLE"},
+				},
+				// Flow from that privacy IPv6 must resolve to ws-1, not unknown-2001_...
+				{
+					Kind: protocol.EventKindL7Observation, EventID: "l7-v6", SensorInstanceID: "s1", SensorRunID: "r1", SensorFlowID: "f1", ObservedAt: now,
+					L7: &protocol.L7Observation{SrcIP: "2001:db8:1:0:1234:5678:9abc:def0", DstIP: "203.0.113.10", DstPort: 443, L4Proto: "tcp", AppProto: "tls", SNI: "privacy.example.org"},
+				},
+				// 2. Exempt P2P UDP (src_port=4929) & TCP (dst_port=30303) on p2p-srv must not create reviews or baselines.
+				{
+					Kind: protocol.EventKindFlowSummary, EventID: "p2p-udp", SensorInstanceID: "s1", SensorRunID: "r1", SensorFlowID: "f2", ObservedAt: now,
+					Flow: &protocol.FlowSummary{SrcIP: "192.0.2.13", SrcPort: 4929, DstIP: "203.0.113.20", DstPort: 40416, L4Proto: "udp", BytesOut: 200, BytesIn: 100, StartedAt: now, EndedAt: now, State: "closed"},
+				},
+				{
+					Kind: protocol.EventKindFlowSummary, EventID: "p2p-tcp", SensorInstanceID: "s1", SensorRunID: "r1", SensorFlowID: "f3", ObservedAt: now,
+					Flow: &protocol.FlowSummary{SrcIP: "192.0.2.13", SrcPort: 51111, DstIP: "203.0.113.21", DstPort: 30303, L4Proto: "tcp", BytesOut: 1200, BytesIn: 900, StartedAt: now, EndedAt: now, State: "closed"},
+				},
+				// 3. Unanswered TCP SYN-only flow (bytes_in=0, duration=0) must be suppressed.
+				{
+					Kind: protocol.EventKindFlowSummary, EventID: "syn-only", SensorInstanceID: "s1", SensorRunID: "r1", SensorFlowID: "f4", ObservedAt: now,
+					Flow: &protocol.FlowSummary{SrcIP: "192.0.2.13", SrcPort: 52222, DstIP: "203.0.113.22", DstPort: 443, L4Proto: "tcp", BytesOut: 272, BytesIn: 0, DurationSec: 0, StartedAt: now, EndedAt: now, State: "closed"},
+				},
+				// 4. Low-risk NTP udp/123 must record baseline without creating any review (even on protected host).
+				{
+					Kind: protocol.EventKindFlowSummary, EventID: "ntp-1", SensorInstanceID: "s1", SensorRunID: "r1", SensorFlowID: "f5", ObservedAt: now,
+					Flow: &protocol.FlowSummary{SrcIP: "192.0.2.13", SrcPort: 53333, DstIP: "203.0.113.23", DstPort: 123, L4Proto: "udp", BytesOut: 90, BytesIn: 90, DurationSec: 0, StartedAt: now, EndedAt: now, State: "closed"},
+				},
+				// 5. Ignored SID 3300298 and east-west indicator 192.0.2.13 must NOT create reviews; real SID 999001 MUST create review.
+				{
+					Kind: protocol.EventKindExternalSignal, EventID: "sig-ign", SensorInstanceID: "s1", SensorRunID: "r1", ObservedAt: now,
+					Signal: &protocol.ExternalSignal{Source: "suricata", SignalType: "ids_alert", SrcIP: "192.0.2.13", DstIP: "203.0.113.30", DstPort: 5223, L4Proto: "tcp", Indicator: "203.0.113.30", Severity: "critical", SignatureOrScenario: "SID:3300298 Noisy", Metadata: map[string]string{"sid": "3300298"}},
+				},
+				{
+					Kind: protocol.EventKindExternalSignal, EventID: "sig-ew", SensorInstanceID: "s1", SensorRunID: "r1", ObservedAt: now,
+					Signal: &protocol.ExternalSignal{Source: "suricata", SignalType: "ids_alert", SrcIP: "192.0.2.50", DstIP: "192.0.2.13", DstPort: 6443, L4Proto: "tcp", Indicator: "192.0.2.13", Severity: "critical", SignatureOrScenario: "SID:999002 EastWest"},
+				},
+				{
+					Kind: protocol.EventKindExternalSignal, EventID: "sig-real", SensorInstanceID: "s1", SensorRunID: "r1", ObservedAt: now,
+					Signal: &protocol.ExternalSignal{Source: "suricata", SignalType: "ids_alert", SrcIP: "192.0.2.13", DstIP: "203.0.113.99", DstPort: 443, L4Proto: "tcp", Indicator: "203.0.113.99", Severity: "critical", SignatureOrScenario: "SID:999001 Real C2", Metadata: map[string]string{"sid": "999001"}},
+				},
+			}
+			hash, _ := protocol.ComputeEventsHash(events)
+			batch := &protocol.IngestBatch{
+				SchemaVersion: protocol.SchemaVersionV1,
+				BootEpoch:     "ep-1",
+				BatchSeq:      1,
+				PayloadSHA256: hash,
+				SentAt:        now,
+				Events:        events,
+			}
+			if _, err := cor.ProcessBatch(ctx, principal, batch); err != nil {
+				t.Fatalf("ProcessBatch: %v", err)
+			}
+
+			// Verify ws-1 got the privacy.example.org baseline (not an unknown host).
+			wsBases, err := st.ListBaselines(ctx, store.BaselineQuery{NetworkIDs: []string{"net-a"}, HostID: "ws-1", Limit: 10})
+			if err != nil || len(wsBases) != 1 || wsBases[0].Target != "privacy.example.org" {
+				t.Fatalf("expected privacy.example.org attributed to ws-1, got %+v err=%v", wsBases, err)
+			}
+			// Verify p2p-srv has only the NTP baseline (P2P and SYN-only skipped).
+			p2pBases, err := st.ListBaselines(ctx, store.BaselineQuery{NetworkIDs: []string{"net-a"}, HostID: "p2p-srv", Limit: 10})
+			if err != nil || len(p2pBases) != 1 || p2pBases[0].Target != "203.0.113.23" {
+				t.Fatalf("expected only NTP baseline on p2p-srv, got %+v err=%v", p2pBases, err)
+			}
+			// Verify ONLY the real C2 SID 999001 raised a review!
+			revs, err := st.ListReviewItems(ctx, store.ReviewQuery{NetworkIDs: []string{"net-a"}, Limit: 20})
+			if err != nil || len(revs) != 1 || revs[0].Target != "203.0.113.99" {
+				t.Fatalf("expected exactly 1 review (203.0.113.99), got %+v err=%v", revs, err)
+			}
+		})
+	}
+}
+
 func postIngest(t *testing.T, url, token string, batch *protocol.IngestBatch, wantStatus int) protocol.IngestResponse {
 	t.Helper()
 	raw := postIngestRaw(t, url, token, batch, wantStatus)

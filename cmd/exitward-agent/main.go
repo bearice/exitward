@@ -20,13 +20,14 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/bearice/exitward/internal/adapters/neigh"
 	"github.com/bearice/exitward/internal/adapters/suricata"
 	"github.com/bearice/exitward/internal/config"
 	"github.com/bearice/exitward/internal/protocol"
 	"github.com/bearice/exitward/internal/spool"
 )
 
-const agentVersion = "0.1.0"
+const agentVersion = "0.1.1"
 
 var errPermanentReject = errors.New("permanent server rejection")
 
@@ -67,6 +68,22 @@ func main() {
 			logger.Error("init suricata follower failed", "err", err)
 			os.Exit(1)
 		}
+		follower.SetStartAtEnd(cfg.Suricata.StartAtEnd)
+	}
+
+	var neighWatcher *neigh.Watcher
+	if cfg.Neighbors.Enabled {
+		neighWatcher, err = neigh.NewWatcher(
+			cfg.Neighbors.IPBinary,
+			cfg.Neighbors.Interfaces,
+			cfg.LocalCIDRs,
+			cfg.SensorInstanceID,
+			cfg.CapturePoint,
+		)
+		if err != nil {
+			logger.Error("init neighbor watcher failed", "err", err)
+			os.Exit(1)
+		}
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -88,8 +105,11 @@ func main() {
 		pollTicker := time.NewTicker(time.Duration(cfg.Suricata.PollIntervalMs) * time.Millisecond)
 		defer pollTicker.Stop()
 		hbInterval := time.Duration(cfg.Spool.HeartbeatIntervalSec) * time.Second
+		neighInterval := time.Duration(cfg.Neighbors.PollIntervalSec) * time.Second
 		lastHeartbeat := time.Time{}
+		lastNeighPoll := time.Time{}
 		lastReadErr := ""
+		lastNeighErr := ""
 
 		for {
 			select {
@@ -98,23 +118,39 @@ func main() {
 			case <-pollTicker.C:
 				var events []protocol.TelemetryEvent
 				var nextCur *suricata.Cursor
-				if follower != nil {
-					evs, cur, err := follower.ReadBatch(cfg.Spool.MaxBatchEvents, cfg.Spool.MaxBatchBytes)
-					if err != nil {
-						lastReadErr = err.Error()
-						logger.Warn("read suricata eve batch failed", "err", err)
+				if neighWatcher != nil && time.Since(lastNeighPoll) >= neighInterval {
+					pollCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+					nevs, nerr := neighWatcher.Poll(pollCtx)
+					cancel()
+					lastNeighPoll = time.Now()
+					if nerr != nil {
+						lastNeighErr = nerr.Error()
+						logger.Warn("poll neighbor table failed", "err", nerr)
 					} else {
-						lastReadErr = ""
-						events = evs
-						if cur != follower.Cursor() {
-							c := cur
-							nextCur = &c
+						lastNeighErr = ""
+						events = append(events, nevs...)
+					}
+				}
+				if follower != nil {
+					remaining := cfg.Spool.MaxBatchEvents - len(events)
+					if remaining > 0 {
+						evs, cur, err := follower.ReadBatch(remaining, cfg.Spool.MaxBatchBytes)
+						if err != nil {
+							lastReadErr = err.Error()
+							logger.Warn("read suricata eve batch failed", "err", err)
+						} else {
+							lastReadErr = ""
+							events = append(events, evs...)
+							if cur != follower.Cursor() {
+								c := cur
+								nextCur = &c
+							}
 						}
 					}
 				}
 				needHB := time.Since(lastHeartbeat) >= hbInterval
-				if len(events) > 0 || needHB {
-					health := buildHealth(sp, follower, lastReadErr)
+				if len(events) > 0 || needHB || nextCur != nil {
+					health := buildHealth(sp, follower, lastReadErr, neighWatcher, lastNeighErr)
 					if _, err := sp.Append(events, health, nextCur); err != nil {
 						logger.Error("append spool failed", "err", err)
 					} else {
@@ -183,7 +219,7 @@ func main() {
 	logger.Info("exitward-agent stopped")
 }
 
-func buildHealth(sp *spool.Spool, f *suricata.Follower, lastErr string) *protocol.AgentHealth {
+func buildHealth(sp *spool.Spool, f *suricata.Follower, lastErr string, nw *neigh.Watcher, neighErr string) *protocol.AgentHealth {
 	h := &protocol.AgentHealth{
 		AgentVersion:   agentVersion,
 		SpoolBytes:     sp.TotalBytes(),
@@ -200,12 +236,24 @@ func buildHealth(sp *spool.Spool, f *suricata.Follower, lastErr string) *protoco
 		}
 		h.ParseErrors = f.ParseErrors()
 		h.CaptureDrops = f.CaptureDrops()
-		h.AdapterStatuses = []protocol.Adapter{{
+		h.AdapterStatuses = append(h.AdapterStatuses, protocol.Adapter{
 			Name:       "suricata_eve",
 			Status:     status,
 			LastError:  lastErr,
 			EventsRead: f.EventsRead(),
-		}}
+		})
+	}
+	if nw != nil {
+		status := "ok"
+		if neighErr != "" {
+			status = "error"
+		}
+		h.AdapterStatuses = append(h.AdapterStatuses, protocol.Adapter{
+			Name:       "neighbors",
+			Status:     status,
+			LastError:  neighErr,
+			EventsRead: nw.EventsRead(),
+		})
 	}
 	return h
 }

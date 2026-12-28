@@ -23,6 +23,36 @@ type ServerConfig struct {
 	APITokens      []APITokenConfig    `yaml:"api_tokens"`
 	Notifications  NotificationsConfig `yaml:"notifications"`
 	LLM            LLMConfig           `yaml:"llm"`
+	Triage         TriageConfig        `yaml:"triage"`
+}
+
+type TriageConfig struct {
+	IgnoreAlertSIDs        []int            `yaml:"ignore_alert_sids"`
+	SuppressZeroReplyRawIP bool             `yaml:"suppress_zero_reply_raw_ip"`
+	RawIPLowRiskPorts      []PortRule       `yaml:"raw_ip_low_risk_ports"`
+	ExemptFlows            []FlowExemptRule `yaml:"exempt_flows"`
+}
+
+type PortRule struct {
+	Proto   string `yaml:"proto"`    // "tcp" | "udp" | "icmp" | "icmpv6" | "any"
+	DstPort int    `yaml:"dst_port"` // exact destination port (0 for icmp/icmpv6)
+}
+
+type FlowExemptRule struct {
+	NetworkID    string `yaml:"network_id"`
+	HostID       string `yaml:"host_id"`       // optional; empty matches any host in network_id
+	Proto        string `yaml:"proto"`         // "tcp" | "udp" | "icmp" | "icmpv6" | "any"
+	SrcPorts     []int  `yaml:"src_ports"`     // optional; if non-empty, flow src_port must match
+	DstPorts     []int  `yaml:"dst_ports"`     // optional; if non-empty, flow dst_port must match
+	SkipBaseline *bool  `yaml:"skip_baseline"` // nil defaults to true (prevents P2P cardinality overflow)
+	Reason       string `yaml:"reason"`
+}
+
+func (r FlowExemptRule) ShouldSkipBaseline() bool {
+	if r.SkipBaseline == nil {
+		return true
+	}
+	return *r.SkipBaseline
 }
 
 type DatabaseConfig struct {
@@ -134,14 +164,22 @@ type LLMConfig struct {
 }
 
 type AgentConfig struct {
-	ServerURL        string         `yaml:"server_url"`
-	Token            string         `yaml:"token"`
-	TokenEnv         string         `yaml:"token_env"`
-	SensorInstanceID string         `yaml:"sensor_instance_id"`
-	CapturePoint     string         `yaml:"capture_point"`
-	LocalCIDRs       []string       `yaml:"local_cidrs"`
-	Spool            SpoolConfig    `yaml:"spool"`
-	Suricata         SuricataConfig `yaml:"suricata"`
+	ServerURL        string             `yaml:"server_url"`
+	Token            string             `yaml:"token"`
+	TokenEnv         string             `yaml:"token_env"`
+	SensorInstanceID string             `yaml:"sensor_instance_id"`
+	CapturePoint     string             `yaml:"capture_point"`
+	LocalCIDRs       []string           `yaml:"local_cidrs"`
+	Spool            SpoolConfig        `yaml:"spool"`
+	Suricata         SuricataConfig     `yaml:"suricata"`
+	Neighbors        NeighborSyncConfig `yaml:"neighbors"`
+}
+
+type NeighborSyncConfig struct {
+	Enabled         bool     `yaml:"enabled"`
+	Interfaces      []string `yaml:"interfaces"`
+	PollIntervalSec int      `yaml:"poll_interval_sec"`
+	IPBinary        string   `yaml:"ip_binary"`
 }
 
 type SpoolConfig struct {
@@ -158,6 +196,7 @@ type SuricataConfig struct {
 	EvePath        string `yaml:"eve_path"`
 	PollIntervalMs int    `yaml:"poll_interval_ms"`
 	MaxLineBytes   int    `yaml:"max_line_bytes"`
+	StartAtEnd     bool   `yaml:"start_at_end"`
 }
 
 func LoadServerConfig(path string) (*ServerConfig, error) {
@@ -304,6 +343,26 @@ func (c *ServerConfig) Validate() error {
 			}
 		}
 	}
+	for i, pr := range c.Triage.RawIPLowRiskPorts {
+		if pr.DstPort < 0 || pr.DstPort > 65535 {
+			return fmt.Errorf("triage.raw_ip_low_risk_ports[%d] invalid dst_port %d", i, pr.DstPort)
+		}
+	}
+	for i, ef := range c.Triage.ExemptFlows {
+		if len(ef.SrcPorts) == 0 && len(ef.DstPorts) == 0 && strings.TrimSpace(ef.Proto) == "" {
+			return fmt.Errorf("triage.exempt_flows[%d] must specify proto, src_ports, or dst_ports", i)
+		}
+		for _, p := range ef.SrcPorts {
+			if p < 0 || p > 65535 {
+				return fmt.Errorf("triage.exempt_flows[%d] invalid src_port %d", i, p)
+			}
+		}
+		for _, p := range ef.DstPorts {
+			if p < 0 || p > 65535 {
+				return fmt.Errorf("triage.exempt_flows[%d] invalid dst_port %d", i, p)
+			}
+		}
+	}
 	return nil
 }
 
@@ -353,6 +412,12 @@ func (c *AgentConfig) ApplyDefaults() {
 	}
 	if c.Suricata.MaxLineBytes <= 0 {
 		c.Suricata.MaxLineBytes = 1 << 20
+	}
+	if c.Neighbors.PollIntervalSec <= 0 {
+		c.Neighbors.PollIntervalSec = 30
+	}
+	if c.Neighbors.IPBinary == "" {
+		c.Neighbors.IPBinary = "ip"
 	}
 }
 

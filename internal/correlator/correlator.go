@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/netip"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -35,6 +37,8 @@ type Engine struct {
 	store        store.Store
 	cfg          *config.ServerConfig
 	networkCIDRs map[string][]netip.Prefix
+	macToHost    map[string]map[string]string // network_id -> lowercase MAC -> host_id
+	ignoreSIDs   map[int]struct{}
 
 	mu         sync.Mutex
 	pendingRaw []pendingRawFlow
@@ -49,10 +53,25 @@ func New(st store.Store, cfg *config.ServerConfig) *Engine {
 			}
 		}
 	}
+	macMap := make(map[string]map[string]string)
+	for _, sh := range cfg.StaticHosts {
+		if m, ok := normalizeMAC(sh.MAC); ok {
+			if macMap[sh.NetworkID] == nil {
+				macMap[sh.NetworkID] = make(map[string]string)
+			}
+			macMap[sh.NetworkID][m] = sh.ID
+		}
+	}
+	ignoreSIDs := make(map[int]struct{}, len(cfg.Triage.IgnoreAlertSIDs))
+	for _, sid := range cfg.Triage.IgnoreAlertSIDs {
+		ignoreSIDs[sid] = struct{}{}
+	}
 	return &Engine{
 		store:        st,
 		cfg:          cfg,
 		networkCIDRs: cidrs,
+		macToHost:    macMap,
+		ignoreSIDs:   ignoreSIDs,
 	}
 }
 
@@ -163,6 +182,35 @@ func (e *Engine) processEvent(ctx context.Context, agent *authz.AgentPrincipal, 
 	}
 
 	switch ev.Kind {
+	case protocol.EventKindHostBinding:
+		if ev.HostBinding == nil {
+			return nil
+		}
+		addr, ok := domain.CanonicalIP(ev.HostBinding.IP)
+		if !ok {
+			return nil
+		}
+		mac, ok := normalizeMAC(ev.HostBinding.MAC)
+		if !ok {
+			return nil
+		}
+		hostID := e.macToHost[agent.NetworkID][mac]
+		if hostID == "" {
+			return nil
+		}
+		err := e.store.BindHostAddress(ctx, store.AddressBinding{
+			NetworkID: agent.NetworkID,
+			IP:        addr.String(),
+			HostID:    hostID,
+			MAC:       mac,
+			Source:    "observed",
+			ValidFrom: obsAt,
+		})
+		if err != nil && !errors.Is(err, store.ErrOverlapBinding) {
+			return err
+		}
+		return nil
+
 	case protocol.EventKindDNSObservation:
 		if ev.DNS == nil {
 			return nil
@@ -225,7 +273,7 @@ func (e *Engine) processEvent(ctx context.Context, agent *authz.AgentPrincipal, 
 				return err
 			}
 		}
-		return e.recordObservation(ctx, host, "domain", qname, "udp", 53, "dns", 0, 0, 0, obsAt, false, nil)
+		return e.recordObservation(ctx, host, "domain", qname, "udp", 53, "dns", 0, 0, 0, obsAt, false, false, nil)
 
 	case protocol.EventKindL7Observation:
 		if ev.L7 == nil {
@@ -239,6 +287,22 @@ func (e *Engine) processEvent(ctx context.Context, agent *authz.AgentPrincipal, 
 		host, err := e.resolveOrRegisterHost(ctx, agent.NetworkID, srcAddr.String(), obsAt)
 		if err != nil {
 			return err
+		}
+		if exempt, skipBase := e.matchExemptFlow(agent.NetworkID, host.ID, ev.L7.L4Proto, ev.L7.SrcPort, ev.L7.DstPort); exempt {
+			if skipBase {
+				return nil
+			}
+			// Record baseline only without raising anomaly reviews.
+			rawName := ev.L7.SNI
+			sigSrc := ev.L7.AppProto + "_sni"
+			if ev.L7.AppProto == "http" {
+				rawName = ev.L7.HTTPHost
+				sigSrc = "http_host"
+			}
+			if norm, err := domain.Normalize(rawName); err == nil {
+				return e.recordObservation(ctx, host, "domain", norm, ev.L7.L4Proto, ev.L7.DstPort, sigSrc, 0, 0, 0, obsAt, false, true, nil)
+			}
+			return nil
 		}
 
 		rawName := ev.L7.SNI
@@ -303,14 +367,14 @@ func (e *Engine) processEvent(ctx context.Context, agent *authz.AgentPrincipal, 
 		}
 
 		if len(reasons) > 0 {
-			return e.recordObservation(ctx, host, targetType, target, ev.L7.L4Proto, ev.L7.DstPort, sigSrc, 0, 0, 0, obsAt, true, &anomalyTrigger{
+			return e.recordObservation(ctx, host, targetType, target, ev.L7.L4Proto, ev.L7.DstPort, sigSrc, 0, 0, 0, obsAt, true, false, &anomalyTrigger{
 				reasons:  reasons,
 				risk:     risk,
 				severity: "high",
 				evidence: map[string]any{"dst_ip": dstAddr.String(), "app_proto": ev.L7.AppProto, "ja4": ev.L7.JA4},
 			})
 		}
-		return e.recordObservation(ctx, host, targetType, target, ev.L7.L4Proto, ev.L7.DstPort, sigSrc, 0, 0, 0, obsAt, false, nil)
+		return e.recordObservation(ctx, host, targetType, target, ev.L7.L4Proto, ev.L7.DstPort, sigSrc, 0, 0, 0, obsAt, false, false, nil)
 
 	case protocol.EventKindFlowSummary:
 		if ev.Flow == nil {
@@ -328,6 +392,13 @@ func (e *Engine) processEvent(ctx context.Context, agent *authz.AgentPrincipal, 
 		host, err := e.resolveOrRegisterHost(ctx, agent.NetworkID, srcAddr.String(), flowStart)
 		if err != nil {
 			return err
+		}
+
+		if exempt, skipBase := e.matchExemptFlow(agent.NetworkID, host.ID, ev.Flow.L4Proto, ev.Flow.SrcPort, ev.Flow.DstPort); exempt {
+			if skipBase {
+				return nil
+			}
+			return e.recordObservation(ctx, host, "raw_ip", dstAddr.String(), ev.Flow.L4Proto, ev.Flow.DstPort, "exempt_flow", ev.Flow.BytesOut, ev.Flow.BytesIn, ev.Flow.DurationSec, flowStart, false, true, nil)
 		}
 
 		dnsRecs, err := e.store.LookupRecentDNS(ctx, agent.NetworkID, host.ID, dstAddr.String(), flowStart, 2*time.Hour)
@@ -372,11 +443,11 @@ func (e *Engine) processEvent(ctx context.Context, agent *authz.AgentPrincipal, 
 		// Rank direct L7 evidence (existing SNI/HTTP Host on the flow) ahead of DNS.
 		if flowRes.ExistingDomain != "" {
 			if norm, err := domain.Normalize(flowRes.ExistingDomain); err == nil {
-				return e.recordObservation(ctx, host, "domain", norm, ev.Flow.L4Proto, ev.Flow.DstPort, "l7,flow", flowRes.DeltaBytesOut, flowRes.DeltaBytesIn, ev.Flow.DurationSec, flowStart, false, nil)
+				return e.recordObservation(ctx, host, "domain", norm, ev.Flow.L4Proto, ev.Flow.DstPort, "l7,flow", flowRes.DeltaBytesOut, flowRes.DeltaBytesIn, ev.Flow.DurationSec, flowStart, false, false, nil)
 			}
 		}
 		if matchedDomain != "" {
-			return e.recordObservation(ctx, host, "domain", matchedDomain, ev.Flow.L4Proto, ev.Flow.DstPort, "dns,flow", flowRes.DeltaBytesOut, flowRes.DeltaBytesIn, ev.Flow.DurationSec, flowStart, false, nil)
+			return e.recordObservation(ctx, host, "domain", matchedDomain, ev.Flow.L4Proto, ev.Flow.DstPort, "dns,flow", flowRes.DeltaBytesOut, flowRes.DeltaBytesIn, ev.Flow.DurationSec, flowStart, false, false, nil)
 		}
 
 		grace := time.Duration(e.cfg.Limits.DNSReconcileGraceSec) * time.Second
@@ -408,6 +479,15 @@ func (e *Engine) processEvent(ctx context.Context, agent *authz.AgentPrincipal, 
 		if ev.Signal == nil {
 			return nil
 		}
+		// Defense-in-depth: skip east-west or non-public/multicast indicators for egress triage.
+		if indAddr, ok := domain.CanonicalIP(ev.Signal.Indicator); ok {
+			if !domain.IsPublicIP(indAddr) {
+				return nil
+			}
+			if prefixes := e.networkCIDRs[agent.NetworkID]; len(prefixes) > 0 && domain.InAnyPrefix(indAddr, prefixes) {
+				return nil
+			}
+		}
 		host := e.resolveSignalHost(ctx, agent.NetworkID, ev.Signal.SrcIP, ev.Signal.DstIP, obsAt)
 		hostID := ""
 		if host != nil {
@@ -437,11 +517,21 @@ func (e *Engine) processEvent(ctx context.Context, agent *authz.AgentPrincipal, 
 		if !inserted || host == nil || ev.Signal.Indicator == "" {
 			return nil
 		}
-		risk := 70
-		if ev.Signal.Severity == "critical" {
-			risk = 95
-		} else if ev.Signal.Severity == "high" {
-			risk = 85
+		if sid, ok := extractSignalSID(ev.Signal); ok {
+			if _, ignored := e.ignoreSIDs[sid]; ignored {
+				return nil
+			}
+		}
+		risk := 50
+		switch strings.ToLower(ev.Signal.Severity) {
+		case "critical":
+			risk = 90
+		case "high":
+			risk = 80
+		case "medium":
+			risk = 50
+		case "info":
+			risk = 25
 		}
 		targetType := "raw_ip"
 		target := ev.Signal.Indicator
@@ -520,7 +610,7 @@ func (e *Engine) ReconcilePending(ctx context.Context, now time.Time) error {
 			if err := e.store.UpdateFlowMatchedDomain(ctx, p.networkID, p.agentID, p.sensorInstanceID, p.sensorRunID, p.sensorFlowID, dom); err != nil && firstErr == nil {
 				firstErr = err
 			}
-			if err := e.recordObservation(ctx, p.host, "domain", dom, p.flow.L4Proto, p.flow.DstPort, "dns,flow", p.deltaBytesOut, p.deltaBytesIn, p.flow.DurationSec, p.flowStartAt, false, nil); err != nil && firstErr == nil {
+			if err := e.recordObservation(ctx, p.host, "domain", dom, p.flow.L4Proto, p.flow.DstPort, "dns,flow", p.deltaBytesOut, p.deltaBytesIn, p.flow.DurationSec, p.flowStartAt, false, false, nil); err != nil && firstErr == nil {
 				firstErr = err
 			}
 			continue
@@ -537,13 +627,23 @@ func (e *Engine) finalizeRawIPFlow(ctx context.Context, host *store.HostRecord, 
 	if !ok {
 		return nil
 	}
+	if e.cfg.Triage.SuppressZeroReplyRawIP && strings.EqualFold(fl.L4Proto, "tcp") && fl.BytesIn == 0 && fl.DurationSec == 0 {
+		// Unanswered TCP SYN/RST probes never complete a TLS handshake and cannot have SNI;
+		// skip turning dead retries into high-risk raw_ip reviews.
+		return nil
+	}
+	if e.isLowRiskRawIPPort(fl.L4Proto, fl.DstPort) {
+		// Infrastructure protocols like NTP (udp/123) or ICMP ping are recorded in baselines
+		// without escalating to raw_ip or first_seen alerts.
+		return e.recordObservation(ctx, host, "raw_ip", dstAddr.String(), fl.L4Proto, fl.DstPort, "flow_only", deltaOut, deltaIn, fl.DurationSec, flowStart, false, true, nil)
+	}
 	risk := 75
 	sev := "high"
 	if host.Protected || host.Role == "server" || host.Role == "infra" || host.Role == "iot" {
 		risk = 90
 		sev = "critical"
 	}
-	return e.recordObservation(ctx, host, "raw_ip", dstAddr.String(), fl.L4Proto, fl.DstPort, "flow_only", deltaOut, deltaIn, fl.DurationSec, flowStart, true, &anomalyTrigger{
+	return e.recordObservation(ctx, host, "raw_ip", dstAddr.String(), fl.L4Proto, fl.DstPort, "flow_only", deltaOut, deltaIn, fl.DurationSec, flowStart, true, false, &anomalyTrigger{
 		reasons:  []string{"raw_ip"},
 		risk:     risk,
 		severity: sev,
@@ -552,9 +652,93 @@ func (e *Engine) finalizeRawIPFlow(ctx context.Context, host *store.HostRecord, 
 			"dst_port":     fl.DstPort,
 			"l4_proto":     fl.L4Proto,
 			"bytes_out":    fl.BytesOut,
+			"bytes_in":     fl.BytesIn,
 			"duration_sec": fl.DurationSec,
 		},
 	})
+}
+
+func (e *Engine) matchExemptFlow(networkID, hostID, proto string, srcPort, dstPort int) (bool, bool) {
+	proto = strings.ToLower(strings.TrimSpace(proto))
+	for _, r := range e.cfg.Triage.ExemptFlows {
+		if r.NetworkID != "" && r.NetworkID != networkID {
+			continue
+		}
+		if r.HostID != "" && r.HostID != hostID {
+			continue
+		}
+		rp := strings.ToLower(strings.TrimSpace(r.Proto))
+		if rp != "" && rp != "any" && rp != proto {
+			continue
+		}
+		if len(r.SrcPorts) > 0 && !intSliceContains(r.SrcPorts, srcPort) {
+			continue
+		}
+		if len(r.DstPorts) > 0 && !intSliceContains(r.DstPorts, dstPort) {
+			continue
+		}
+		return true, r.ShouldSkipBaseline()
+	}
+	return false, false
+}
+
+func (e *Engine) isLowRiskRawIPPort(proto string, dstPort int) bool {
+	proto = strings.ToLower(strings.TrimSpace(proto))
+	for _, r := range e.cfg.Triage.RawIPLowRiskPorts {
+		rp := strings.ToLower(strings.TrimSpace(r.Proto))
+		if rp != "" && rp != "any" && rp != proto {
+			continue
+		}
+		if r.DstPort == dstPort {
+			return true
+		}
+	}
+	return false
+}
+
+func intSliceContains(list []int, target int) bool {
+	for _, v := range list {
+		if v == target {
+			return true
+		}
+	}
+	return false
+}
+
+func normalizeMAC(raw string) (string, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", false
+	}
+	hw, err := net.ParseMAC(s)
+	if err != nil {
+		return "", false
+	}
+	return strings.ToLower(hw.String()), true
+}
+
+func extractSignalSID(sig *protocol.ExternalSignal) (int, bool) {
+	if sig == nil {
+		return 0, false
+	}
+	if sig.Metadata != nil {
+		if raw := strings.TrimSpace(sig.Metadata["sid"]); raw != "" {
+			if v, err := strconv.Atoi(raw); err == nil {
+				return v, true
+			}
+		}
+	}
+	s := strings.TrimSpace(sig.SignatureOrScenario)
+	if strings.HasPrefix(s, "SID:") {
+		rest := strings.TrimPrefix(s, "SID:")
+		fields := strings.Fields(rest)
+		if len(fields) > 0 {
+			if v, err := strconv.Atoi(fields[0]); err == nil {
+				return v, true
+			}
+		}
+	}
+	return 0, false
 }
 
 type anomalyTrigger struct {
@@ -564,7 +748,7 @@ type anomalyTrigger struct {
 	evidence map[string]any
 }
 
-func (e *Engine) recordObservation(ctx context.Context, host *store.HostRecord, targetType, target, proto string, port int, signalSource string, bytesOut, bytesIn int64, durSec int, obsAt time.Time, forceReview bool, trig *anomalyTrigger) error {
+func (e *Engine) recordObservation(ctx context.Context, host *store.HostRecord, targetType, target, proto string, port int, signalSource string, bytesOut, bytesIn int64, durSec int, obsAt time.Time, forceReview, suppressReview bool, trig *anomalyTrigger) error {
 	if proto == "" {
 		proto = "tcp"
 	}
@@ -613,6 +797,9 @@ func (e *Engine) recordObservation(ctx context.Context, host *store.HostRecord, 
 		return err
 	}
 
+	if suppressReview {
+		return nil
+	}
 	if forceReview && trig != nil {
 		return e.raiseReviewAndAlert(ctx, host, targetType, target, proto, port, trig, obsAt)
 	}

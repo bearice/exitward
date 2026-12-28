@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/netip"
 	"os"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -31,6 +32,7 @@ type Follower struct {
 	capturePoint     string
 	localPrefixes    []netip.Prefix
 	maxLineBytes     int
+	startAtEnd       bool
 
 	cursor       Cursor
 	parseErrors  int64
@@ -61,6 +63,7 @@ func NewFollower(path, sensorInstanceID, sensorRunID, capturePoint string, local
 	}, nil
 }
 
+func (f *Follower) SetStartAtEnd(v bool)  { f.startAtEnd = v }
 func (f *Follower) Cursor() Cursor        { return f.cursor }
 func (f *Follower) CommitCursor(c Cursor) { f.cursor = c }
 func (f *Follower) ParseErrors() int64    { return f.parseErrors }
@@ -97,6 +100,10 @@ func (f *Follower) ReadBatch(maxEvents int, maxBatchBytes int64) ([]protocol.Tel
 		cur.Offset = 0
 	} else if cur.Inode == 0 {
 		cur.Inode = ino
+		if f.startAtEnd && cur.Offset == 0 {
+			cur.Offset = st.Size()
+			return nil, cur, nil
+		}
 	}
 	if st.Size() < cur.Offset {
 		// copytruncate detected.
@@ -521,22 +528,34 @@ func ParseEveLine(line []byte, sensorInstanceID, sensorRunID, capturePoint strin
 		if !srcOK || !dstOK {
 			return protocol.TelemetryEvent{}, false, nil
 		}
+		// Only emit egress/external alerts: skip purely internal east-west traffic
+		// and non-public/multicast/link-local targets.
+		srcLocal := len(localPrefixes) > 0 && domain.InAnyPrefix(srcAddr, localPrefixes)
+		dstLocal := len(localPrefixes) > 0 && domain.InAnyPrefix(dstAddr, localPrefixes)
+		if len(localPrefixes) > 0 && srcLocal && dstLocal {
+			return protocol.TelemetryEvent{}, false, nil
+		}
+		indicatorAddr := dstAddr
+		if len(localPrefixes) > 0 {
+			if dstLocal && !srcLocal {
+				indicatorAddr = srcAddr
+			}
+		} else if !domain.IsPublicIP(dstAddr) && domain.IsPublicIP(srcAddr) {
+			indicatorAddr = srcAddr
+		}
+		if !domain.IsPublicIP(indicatorAddr) {
+			return protocol.TelemetryEvent{}, false, nil
+		}
 		sev := "medium"
 		switch raw.Alert.Severity {
 		case 1:
 			sev = "critical"
 		case 2:
 			sev = "high"
-		default:
+		case 3:
 			sev = "medium"
-		}
-		indicator := dstAddr.String()
-		if len(localPrefixes) > 0 {
-			if domain.InAnyPrefix(dstAddr, localPrefixes) && !domain.InAnyPrefix(srcAddr, localPrefixes) {
-				indicator = srcAddr.String()
-			}
-		} else if !domain.IsPublicIP(dstAddr) && domain.IsPublicIP(srcAddr) {
-			indicator = srcAddr.String()
+		default:
+			sev = "info"
 		}
 		base.Kind = protocol.EventKindExternalSignal
 		base.Signal = &protocol.ExternalSignal{
@@ -546,11 +565,14 @@ func ParseEveLine(line []byte, sensorInstanceID, sensorRunID, capturePoint strin
 			DstIP:               dstAddr.String(),
 			DstPort:             raw.DestPort,
 			L4Proto:             proto,
-			Indicator:           indicator,
+			Indicator:           indicatorAddr.String(),
 			Severity:            sev,
 			SignatureOrScenario: fmt.Sprintf("SID:%d %s", raw.Alert.SignatureID, raw.Alert.Signature),
 			Category:            raw.Alert.Category,
 			Action:              raw.Alert.Action,
+			Metadata: map[string]string{
+				"sid": strconv.FormatInt(raw.Alert.SignatureID, 10),
+			},
 		}
 		return base, true, nil
 

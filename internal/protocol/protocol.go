@@ -19,6 +19,7 @@ const (
 	EventKindFlowSummary    EventKind = "flow_summary"
 	EventKindExternalSignal EventKind = "external_signal"
 	EventKindSensorStats    EventKind = "sensor_stats"
+	EventKindHostBinding    EventKind = "host_binding"
 )
 
 // IngestBatch is the versioned, replay-safe transport envelope sent by exitward-agent.
@@ -54,18 +55,26 @@ type Adapter struct {
 }
 
 type TelemetryEvent struct {
-	Kind             EventKind       `json:"kind"`
-	EventID          string          `json:"event_id"`
-	SensorInstanceID string          `json:"sensor_instance_id"`
-	SensorRunID      string          `json:"sensor_run_id,omitempty"`
-	SensorFlowID     string          `json:"sensor_flow_id,omitempty"` // lossless decimal/hex string
-	CapturePoint     string          `json:"capture_point,omitempty"`
-	ObservedAt       time.Time       `json:"observed_at"`
-	DNS              *DNSObservation `json:"dns,omitempty"`
-	L7               *L7Observation  `json:"l7,omitempty"`
-	Flow             *FlowSummary    `json:"flow,omitempty"`
-	Signal           *ExternalSignal `json:"signal,omitempty"`
-	Stats            *SensorStats    `json:"stats,omitempty"`
+	Kind             EventKind               `json:"kind"`
+	EventID          string                  `json:"event_id"`
+	SensorInstanceID string                  `json:"sensor_instance_id"`
+	SensorRunID      string                  `json:"sensor_run_id,omitempty"`
+	SensorFlowID     string                  `json:"sensor_flow_id,omitempty"` // lossless decimal/hex string
+	CapturePoint     string                  `json:"capture_point,omitempty"`
+	ObservedAt       time.Time               `json:"observed_at"`
+	DNS              *DNSObservation         `json:"dns,omitempty"`
+	L7               *L7Observation          `json:"l7,omitempty"`
+	Flow             *FlowSummary            `json:"flow,omitempty"`
+	Signal           *ExternalSignal         `json:"signal,omitempty"`
+	Stats            *SensorStats            `json:"stats,omitempty"`
+	HostBinding      *HostBindingObservation `json:"host_binding,omitempty"`
+}
+
+type HostBindingObservation struct {
+	IP        string `json:"ip"`
+	MAC       string `json:"mac"`
+	Interface string `json:"interface,omitempty"`
+	State     string `json:"state,omitempty"`
 }
 
 type DNSObservation struct {
@@ -189,6 +198,10 @@ func (b *IngestBatch) Validate(maxEvents, maxDNSAnswers int) error {
 				return fmt.Errorf("event[%d] invalid flow fields", i)
 			}
 		case EventKindExternalSignal, EventKindSensorStats:
+		case EventKindHostBinding:
+			if ev.HostBinding == nil || ev.HostBinding.IP == "" || ev.HostBinding.MAC == "" {
+				return fmt.Errorf("event[%d] invalid host_binding fields", i)
+			}
 		default:
 			return fmt.Errorf("event[%d] unsupported kind %q", i, ev.Kind)
 		}

@@ -88,3 +88,48 @@ func TestFollowerHandlesPartialLinesRotationAndCopytruncate(t *testing.T) {
 		t.Fatalf("expected Suricata 8 DNS v3 parse, got %+v", evs)
 	}
 }
+
+func TestFollowerStartAtEndAndAlertEgressFiltering(t *testing.T) {
+	dir := t.TempDir()
+	evePath := filepath.Join(dir, "eve.json")
+
+	oldLine := `{"timestamp":"2026-12-28T09:00:00.000000+0000","flow_id":1,"event_type":"tls","src_ip":"192.0.2.10","src_port":50000,"dest_ip":"198.51.100.10","dest_port":443,"proto":"TCP","tls":{"sni":"old.example.org"}}` + "\n"
+	if err := os.WriteFile(evePath, []byte(oldLine), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	f, err := NewFollower(evePath, "sensor-a", "run-1", "lan-pre-nat", []string{"192.0.2.0/24"}, 1<<20, Cursor{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.SetStartAtEnd(true)
+
+	// First read must skip oldLine and seek to EOF.
+	evs, cur, err := f.ReadBatch(10, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(evs) != 0 || cur.Offset != int64(len(oldLine)) {
+		t.Fatalf("expected start_at_end seek to %d with 0 events, got offset=%d events=%d", len(oldLine), cur.Offset, len(evs))
+	}
+	f.CommitCursor(cur)
+
+	// Append east-west alert (dropped), multicast alert (dropped), and external alert (kept with SID metadata).
+	eastWestAlert := `{"timestamp":"2026-12-28T10:01:00.000000+0000","flow_id":2,"event_type":"alert","src_ip":"192.0.2.1","src_port":40000,"dest_ip":"192.0.2.10","dest_port":8440,"proto":"TCP","alert":{"signature_id":3300303,"signature":"Internal HTTP","category":"Policy","severity":1}}` + "\n"
+	mcastAlert := `{"timestamp":"2026-12-28T10:01:01.000000+0000","flow_id":3,"event_type":"alert","src_ip":"192.0.2.10","src_port":5353,"dest_ip":"224.0.0.251","dest_port":5353,"proto":"UDP","alert":{"signature_id":3300153,"signature":"mDNS","category":"Policy","severity":2}}` + "\n"
+	extAlert := `{"timestamp":"2026-12-28T10:01:02.000000+0000","flow_id":4,"event_type":"alert","src_ip":"192.0.2.10","src_port":51000,"dest_ip":"203.0.113.50","dest_port":443,"proto":"TCP","alert":{"signature_id":900123,"signature":"Test C2","category":"Malware","severity":1}}` + "\n"
+	fh, err := os.OpenFile(evePath, os.O_APPEND|os.O_WRONLY, 0o640)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = fh.WriteString(eastWestAlert + mcastAlert + extAlert)
+	_ = fh.Close()
+
+	evs, cur2, err := f.ReadBatch(10, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.CommitCursor(cur2)
+	if len(evs) != 1 || evs[0].Kind != protocol.EventKindExternalSignal || evs[0].Signal.Indicator != "203.0.113.50" || evs[0].Signal.Metadata["sid"] != "900123" {
+		t.Fatalf("expected only external alert with sid=900123, got %+v", evs)
+	}
+}

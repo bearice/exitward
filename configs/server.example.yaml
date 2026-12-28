@@ -108,3 +108,16 @@ llm:
   timeout_sec: 30
   max_output_tokens: 512
   daily_budget_requests: 500
+
+# Optional triage noise-reduction and workload flow exemptions.
+triage:
+  ignore_alert_sids: []
+  suppress_zero_reply_raw_ip: true
+  raw_ip_low_risk_ports:
+    - proto: "udp"
+      dst_port: 123
+    - proto: "icmp"
+      dst_port: 0
+    - proto: "icmpv6"
+      dst_port: 0
+  exempt_flows: []
