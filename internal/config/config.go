@@ -176,10 +176,9 @@ type AgentConfig struct {
 }
 
 type NeighborSyncConfig struct {
-	Enabled         bool     `yaml:"enabled"`
-	Interfaces      []string `yaml:"interfaces"`
-	PollIntervalSec int      `yaml:"poll_interval_sec"`
-	IPBinary        string   `yaml:"ip_binary"`
+	Enabled           bool     `yaml:"enabled"`
+	Interfaces        []string `yaml:"interfaces"`
+	ResyncIntervalSec int      `yaml:"resync_interval_sec"`
 }
 
 type SpoolConfig struct {
@@ -413,11 +412,8 @@ func (c *AgentConfig) ApplyDefaults() {
 	if c.Suricata.MaxLineBytes <= 0 {
 		c.Suricata.MaxLineBytes = 1 << 20
 	}
-	if c.Neighbors.PollIntervalSec <= 0 {
-		c.Neighbors.PollIntervalSec = 30
-	}
-	if c.Neighbors.IPBinary == "" {
-		c.Neighbors.IPBinary = "ip"
+	if c.Neighbors.ResyncIntervalSec <= 0 {
+		c.Neighbors.ResyncIntervalSec = 300
 	}
 }
 

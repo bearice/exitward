@@ -1,59 +1,128 @@
 package neigh
 
 import (
+	"encoding/binary"
 	"net/netip"
 	"testing"
 	"time"
 )
 
-func TestParseNeighJSONAndDiff(t *testing.T) {
-	sample := `[
-	  {"dst":"192.0.2.10","dev":"lan0","lladdr":"AA:BB:CC:DD:EE:01","state":["REACHABLE"]},
-	  {"dst":"2001:db8:1::abcd:1234","dev":"lan0","lladdr":"aa:bb:cc:dd:ee:01","state":["STALE"]},
-	  {"dst":"fe80::1234","dev":"lan0","lladdr":"aa:bb:cc:dd:ee:01","state":["REACHABLE"]},
-	  {"dst":"192.0.2.99","dev":"lan0","state":["FAILED"]},
-	  {"dst":"198.51.100.5","dev":"wan0","lladdr":"aa:bb:cc:dd:ee:02","state":["REACHABLE"]},
-	  {"dst":"203.0.113.5","dev":"lan0","lladdr":"aa:bb:cc:dd:ee:03","state":["REACHABLE"]}
-	]`
+func buildTestNeighMsg(family byte, ifIndex int32, state uint16, dst []byte, lladdr []byte) []byte {
+	var attrs []byte
+	appendAttr := func(typ uint16, val []byte) {
+		if len(val) == 0 {
+			return
+		}
+		al := rtattrLen + len(val)
+		b := make([]byte, align4(al))
+		binary.NativeEndian.PutUint16(b[0:2], uint16(al))
+		binary.NativeEndian.PutUint16(b[2:4], typ)
+		copy(b[4:], val)
+		attrs = append(attrs, b...)
+	}
+	appendAttr(ndaDst, dst)
+	appendAttr(ndaLLAddr, lladdr)
 
-	prefixes := []netip.Prefix{
-		netip.MustParsePrefix("192.0.2.0/24"),
-		netip.MustParsePrefix("2001:db8:1::/64"),
-	}
-	ifaces := map[string]struct{}{"lan0": {}}
+	totalLen := nlmsgHdrLen + ndmsgLen + len(attrs)
+	msg := make([]byte, align4(totalLen))
+	binary.NativeEndian.PutUint32(msg[0:4], uint32(totalLen))
+	binary.NativeEndian.PutUint16(msg[4:6], rtmNewNeigh)
+	msg[16] = family
+	binary.NativeEndian.PutUint32(msg[20:24], uint32(ifIndex))
+	binary.NativeEndian.PutUint16(msg[24:26], state)
+	copy(msg[nlmsgHdrLen+ndmsgLen:], attrs)
+	return msg
+}
 
-	entries, err := ParseNeighJSON([]byte(sample), ifaces, prefixes)
-	if err != nil {
-		t.Fatalf("ParseNeighJSON: %v", err)
+func buildTestDoneMsg() []byte {
+	msg := make([]byte, nlmsgHdrLen)
+	binary.NativeEndian.PutUint32(msg[0:4], uint32(len(msg)))
+	binary.NativeEndian.PutUint16(msg[4:6], nlmsgDone)
+	return msg
+}
+
+func TestNetlinkWireParseAndWatcherLifecycle(t *testing.T) {
+	req := buildGetNeighRequest(7)
+	if len(req) != nlmsgHdrLen+ndmsgLen {
+		t.Fatalf("unexpected RTM_GETNEIGH len: %d", len(req))
 	}
-	if len(entries) != 2 {
-		t.Fatalf("expected 2 active local entries, got %d: %+v", len(entries), entries)
-	}
-	if entries[0].IP != "192.0.2.10" || entries[0].MAC != "aa:bb:cc:dd:ee:01" {
-		t.Fatalf("unexpected entry[0]: %+v", entries[0])
-	}
-	if entries[1].IP != "2001:db8:1::abcd:1234" || entries[1].MAC != "aa:bb:cc:dd:ee:01" {
-		t.Fatalf("unexpected entry[1]: %+v", entries[1])
+	if binary.NativeEndian.Uint16(req[4:6]) != rtmGetNeigh {
+		t.Fatalf("unexpected request type")
 	}
 
-	w, err := NewWatcher("ip", []string{"lan0"}, []string{"192.0.2.0/24", "2001:db8:1::/64"}, "sensor-1", "lan0")
+	mac1 := []byte{0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x01}
+	mac2 := []byte{0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x99}
+	zeroMAC := []byte{0, 0, 0, 0, 0, 0}
+
+	var stream []byte
+	// 1. Valid IPv4 REACHABLE on lan0 (ifIndex 2)
+	stream = append(stream, buildTestNeighMsg(afInet, 2, nudReachable, netip.MustParseAddr("192.0.2.10").AsSlice(), mac1)...)
+	// 2. Valid IPv6 SLAAC privacy address STALE on lan0
+	stream = append(stream, buildTestNeighMsg(afInet6, 2, nudStale, netip.MustParseAddr("2001:db8:1::abcd:1234").AsSlice(), mac1)...)
+	// 3. Link-local IPv6 (filtered out by Watcher)
+	stream = append(stream, buildTestNeighMsg(afInet6, 2, nudReachable, netip.MustParseAddr("fe80::1234").AsSlice(), mac1)...)
+	// 4. FAILED state (ignored by parseNDMsg)
+	stream = append(stream, buildTestNeighMsg(afInet, 2, 0x20, netip.MustParseAddr("192.0.2.99").AsSlice(), mac1)...)
+	// 5. All-zero MAC (ignored)
+	stream = append(stream, buildTestNeighMsg(afInet, 2, nudReachable, netip.MustParseAddr("192.0.2.88").AsSlice(), zeroMAC)...)
+	// 6. Wrong interface wan0 (ifIndex 3, filtered out by Watcher)
+	stream = append(stream, buildTestNeighMsg(afInet, 3, nudReachable, netip.MustParseAddr("192.0.2.77").AsSlice(), mac1)...)
+	// 7. Outside local_cidrs on lan0 (filtered out by Watcher)
+	stream = append(stream, buildTestNeighMsg(afInet, 2, nudReachable, netip.MustParseAddr("203.0.113.5").AsSlice(), mac1)...)
+	// 8. NLMSG_DONE terminator
+	stream = append(stream, buildTestDoneMsg()...)
+
+	resolve := func(idx int) string {
+		switch idx {
+		case 2:
+			return "lan0"
+		case 3:
+			return "wan0"
+		default:
+			return ""
+		}
+	}
+
+	entries, done, nlErr := parseNetlinkMessages(stream, resolve)
+	if !done || nlErr != 0 {
+		t.Fatalf("expected done=true err=0, got done=%v err=%d", done, nlErr)
+	}
+	if len(entries) != 5 {
+		t.Fatalf("expected 5 parsed active entries before CIDR/iface filtering, got %d: %+v", len(entries), entries)
+	}
+
+	w, err := NewWatcher([]string{"lan0"}, []string{"192.0.2.0/24", "2001:db8:1::/64"}, 5*time.Minute, "sensor-1", "lan0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	now := time.Now().UTC()
-	evs1 := w.DiffEvents(entries, now)
-	if len(evs1) != 2 {
-		t.Fatalf("expected 2 initial delta events, got %d", len(evs1))
+	if added := w.IngestEntries(entries, now); added != 2 {
+		t.Fatalf("expected 2 accepted local lan0 bindings, got %d", added)
 	}
-	// Repeating the same snapshot emits zero events.
-	evs2 := w.DiffEvents(entries, now.Add(30*time.Second))
-	if len(evs2) != 0 {
-		t.Fatalf("expected 0 unchanged delta events, got %d", len(evs2))
+	evs := w.Drain(100)
+	if len(evs) != 2 {
+		t.Fatalf("expected 2 drained events, got %d", len(evs))
 	}
-	// MAC change on an IP emits 1 update event.
-	entries[1].MAC = "aa:bb:cc:dd:ee:99"
-	evs3 := w.DiffEvents(entries, now.Add(60*time.Second))
-	if len(evs3) != 1 || evs3[0].HostBinding.MAC != "aa:bb:cc:dd:ee:99" {
-		t.Fatalf("expected 1 updated binding event, got %+v", evs3)
+	if evs[0].HostBinding.IP != "192.0.2.10" || evs[0].HostBinding.MAC != "aa:bb:cc:dd:ee:01" || evs[0].HostBinding.State != "REACHABLE" {
+		t.Fatalf("unexpected evs[0]: %+v", evs[0].HostBinding)
+	}
+	if evs[1].HostBinding.IP != "2001:db8:1::abcd:1234" || evs[1].HostBinding.MAC != "aa:bb:cc:dd:ee:01" || evs[1].HostBinding.State != "STALE" {
+		t.Fatalf("unexpected evs[1]: %+v", evs[1].HostBinding)
+	}
+
+	// Duplicate snapshot emits zero events.
+	if added := w.IngestEntries(entries, now.Add(10*time.Second)); added != 0 {
+		t.Fatalf("expected 0 duplicate events, got %d", added)
+	}
+
+	// Real-time MAC update on existing IP emits 1 new binding event.
+	updateMsg := buildTestNeighMsg(afInet6, 2, nudReachable, netip.MustParseAddr("2001:db8:1::abcd:1234").AsSlice(), mac2)
+	updEntries, _, _ := parseNetlinkMessages(updateMsg, resolve)
+	if added := w.IngestEntries(updEntries, now.Add(20*time.Second)); added != 1 {
+		t.Fatalf("expected 1 updated binding event, got %d", added)
+	}
+	updEvs := w.Drain(100)
+	if len(updEvs) != 1 || updEvs[0].HostBinding.MAC != "aa:bb:cc:dd:ee:99" {
+		t.Fatalf("unexpected update event: %+v", updEvs)
 	}
 }

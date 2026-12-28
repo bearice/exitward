@@ -1,15 +1,13 @@
 package neigh
 
 import (
-	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"net"
 	"net/netip"
-	"os/exec"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/bearice/exitward/internal/domain"
@@ -23,30 +21,24 @@ type Entry struct {
 	State     string
 }
 
-type rawNeighEntry struct {
-	Dst    string   `json:"dst"`
-	Dev    string   `json:"dev"`
-	LLAddr string   `json:"lladdr"`
-	State  []string `json:"state"`
-}
-
-// Watcher periodically reads the kernel ARP/NDP neighbor table via `ip -j neigh show`
-// and emits EventKindHostBinding events whenever an IP -> MAC mapping appears or changes.
+// Watcher maintains real-time IP -> MAC neighbor bindings for local_cidrs using
+// Linux NETLINK_ROUTE (initial RTM_GETNEIGH dump + RTNLGRP_NEIGH multicast stream
+// with ENOBUFS automatic resync). Zero subprocesses or external binaries required.
 type Watcher struct {
-	ipBinary         string
 	interfaces       map[string]struct{}
 	localPrefixes    []netip.Prefix
 	sensorInstanceID string
 	capturePoint     string
+	resyncInterval   time.Duration
 
+	mu         sync.Mutex
 	lastSent   map[string]string // canonical IP -> normalized lowercase MAC
+	pending    []protocol.TelemetryEvent
 	eventsRead int64
+	lastErr    string
 }
 
-func NewWatcher(ipBinary string, interfaces []string, localCIDRs []string, sensorInstanceID, capturePoint string) (*Watcher, error) {
-	if strings.TrimSpace(ipBinary) == "" {
-		ipBinary = "ip"
-	}
+func NewWatcher(interfaces []string, localCIDRs []string, resyncInterval time.Duration, sensorInstanceID, capturePoint string) (*Watcher, error) {
 	prefixes := make([]netip.Prefix, 0, len(localCIDRs))
 	for _, c := range localCIDRs {
 		p, err := netip.ParsePrefix(c)
@@ -63,43 +55,72 @@ func NewWatcher(ipBinary string, interfaces []string, localCIDRs []string, senso
 		}
 	}
 	return &Watcher{
-		ipBinary:         ipBinary,
 		interfaces:       ifSet,
 		localPrefixes:    prefixes,
 		sensorInstanceID: sensorInstanceID,
 		capturePoint:     capturePoint,
+		resyncInterval:   resyncInterval,
 		lastSent:         make(map[string]string),
 	}, nil
 }
 
-func (w *Watcher) EventsRead() int64 { return w.eventsRead }
-
-// Poll queries the kernel neighbor table and returns TelemetryEvents only for
-// newly seen or changed IP -> MAC bindings within local_cidrs.
-func (w *Watcher) Poll(ctx context.Context) ([]protocol.TelemetryEvent, error) {
-	cmd := exec.CommandContext(ctx, w.ipBinary, "-j", "neigh", "show")
-	out, err := cmd.Output()
-	if err != nil {
-		return nil, fmt.Errorf("run %s -j neigh show: %w", w.ipBinary, err)
-	}
-	entries, err := ParseNeighJSON(out, w.interfaces, w.localPrefixes)
-	if err != nil {
-		return nil, err
-	}
-	return w.DiffEvents(entries, time.Now().UTC()), nil
+func (w *Watcher) EventsRead() int64 {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.eventsRead
 }
 
-// DiffEvents compares a snapshot against previously emitted bindings and returns delta events.
-func (w *Watcher) DiffEvents(entries []Entry, now time.Time) []protocol.TelemetryEvent {
-	var events []protocol.TelemetryEvent
+func (w *Watcher) LastError() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.lastErr
+}
+
+func (w *Watcher) setLastError(err error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if err == nil {
+		w.lastErr = ""
+	} else {
+		w.lastErr = err.Error()
+	}
+}
+
+// Drain atomically removes and returns up to maxEvents buffered host_binding events.
+func (w *Watcher) Drain(maxEvents int) []protocol.TelemetryEvent {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if len(w.pending) == 0 {
+		return nil
+	}
+	n := len(w.pending)
+	if maxEvents > 0 && n > maxEvents {
+		n = maxEvents
+	}
+	out := make([]protocol.TelemetryEvent, n)
+	copy(out, w.pending[:n])
+	w.pending = w.pending[n:]
+	return out
+}
+
+// IngestEntries filters and deduplicates entries, buffering new/changed IP -> MAC
+// mappings into the pending queue for delivery.
+func (w *Watcher) IngestEntries(entries []Entry, now time.Time) int {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	added := 0
 	for _, e := range entries {
+		if !w.acceptEntry(e) {
+			continue
+		}
 		if prev, ok := w.lastSent[e.IP]; ok && prev == e.MAC {
 			continue
 		}
 		w.lastSent[e.IP] = e.MAC
 		w.eventsRead++
+		added++
 		sum := sha256.Sum256([]byte(fmt.Sprintf("%s|%s|%s|%d", e.IP, e.MAC, e.Interface, now.UnixNano())))
-		events = append(events, protocol.TelemetryEvent{
+		w.pending = append(w.pending, protocol.TelemetryEvent{
 			Kind:             protocol.EventKindHostBinding,
 			EventID:          "neigh-" + hex.EncodeToString(sum[:8]),
 			SensorInstanceID: w.sensorInstanceID,
@@ -113,49 +134,27 @@ func (w *Watcher) DiffEvents(entries []Entry, now time.Time) []protocol.Telemetr
 			},
 		})
 	}
-	return events
+	return added
 }
 
-// ParseNeighJSON parses `ip -j neigh show` output, filtering to active IPv4/IPv6
-// unicast entries inside localPrefixes and (when interfaces is non-empty) matching interfaces.
-func ParseNeighJSON(data []byte, interfaces map[string]struct{}, localPrefixes []netip.Prefix) ([]Entry, error) {
-	var raw []rawNeighEntry
-	if err := json.Unmarshal(data, &raw); err != nil {
-		return nil, fmt.Errorf("parse ip neigh json: %w", err)
+func (w *Watcher) acceptEntry(e Entry) bool {
+	if len(w.interfaces) > 0 {
+		if _, ok := w.interfaces[e.Interface]; !ok {
+			return false
+		}
 	}
-	out := make([]Entry, 0, len(raw))
-	for _, r := range raw {
-		if len(interfaces) > 0 {
-			if _, ok := interfaces[r.Dev]; !ok {
-				continue
-			}
-		}
-		state := pickActiveState(r.State)
-		if state == "" {
-			continue
-		}
-		mac, ok := NormalizeMAC(r.LLAddr)
-		if !ok {
-			continue
-		}
-		addr, ok := domain.CanonicalIP(r.Dst)
-		if !ok {
-			continue
-		}
-		if addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsMulticast() || addr.IsLoopback() || addr.IsUnspecified() {
-			continue
-		}
-		if len(localPrefixes) > 0 && !domain.InAnyPrefix(addr, localPrefixes) {
-			continue
-		}
-		out = append(out, Entry{
-			IP:        addr.String(),
-			MAC:       mac,
-			Interface: r.Dev,
-			State:     state,
-		})
+	addr, ok := domain.CanonicalIP(e.IP)
+	if !ok {
+		return false
 	}
-	return out, nil
+	if addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsMulticast() || addr.IsLoopback() || addr.IsUnspecified() {
+		return false
+	}
+	if len(w.localPrefixes) > 0 && !domain.InAnyPrefix(addr, w.localPrefixes) {
+		return false
+	}
+	_, ok = NormalizeMAC(e.MAC)
+	return ok
 }
 
 func NormalizeMAC(raw string) (string, bool) {
@@ -167,15 +166,15 @@ func NormalizeMAC(raw string) (string, bool) {
 	if err != nil {
 		return "", false
 	}
-	return strings.ToLower(hw.String()), true
-}
-
-func pickActiveState(states []string) string {
-	for _, st := range states {
-		switch strings.ToUpper(strings.TrimSpace(st)) {
-		case "REACHABLE", "STALE", "DELAY", "PROBE", "PERMANENT":
-			return strings.ToUpper(strings.TrimSpace(st))
+	allZero := true
+	for _, b := range hw {
+		if b != 0 {
+			allZero = false
+			break
 		}
 	}
-	return ""
+	if allZero {
+		return "", false
+	}
+	return strings.ToLower(hw.String()), true
 }

@@ -27,7 +27,7 @@ import (
 	"github.com/bearice/exitward/internal/spool"
 )
 
-const agentVersion = "0.1.1"
+const agentVersion = "0.1.2"
 
 var errPermanentReject = errors.New("permanent server rejection")
 
@@ -74,9 +74,9 @@ func main() {
 	var neighWatcher *neigh.Watcher
 	if cfg.Neighbors.Enabled {
 		neighWatcher, err = neigh.NewWatcher(
-			cfg.Neighbors.IPBinary,
 			cfg.Neighbors.Interfaces,
 			cfg.LocalCIDRs,
+			time.Duration(cfg.Neighbors.ResyncIntervalSec)*time.Second,
 			cfg.SensorInstanceID,
 			cfg.CapturePoint,
 		)
@@ -98,6 +98,14 @@ func main() {
 	endpoint := strings.TrimRight(cfg.ServerURL, "/") + "/api/v1/ingest"
 
 	var wg sync.WaitGroup
+	if neighWatcher != nil {
+		if err := neighWatcher.Start(ctx, &wg); err != nil {
+			logger.Warn("start netlink neighbor watcher failed (continuing without neighbor sync)", "err", err)
+		} else {
+			logger.Info("netlink neighbor watcher started", "initial_bindings", neighWatcher.EventsRead())
+		}
+	}
+
 	// Collector loop: never blocked by network delivery.
 	wg.Add(1)
 	go func() {
@@ -105,11 +113,8 @@ func main() {
 		pollTicker := time.NewTicker(time.Duration(cfg.Suricata.PollIntervalMs) * time.Millisecond)
 		defer pollTicker.Stop()
 		hbInterval := time.Duration(cfg.Spool.HeartbeatIntervalSec) * time.Second
-		neighInterval := time.Duration(cfg.Neighbors.PollIntervalSec) * time.Second
 		lastHeartbeat := time.Time{}
-		lastNeighPoll := time.Time{}
 		lastReadErr := ""
-		lastNeighErr := ""
 
 		for {
 			select {
@@ -118,18 +123,8 @@ func main() {
 			case <-pollTicker.C:
 				var events []protocol.TelemetryEvent
 				var nextCur *suricata.Cursor
-				if neighWatcher != nil && time.Since(lastNeighPoll) >= neighInterval {
-					pollCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-					nevs, nerr := neighWatcher.Poll(pollCtx)
-					cancel()
-					lastNeighPoll = time.Now()
-					if nerr != nil {
-						lastNeighErr = nerr.Error()
-						logger.Warn("poll neighbor table failed", "err", nerr)
-					} else {
-						lastNeighErr = ""
-						events = append(events, nevs...)
-					}
+				if neighWatcher != nil {
+					events = append(events, neighWatcher.Drain(cfg.Spool.MaxBatchEvents)...)
 				}
 				if follower != nil {
 					remaining := cfg.Spool.MaxBatchEvents - len(events)
@@ -150,7 +145,7 @@ func main() {
 				}
 				needHB := time.Since(lastHeartbeat) >= hbInterval
 				if len(events) > 0 || needHB || nextCur != nil {
-					health := buildHealth(sp, follower, lastReadErr, neighWatcher, lastNeighErr)
+					health := buildHealth(sp, follower, lastReadErr, neighWatcher)
 					if _, err := sp.Append(events, health, nextCur); err != nil {
 						logger.Error("append spool failed", "err", err)
 					} else {
@@ -219,7 +214,7 @@ func main() {
 	logger.Info("exitward-agent stopped")
 }
 
-func buildHealth(sp *spool.Spool, f *suricata.Follower, lastErr string, nw *neigh.Watcher, neighErr string) *protocol.AgentHealth {
+func buildHealth(sp *spool.Spool, f *suricata.Follower, lastErr string, nw *neigh.Watcher) *protocol.AgentHealth {
 	h := &protocol.AgentHealth{
 		AgentVersion:   agentVersion,
 		SpoolBytes:     sp.TotalBytes(),
@@ -244,14 +239,15 @@ func buildHealth(sp *spool.Spool, f *suricata.Follower, lastErr string, nw *neig
 		})
 	}
 	if nw != nil {
+		nErr := nw.LastError()
 		status := "ok"
-		if neighErr != "" {
+		if nErr != "" {
 			status = "error"
 		}
 		h.AdapterStatuses = append(h.AdapterStatuses, protocol.Adapter{
-			Name:       "neighbors",
+			Name:       "neighbors_netlink",
 			Status:     status,
-			LastError:  neighErr,
+			LastError:  nErr,
 			EventsRead: nw.EventsRead(),
 		})
 	}
