@@ -165,7 +165,7 @@ input:focus, select:focus { border-color: var(--accent); box-shadow: 0 0 0 3px v
 .grid { display: grid; gap: 16px; }
 .kpis { grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); margin-bottom: 16px; }
 .cols-2 { grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); }
-.cols-3 { grid-template-columns: 2fr 1fr; }
+.cols-3 { grid-template-columns: minmax(0, 2fr) minmax(300px, 1fr); align-items: start; }
 .card { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; min-width: 0; }
 .card-head { display: flex; align-items: center; gap: 10px; padding: 14px 16px; border-bottom: 1px solid var(--border); }
 .card-head h3 { margin: 0; font-size: 14px; font-weight: 650; }
@@ -210,7 +210,9 @@ tbody tr.clickable { cursor: pointer; }
 tbody tr:hover td { background: color-mix(in srgb, var(--accent) 5%, transparent); }
 tbody tr.sel td { background: var(--accent-soft); }
 td .primary { font-weight: 550; color: var(--text); }
-td .secondary { color: var(--muted); font-size: 12px; }
+td .secondary { color: var(--muted); font-size: 12px; white-space: nowrap; }
+td .chips { flex-wrap: nowrap; }
+td .primary { white-space: nowrap; }
 .trunc { max-width: 340px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .empty { padding: 40px 16px; text-align: center; color: var(--muted); }
 .empty .big { font-size: 28px; margin-bottom: 6px; opacity: .6; }

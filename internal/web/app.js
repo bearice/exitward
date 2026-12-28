@@ -1,0 +1,1078 @@
+/* Exitward Console — dependency-free SPA served from embed.FS.
+ * All server data is rendered via textContent / DOM nodes (never raw innerHTML)
+ * except the JSON highlighter, which HTML-escapes before adding markup. */
+(() => {
+  'use strict';
+
+  // ------------------------------------------------------------------ constants
+  const OPEN_STATUSES = ['new', 'enriching', 'agent_triaged', 'needs_human'];
+  const ALL_STATUSES = [...OPEN_STATUSES, 'approved', 'denied', 'suppressed'];
+  const KNOWN_REASONS = ['raw_ip', 'no_sni', 'first_seen', 'ids_alert', 'ti_hit'];
+  const PAGE_MAX = 200; // server-side NormalizeLimit cap
+  const REFRESH_MS = 30000;
+  const ONLINE_MS = 2 * 60 * 1000;
+  const STALE_MS = 10 * 60 * 1000;
+
+  const ROUTES = {
+    overview: { title: 'Overview', view: viewOverview },
+    reviews: { title: 'Review Inbox', view: viewReviews },
+    hosts: { title: 'Hosts', view: viewHosts },
+    flows: { title: 'Flows', view: viewFlows },
+    gateways: { title: 'Gateways', view: viewGateways },
+    policies: { title: 'Policies', view: viewPolicies },
+    audit: { title: 'Audit Log', view: viewAudit },
+  };
+
+  // ------------------------------------------------------------------ state
+  const state = {
+    token: sessionStorage.getItem('exitward_token') || localStorage.getItem('exitward_token') || '',
+    net: localStorage.getItem('exitward_net') || '',
+    route: 'overview',
+    params: {},
+    seq: 0,
+    controller: null,
+    networks: [],
+    refreshTimer: null,
+    lastUpdated: null,
+    sort: {},
+  };
+
+  const $ = (sel, root = document) => root.querySelector(sel);
+
+  // ------------------------------------------------------------------ DOM helper
+  function h(tag, attrs, ...children) {
+    const el = document.createElement(tag);
+    if (attrs) {
+      for (const [k, v] of Object.entries(attrs)) {
+        if (v === null || v === undefined || v === false) continue;
+        if (k === 'class') el.className = v;
+        else if (k === 'style' && typeof v === 'object') {
+          for (const [sk, sv] of Object.entries(v)) {
+            if (sk.startsWith('--')) el.style.setProperty(sk, sv);
+            else el.style[sk] = sv;
+          }
+        }
+        else if (k.startsWith('on') && typeof v === 'function') el.addEventListener(k.slice(2), v);
+        else if (k === 'dataset') Object.assign(el.dataset, v);
+        else if (k in el && typeof v !== 'string') el[k] = v;
+        else el.setAttribute(k, v === true ? '' : String(v));
+      }
+    }
+    appendChildren(el, children);
+    return el;
+  }
+  function appendChildren(el, children) {
+    for (const c of children.flat(Infinity)) {
+      if (c === null || c === undefined || c === false) continue;
+      el.appendChild(c instanceof Node ? c : document.createTextNode(String(c)));
+    }
+  }
+
+  // ------------------------------------------------------------------ formatters
+  const nf = new Intl.NumberFormat();
+  const fmtNum = n => (n === null || n === undefined || Number.isNaN(n)) ? '—' : nf.format(n);
+  function fmtBytes(b) {
+    b = Number(b) || 0;
+    if (b < 1024) return b + ' B';
+    const u = ['KB', 'MB', 'GB', 'TB', 'PB'];
+    let i = -1;
+    do { b /= 1024; i++; } while (b >= 1024 && i < u.length - 1);
+    return b.toFixed(b >= 100 ? 0 : b >= 10 ? 1 : 2) + ' ' + u[i];
+  }
+  function fmtDur(sec) {
+    sec = Number(sec) || 0;
+    if (sec < 60) return sec + 's';
+    if (sec < 3600) return Math.floor(sec / 60) + 'm ' + (sec % 60) + 's';
+    if (sec < 86400) return Math.floor(sec / 3600) + 'h ' + Math.floor((sec % 3600) / 60) + 'm';
+    return Math.floor(sec / 86400) + 'd ' + Math.floor((sec % 86400) / 3600) + 'h';
+  }
+  function parseTs(s) {
+    if (!s) return null;
+    const t = Date.parse(s);
+    if (Number.isNaN(t) || t <= 0 || s.startsWith('0001-')) return null;
+    return t;
+  }
+  function fmtAbs(s) {
+    const t = parseTs(s);
+    if (!t) return '—';
+    const d = new Date(t);
+    const p = n => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+  }
+  function fmtRel(s) {
+    const t = parseTs(s);
+    if (!t) return '—';
+    let diff = (Date.now() - t) / 1000;
+    const future = diff < 0;
+    diff = Math.abs(diff);
+    let out;
+    if (diff < 45) out = 'just now';
+    else if (diff < 3600) out = Math.round(diff / 60) + 'm';
+    else if (diff < 86400) out = Math.round(diff / 3600) + 'h';
+    else if (diff < 86400 * 30) out = Math.round(diff / 86400) + 'd';
+    else return fmtAbs(s).slice(0, 10);
+    if (out === 'just now') return out;
+    return future ? 'in ' + out : out + ' ago';
+  }
+  const timeEl = s => h('span', { class: 'nowrap', title: fmtAbs(s) }, fmtRel(s));
+
+  // ------------------------------------------------------------------ badges
+  function riskLevel(score) {
+    if (score >= 75) return { cls: 'crit', label: 'Critical', color: 'var(--crit)' };
+    if (score >= 45) return { cls: 'med', label: 'Elevated', color: 'var(--med)' };
+    return { cls: 'ok', label: 'Low', color: 'var(--ok)' };
+  }
+  function riskMeter(score) {
+    const lv = riskLevel(score);
+    return h('span', { class: 'risk', title: `${lv.label} risk (${score})` },
+      h('span', { class: 'score', style: { color: lv.color } }, score),
+      h('span', { class: 'bar' }, h('i', { style: { width: Math.max(4, Math.min(100, score)) + '%', '--c': lv.color } })));
+  }
+  const STATUS_STYLE = {
+    new: 'b-info', enriching: 'b-info', agent_triaged: 'b-med', needs_human: 'b-high',
+    approved: 'b-ok', denied: 'b-crit', suppressed: 'b-mute',
+  };
+  const statusLabel = s => (s || '').replace(/_/g, ' ');
+  const statusBadge = s => h('span', { class: 'badge dot ' + (STATUS_STYLE[s] || 'b-mute') }, statusLabel(s));
+  const badge = (text, cls = 'b-mute', title) => h('span', { class: 'badge ' + cls, title }, text);
+  const tag = t => h('span', { class: 'tag' }, t);
+  const REASON_STYLE = { ids_alert: 'b-crit', ti_hit: 'b-crit', raw_ip: 'b-high', no_sni: 'b-med', first_seen: 'b-info' };
+  const reasonBadge = r => badge(r, REASON_STYLE[r] || 'b-mute');
+  function sevClass(sev) {
+    const s = String(sev || '').toLowerCase();
+    if (['1', 'critical', 'high'].includes(s)) return 'crit';
+    if (['2', 'medium', 'warning'].includes(s)) return 'med';
+    return 'info';
+  }
+  function actionBadge(a) {
+    const s = String(a || '').toLowerCase();
+    const cls = s.includes('deny') || s.includes('block') ? 'b-crit'
+      : s.includes('temp') || s.includes('investigate') ? 'b-med'
+        : s.includes('allow') || s.includes('approve') ? 'b-ok' : 'b-info';
+    return badge(a || '—', cls);
+  }
+
+  function copyable(text, display) {
+    return h('span', {
+      class: 'copy mono', title: 'Click to copy',
+      onclick: e => { e.stopPropagation(); navigator.clipboard?.writeText(text).then(() => toast('Copied')); },
+    }, display ?? text);
+  }
+
+  function jsonView(raw) {
+    let text = raw;
+    if (typeof raw !== 'string') text = JSON.stringify(raw, null, 2);
+    else {
+      try { text = JSON.stringify(JSON.parse(raw), null, 2); } catch { /* keep raw */ }
+    }
+    const esc = String(text ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    const pre = h('pre', { class: 'json' });
+    pre.innerHTML = esc.replace(
+      /("(?:\\.|[^"\\])*")(\s*:)?|\b(true|false|null)\b|(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)/g,
+      (m, str, colon, lit, num) => {
+        if (str) return colon ? `<span class="k">${str}</span>${colon}` : `<span class="s">${str}</span>`;
+        if (lit) return `<span class="b">${lit}</span>`;
+        return `<span class="n">${num}</span>`;
+      });
+    return pre;
+  }
+  function tryParse(s) { try { return JSON.parse(s); } catch { return null; } }
+
+  function toast(msg, isErr) {
+    const t = h('div', { class: 'toast' + (isErr ? ' err' : '') }, msg);
+    $('#toasts').appendChild(t);
+    setTimeout(() => t.remove(), 2600);
+  }
+
+  // ------------------------------------------------------------------ API
+  class AuthError extends Error {}
+  async function api(path, params, signal) {
+    const url = new URL(path, location.origin);
+    for (const [k, v] of Object.entries(params || {})) {
+      if (v !== '' && v !== null && v !== undefined) url.searchParams.set(k, v);
+    }
+    const res = await fetch(url, { headers: { Authorization: 'Bearer ' + state.token }, signal });
+    if (res.status === 401) throw new AuthError('Token rejected (401)');
+    if (!res.ok) {
+      let msg = res.statusText;
+      try { msg = (await res.json()).error || msg; } catch { /* ignore */ }
+      throw new Error(`HTTP ${res.status}: ${msg}`);
+    }
+    return res.json();
+  }
+  // Pages through offset-capable endpoints up to `max` rows.
+  async function apiAll(path, key, params, max, signal) {
+    const out = [];
+    for (let offset = 0; offset < max; offset += PAGE_MAX) {
+      const data = await api(path, { ...params, limit: PAGE_MAX, offset }, signal);
+      const rows = data[key] || [];
+      out.push(...rows);
+      if (rows.length < PAGE_MAX) break;
+    }
+    return out;
+  }
+  const netParam = () => (state.net ? { network_id: state.net } : {});
+  const inNet = r => !state.net || r.network_id === state.net;
+
+  // ------------------------------------------------------------------ routing
+  function parseHash() {
+    const raw = location.hash.replace(/^#\/?/, '');
+    const [name, qs] = raw.split('?');
+    return { name: ROUTES[name] ? name : 'overview', params: Object.fromEntries(new URLSearchParams(qs || '')) };
+  }
+  function buildHash(name, params) {
+    const qs = new URLSearchParams(Object.entries(params || {}).filter(([, v]) => v !== '' && v != null)).toString();
+    return '#/' + name + (qs ? '?' + qs : '');
+  }
+  function go(name, params) { location.hash = buildHash(name, params); }
+  // Update params in the URL without re-fetching (for client-side state).
+  function setParams(patch) {
+    Object.assign(state.params, patch);
+    for (const k of Object.keys(state.params)) if (state.params[k] === '' || state.params[k] == null) delete state.params[k];
+    history.replaceState(null, '', buildHash(state.route, state.params));
+  }
+
+  // ------------------------------------------------------------------ rendering
+  function loadingSkeleton(rows = 6) {
+    return h('div', { class: 'card' }, h('div', { class: 'loading' },
+      Array.from({ length: rows }, (_, i) => h('div', { class: 'skeleton', style: { width: (95 - (i % 3) * 15) + '%' } }))));
+  }
+
+  async function render({ silent = false } = {}) {
+    if (state.controller) state.controller.abort();
+    const controller = new AbortController();
+    state.controller = controller;
+    const seq = ++state.seq;
+    const route = ROUTES[state.route];
+    $('#pageTitle').textContent = route.title;
+    document.title = route.title + ' · Exitward';
+    document.querySelectorAll('#nav a').forEach(a => a.classList.toggle('active', a.dataset.route === state.route));
+    const view = $('#view');
+    const scrollY = window.scrollY;
+    if (!silent) view.replaceChildren(loadingSkeleton());
+    $('#refreshBtn').classList.add('spinning');
+    try {
+      const node = await route.view({ signal: controller.signal, params: state.params, alive: () => seq === state.seq });
+      if (seq !== state.seq) return;
+      view.replaceChildren(node);
+      if (silent) window.scrollTo(0, scrollY);
+      state.lastUpdated = Date.now();
+      updateLastUpdated();
+    } catch (err) {
+      if (err.name === 'AbortError' || seq !== state.seq) return;
+      if (err instanceof AuthError) return logout(err.message);
+      view.replaceChildren(h('div', { class: 'error-box' }, 'Failed to load: ' + err.message));
+    } finally {
+      if (seq === state.seq) $('#refreshBtn').classList.remove('spinning');
+    }
+  }
+
+  function updateLastUpdated() {
+    $('#lastUpdated').textContent = state.lastUpdated ? 'Updated ' + fmtRel(new Date(state.lastUpdated).toISOString()) : '';
+  }
+
+  // Generic sortable table.
+  function dataTable({ id, columns, rows, onRow, empty = 'No data', selected }) {
+    const sort = state.sort[id] || {};
+    const col = columns.find(c => c.key === sort.key);
+    let data = rows.slice();
+    if (col && col.sort) {
+      const dir = sort.dir === 'asc' ? 1 : -1;
+      data.sort((a, b) => {
+        const va = col.sort(a), vb = col.sort(b);
+        return (va > vb ? 1 : va < vb ? -1 : 0) * dir;
+      });
+    }
+    const wrap = h('div', { class: 'table-wrap' });
+    const draw = () => {
+      const thead = h('thead', null, h('tr', null, columns.map(c => {
+        const active = sort.key === c.key;
+        return h('th', {
+          class: (c.sort ? 'sortable ' : '') + (c.num ? 'num' : ''),
+          onclick: c.sort ? () => {
+            state.sort[id] = { key: c.key, dir: active && sort.dir === 'desc' ? 'asc' : 'desc' };
+            wrap.replaceWith(dataTable({ id, columns, rows, onRow, empty, selected }));
+          } : null,
+        }, c.label, active ? h('span', { class: 'arrow' }, sort.dir === 'asc' ? '↑' : '↓') : null);
+      })));
+      const tbody = h('tbody', null, data.map(r => h('tr', {
+        class: (onRow ? 'clickable ' : '') + (selected && selected(r) ? 'sel' : ''),
+        onclick: onRow ? () => onRow(r) : null,
+      }, columns.map(c => h('td', { class: (c.num ? 'num ' : '') + (c.cls || '') }, c.render ? c.render(r) : r[c.key])))));
+      wrap.replaceChildren(h('table', null, thead, tbody));
+      if (!data.length) wrap.appendChild(emptyState(empty));
+    };
+    draw();
+    return wrap;
+  }
+  function emptyState(msg, icon = '∅') {
+    return h('div', { class: 'empty' }, h('div', { class: 'big' }, icon), msg);
+  }
+  function card(title, body, { actions, flush } = {}) {
+    return h('section', { class: 'card' },
+      title ? h('div', { class: 'card-head' }, h('h3', null, title), h('span', { class: 'spacer' }), actions || null) : null,
+      h('div', { class: 'card-body' + (flush ? ' flush' : '') }, body));
+  }
+  function pager({ offset, count, limit, onPage }) {
+    return h('div', { class: 'pager' },
+      h('span', { class: 'muted small' }, count ? `Rows ${offset + 1}–${offset + count}` : 'No rows'),
+      h('button', { class: 'btn btn-sm', disabled: offset === 0, onclick: () => onPage(Math.max(0, offset - limit)) }, '← Prev'),
+      h('button', { class: 'btn btn-sm', disabled: count < limit, onclick: () => onPage(offset + limit) }, 'Next →'));
+  }
+  function debounce(fn, ms) {
+    let t;
+    return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); };
+  }
+  function hbars(items, { color, fmt = fmtNum, onClick } = {}) {
+    if (!items.length) return emptyState('Nothing to show');
+    const max = Math.max(...items.map(i => i.value), 1);
+    return h('div', { class: 'hbars' }, items.map(i => h('div', {
+      class: 'hbar', style: onClick ? { cursor: 'pointer' } : null, onclick: onClick ? () => onClick(i) : null, title: i.title || i.name,
+    },
+      h('span', { class: 'name' }, i.label || i.name),
+      h('span', { class: 'track' }, h('i', { style: { width: (i.value / max * 100) + '%', '--c': i.color || color || 'var(--accent)' } })),
+      h('span', { class: 'v' }, fmt(i.value)))));
+  }
+  function countBy(rows, fn) {
+    const m = new Map();
+    for (const r of rows) for (const k of [].concat(fn(r))) if (k) m.set(k, (m.get(k) || 0) + 1);
+    return m;
+  }
+  const topN = (m, n) => [...m.entries()].sort((a, b) => b[1] - a[1]).slice(0, n).map(([name, value]) => ({ name, value }));
+
+  function sparkline(buckets, labels) {
+    const W = 600, H = 90, P = 14;
+    const max = Math.max(...buckets, 1);
+    const step = (W - 2) / Math.max(1, buckets.length - 1);
+    const pts = buckets.map((v, i) => [1 + i * step, H - P - (v / max) * (H - P - 6)]);
+    const line = pts.map((p, i) => (i ? 'L' : 'M') + p[0].toFixed(1) + ' ' + p[1].toFixed(1)).join(' ');
+    const ns = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(ns, 'svg');
+    svg.setAttribute('viewBox', `0 0 ${W} ${H}`);
+    svg.setAttribute('preserveAspectRatio', 'none');
+    svg.setAttribute('class', 'spark');
+    const mk = (tagName, attrs) => { const e = document.createElementNS(ns, tagName); for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v); return e; };
+    svg.appendChild(mk('path', { class: 'area', d: `${line} L ${W - 1} ${H - P} L 1 ${H - P} Z` }));
+    svg.appendChild(mk('path', { class: 'line', d: line, 'vector-effect': 'non-scaling-stroke' }));
+    const wrap = h('div', null, svg);
+    if (labels) wrap.appendChild(h('div', { class: 'legend', style: { justifyContent: 'space-between' } }, labels.map(l => h('span', { class: 'muted', style: { '--c': 'transparent' } }, l))));
+    return wrap;
+  }
+
+  // ------------------------------------------------------------------ drawer
+  function openDrawer(titleNode, bodyNode) {
+    $('#drawerTitle').replaceChildren(titleNode);
+    $('#drawerBody').replaceChildren(bodyNode);
+    $('#drawer').hidden = false;
+    $('#drawerBackdrop').hidden = false;
+    $('#drawerBody').scrollTop = 0;
+  }
+  function closeDrawer() {
+    if ($('#drawer').hidden) return;
+    $('#drawer').hidden = true;
+    $('#drawerBackdrop').hidden = true;
+    if (state.drawerController) state.drawerController.abort();
+    setParams({ review: '', host: '' });
+    document.querySelectorAll('tr.sel').forEach(tr => tr.classList.remove('sel'));
+  }
+  function kv(pairs) {
+    return h('dl', { class: 'kv' }, pairs.filter(Boolean).map(([k, v]) => [h('dt', null, k), h('dd', null, v ?? '—')]));
+  }
+  const section = (title, ...body) => h('div', { class: 'section' }, h('h4', null, title), ...body);
+
+  async function showReview(id) {
+    setParams({ review: id });
+    if (state.drawerController) state.drawerController.abort();
+    const ctrl = state.drawerController = new AbortController();
+    openDrawer(h('div', null, h('h2', null, 'Loading review…')), loadingSkeleton(8));
+    try {
+      const d = await api('/api/v1/reviews/' + encodeURIComponent(id), null, ctrl.signal);
+      const it = d.item;
+      const lv = riskLevel(it.risk_score);
+      const title = h('div', null,
+        h('h2', null, it.target),
+        h('div', { class: 'chips' },
+          badge(`${lv.label} · ${it.risk_score}`, 'b-' + lv.cls), statusBadge(it.status),
+          badge(it.target_type, 'b-mute'), badge(`${it.l4_proto}/${it.dst_port}`, 'b-mute')));
+
+      const evidence = tryParse(it.evidence_json);
+      const body = h('div', { style: { display: 'grid', gap: '18px' } },
+        h('div', { class: 'links' },
+          h('a', { class: 'btn btn-sm', href: buildHash('flows', { target: it.target, host: it.host_id, net: it.network_id }) }, 'Flows to target'),
+          h('a', { class: 'btn btn-sm', href: buildHash('hosts', { host: it.network_id + '/' + it.host_id }) }, 'Host details'),
+          h('a', { class: 'btn btn-sm', href: buildHash('reviews', { host_id: it.host_id, status: 'all' }) }, 'All reviews for host')),
+        section('Trigger reasons', h('div', { class: 'chips' }, (it.trigger_reasons || []).map(reasonBadge))),
+        section('Summary', kv([
+          ['Risk score', riskMeter(it.risk_score)],
+          ['Host', h('span', null, h('b', null, it.host_id), ' ', h('span', { class: 'muted' }, '@ ' + it.network_id))],
+          ['Destination', h('span', { class: 'mono' }, `${it.target} · ${it.l4_proto}/${it.dst_port}`)],
+          ['Occurrences', fmtNum(it.occurrence_count)],
+          ['First raised', h('span', null, fmtAbs(it.created_at), ' ', h('span', { class: 'muted' }, '(' + fmtRel(it.created_at) + ')'))],
+          ['Last updated', h('span', null, fmtAbs(it.updated_at), ' ', h('span', { class: 'muted' }, '(' + fmtRel(it.updated_at) + ')'))],
+          it.resolved_at && ['Resolved', `${fmtAbs(it.resolved_at)} by ${it.resolved_by || '—'}`],
+          ['Version', String(it.version)],
+          ['Review ID', copyable(it.id)],
+          ['Evidence digest', copyable(it.evidence_digest, (it.evidence_digest || '').slice(0, 16) + '…')],
+        ])),
+        d.host && section('Host profile', kv([
+          ['Display name', d.host.display_name || '—'],
+          ['Role / mode', h('span', { class: 'chips' }, badge(d.host.role || '—', 'b-info'), badge(d.host.mode || '—', 'b-mute'), d.host.protected ? badge('protected', 'b-high') : null)],
+          ['Agent autonomy', d.host.agent_autonomy || '—'],
+          d.host.notes && ['Notes', d.host.notes],
+        ])),
+        section(`Assessments (${(d.assessments || []).length})`,
+          (d.assessments || []).length ? h('div', { style: { display: 'grid', gap: '10px' } }, d.assessments.map(a => h('div', { class: 'assessment' },
+            h('div', { class: 'row' },
+              actionBadge(a.recommended_action),
+              badge('risk ' + a.risk_score, 'b-' + riskLevel(a.risk_score).cls),
+              badge(Math.round((a.confidence || 0) * 100) + '% confidence', 'b-mute'),
+              h('span', { class: 'muted small', style: { marginLeft: 'auto' } }, `${a.actor_type}:${a.actor_id} · ${fmtRel(a.created_at)}`)),
+            h('div', { class: 'muted small' }, [a.provider, a.model_name, a.prompt_version && 'prompt ' + a.prompt_version].filter(Boolean).join(' · ')),
+            a.reasoning ? h('p', null, a.reasoning) : null,
+            a.evidence_digest && a.evidence_digest !== it.evidence_digest ? badge('stale: evidence changed since assessment', 'b-med') : null,
+          ))) : h('div', { class: 'muted' }, 'No assessments yet. LLM triage is recommendation-only and arrives in Phase 2.')),
+        section(`External signals (${(d.external_signals || []).length})`,
+          (d.external_signals || []).length ? h('div', { style: { display: 'grid', gap: '10px' } }, d.external_signals.map(s => {
+            const sc = sevClass(s.severity);
+            return h('div', { class: 'signal', style: { '--c': `var(--${sc === 'info' ? 'accent' : sc})` } },
+              h('div', { class: 'chips' }, badge(s.signal_type, 'b-' + sc), badge('sev ' + s.severity, 'b-mute'), h('span', { class: 'muted small' }, s.source + ' · ' + fmtAbs(s.observed_at))),
+              h('div', null, h('b', null, s.signature_or_scenario || '—')),
+              s.indicator ? h('div', { class: 'mono small muted' }, s.indicator) : null,
+              s.raw_summary_json && s.raw_summary_json !== '{}' ? h('details', null, h('summary', { class: 'muted small' }, 'Raw summary'), jsonView(s.raw_summary_json)) : null);
+          })) : h('div', { class: 'muted' }, 'No IDS / TI signals linked.')),
+        section('Evidence', evidence || it.evidence_json ? jsonView(it.evidence_json) : h('div', { class: 'muted' }, 'No evidence payload.')),
+      );
+      if (ctrl.signal.aborted) return;
+      openDrawer(title, body);
+    } catch (err) {
+      if (err.name === 'AbortError') return;
+      if (err instanceof AuthError) return logout(err.message);
+      openDrawer(h('h2', null, 'Review'), h('div', { class: 'error-box' }, err.message));
+    }
+  }
+
+  async function showHost(netId, hostId, knownHost) {
+    setParams({ host: netId + '/' + hostId });
+    if (state.drawerController) state.drawerController.abort();
+    const ctrl = state.drawerController = new AbortController();
+    let host = knownHost;
+    if (!host) {
+      try {
+        const data = await api('/api/v1/hosts', { limit: PAGE_MAX }, ctrl.signal);
+        host = (data.hosts || []).find(x => x.network_id === netId && x.id === hostId);
+      } catch (err) {
+        if (err.name === 'AbortError') return;
+        if (err instanceof AuthError) return logout(err.message);
+      }
+    }
+    host = host || { id: hostId, network_id: netId };
+    const title = h('div', null,
+      h('h2', null, host.display_name && host.display_name !== host.id ? `${host.display_name}` : host.id),
+      h('div', { class: 'chips' },
+        badge(host.id, 'b-mute'), badge(netId, 'b-info'),
+        host.role ? badge(host.role, 'b-info') : null, host.mode ? badge(host.mode, 'b-mute') : null,
+        host.protected ? badge('protected', 'b-high') : null));
+
+    const tabBody = h('div');
+    const tabs = [
+      ['baselines', 'Baselines', () => hostBaselines(netId, hostId, ctrl.signal)],
+      ['reviews', 'Reviews', () => hostReviews(netId, hostId, ctrl.signal)],
+      ['flows', 'Recent flows', () => hostFlows(netId, hostId, ctrl.signal)],
+    ];
+    const tabBar = h('div', { class: 'tabs' });
+    const select = async key => {
+      tabBar.querySelectorAll('button').forEach(b => b.classList.toggle('active', b.dataset.k === key));
+      tabBody.replaceChildren(loadingSkeleton(5));
+      try {
+        const node = await tabs.find(t => t[0] === key)[2]();
+        if (!ctrl.signal.aborted) tabBody.replaceChildren(node);
+      } catch (err) {
+        if (err.name === 'AbortError') return;
+        if (err instanceof AuthError) return logout(err.message);
+        tabBody.replaceChildren(h('div', { class: 'error-box' }, err.message));
+      }
+    };
+    tabs.forEach(([k, label]) => tabBar.appendChild(h('button', { dataset: { k }, onclick: () => select(k) }, label)));
+
+    const body = h('div', { style: { display: 'grid', gap: '18px' } },
+      section('Profile', kv([
+        ['Active IPs', (host.active_ips || []).length ? h('div', null, host.active_ips.map(tag)) : '—'],
+        ['Baselines', fmtNum(host.baseline_count)],
+        ['Pending reviews', host.pending_reviews ? badge(String(host.pending_reviews), 'b-high') : '0'],
+        ['Agent autonomy', host.agent_autonomy || '—'],
+        host.notes && ['Notes', host.notes],
+        ['Created', fmtAbs(host.created_at)],
+        ['Updated', fmtAbs(host.updated_at)],
+      ])),
+      h('div', null, tabBar, tabBody));
+    openDrawer(title, body);
+    select('baselines');
+  }
+
+  async function hostBaselines(netId, hostId, signal) {
+    const wrap = h('div');
+    const typeSel = h('select', null, ['', 'domain', 'raw_ip'].map(v => h('option', { value: v }, v || 'All types')));
+    const search = h('input', { type: 'search', placeholder: 'Search target…', class: 'search' });
+    const tableBox = h('div');
+    const load = async () => {
+      tableBox.replaceChildren(loadingSkeleton(4));
+      const data = await api(`/api/v1/hosts/${encodeURIComponent(netId)}/${encodeURIComponent(hostId)}/baselines`,
+        { limit: PAGE_MAX, target_type: typeSel.value, search: search.value.trim() }, signal);
+      const rows = data.baselines || [];
+      tableBox.replaceChildren(h('div', { class: 'card' }, dataTable({
+        id: 'baselines', rows, empty: 'No baselines learned yet',
+        columns: [
+          { key: 'target', label: 'Target', sort: r => r.target, render: r => h('div', null, h('div', { class: 'primary trunc mono' }, r.target), h('div', { class: 'secondary' }, r.etld_plus_one && r.etld_plus_one !== r.target ? r.etld_plus_one : r.target_type)) },
+          { key: 'port', label: 'Port', sort: r => r.dst_port, render: r => tag(`${r.l4_proto}/${r.dst_port}`) },
+          { key: 'sig', label: 'Signals', render: r => h('div', null, String(r.signal_sources || '').split(/[,\s]+/).filter(Boolean).map(tag)) },
+          { key: 'hits', label: 'Hits', num: true, sort: r => r.hit_count, render: r => fmtNum(r.hit_count) },
+          { key: 'out', label: 'Out', num: true, sort: r => r.bytes_out_total, render: r => fmtBytes(r.bytes_out_total) },
+          { key: 'beacon', label: 'Beacon', num: true, sort: r => r.beacon_score, render: r => r.beacon_score ? r.beacon_score.toFixed(2) : '—' },
+          { key: 'last', label: 'Last seen', sort: r => r.last_seen, render: r => timeEl(r.last_seen) },
+        ],
+      })));
+    };
+    typeSel.addEventListener('change', () => load().catch(handleInlineErr(tableBox)));
+    search.addEventListener('input', debounce(() => load().catch(handleInlineErr(tableBox)), 300));
+    wrap.append(h('div', { class: 'toolbar' }, search, typeSel), tableBox);
+    await load();
+    return wrap;
+  }
+  function handleInlineErr(box) {
+    return err => {
+      if (err.name === 'AbortError') return;
+      if (err instanceof AuthError) return logout(err.message);
+      box.replaceChildren(h('div', { class: 'error-box' }, err.message));
+    };
+  }
+  async function hostReviews(netId, hostId, signal) {
+    const data = await api('/api/v1/reviews', { network_id: netId, host_id: hostId, limit: PAGE_MAX }, signal);
+    return h('div', { class: 'card' }, reviewTable(data.items || [], { compact: true }));
+  }
+  async function hostFlows(netId, hostId, signal) {
+    const data = await api('/api/v1/flows', { network_id: netId, host_id: hostId, limit: 100 }, signal);
+    return h('div', { class: 'card' }, flowTable(data.flows || [], { compact: true }));
+  }
+
+  // ------------------------------------------------------------------ shared tables
+  function reviewTable(rows, { compact, omit = [] } = {}) {
+    const cols = [
+      { key: 'risk', label: 'Risk', sort: r => r.risk_score, render: r => riskMeter(r.risk_score) },
+      { key: 'target', label: 'Target', sort: r => r.target, render: r => h('div', null, h('div', { class: 'primary trunc mono', title: r.target }, r.target), h('div', { class: 'secondary' }, `${r.target_type} · ${r.l4_proto}/${r.dst_port}`)) },
+      !compact && { key: 'host', label: 'Host', sort: r => r.host_id, render: r => h('div', null, h('div', { class: 'primary' }, r.host_id), h('div', { class: 'secondary' }, r.network_id)) },
+      { key: 'reasons', label: 'Reasons', render: r => h('div', { class: 'chips' }, (r.trigger_reasons || []).map(reasonBadge)) },
+      { key: 'status', label: 'Status', sort: r => r.status, render: r => statusBadge(r.status) },
+      { key: 'hits', label: 'Hits', num: true, sort: r => r.occurrence_count, render: r => fmtNum(r.occurrence_count) },
+      { key: 'updated', label: 'Updated', sort: r => r.updated_at, render: r => timeEl(r.updated_at) },
+    ].filter(c => c && !omit.includes(c.key));
+    return dataTable({
+      id: compact ? 'reviews-compact' : 'reviews', rows, columns: cols, empty: 'No review items match',
+      onRow: r => showReview(r.id), selected: r => r.id === state.params.review,
+    });
+  }
+  function flowTable(rows, { compact } = {}) {
+    const cols = [
+      { key: 'started', label: 'Started', sort: r => r.started_at, render: r => timeEl(r.started_at) },
+      !compact && { key: 'host', label: 'Host', sort: r => r.host_id, render: r => h('div', null, h('a', { href: buildHash('hosts', { host: r.network_id + '/' + r.host_id }), onclick: e => e.stopPropagation() }, r.host_id || '—'), h('div', { class: 'secondary' }, r.network_id)) },
+      { key: 'dest', label: 'Destination', sort: r => r.matched_domain || r.sni || r.http_host || r.dst_ip, render: r => {
+        const name = r.matched_domain || r.sni || r.http_host;
+        return h('div', null,
+          name ? h('div', { class: 'primary trunc mono', title: name }, name) : h('div', null, badge('raw IP', 'b-high')),
+          h('div', { class: 'secondary mono' }, `${r.src_ip}:${r.src_port} → ${r.dst_ip}:${r.dst_port}`));
+      } },
+      { key: 'proto', label: 'Proto', sort: r => r.app_proto || r.l4_proto, render: r => h('span', null, tag(r.l4_proto), r.app_proto ? tag(r.app_proto) : null) },
+      { key: 'out', label: 'Out', num: true, sort: r => r.bytes_out, render: r => fmtBytes(r.bytes_out) },
+      { key: 'in', label: 'In', num: true, sort: r => r.bytes_in, render: r => fmtBytes(r.bytes_in) },
+      { key: 'dur', label: 'Duration', num: true, sort: r => r.duration_sec, render: r => fmtDur(r.duration_sec) },
+      { key: 'state', label: 'State', sort: r => r.state, render: r => badge(r.state || '—', r.state === 'established' || r.state === 'closed' ? 'b-mute' : 'b-info') },
+    ].filter(Boolean);
+    return dataTable({ id: compact ? 'flows-compact' : 'flows', rows, columns: cols, empty: 'No flows recorded' });
+  }
+
+  // ------------------------------------------------------------------ views
+  async function viewOverview({ signal }) {
+    const [reviews, hostsData, gwData, flows] = await Promise.all([
+      apiAll('/api/v1/reviews', 'items', netParam(), 1000, signal),
+      api('/api/v1/hosts', { limit: PAGE_MAX }, signal),
+      api('/api/v1/gateways', null, signal),
+      apiAll('/api/v1/flows', 'flows', netParam(), 600, signal),
+    ]);
+    const hosts = (hostsData.hosts || []).filter(inNet);
+    const agents = (gwData.agents || []).filter(inNet);
+    updateNetworks(hostsData.hosts, gwData.agents);
+
+    const open = reviews.filter(r => OPEN_STATUSES.includes(r.status));
+    const crit = open.filter(r => r.risk_score >= 75);
+    const elev = open.filter(r => r.risk_score >= 45 && r.risk_score < 75);
+    const low = open.length - crit.length - elev.length;
+    const online = agents.filter(a => gwStatus(a).key === 'online').length;
+    const bytesOut = flows.reduce((s, f) => s + (f.bytes_out || 0), 0);
+    const rawIP = flows.filter(f => !(f.matched_domain || f.sni || f.http_host)).length;
+    setPendingCount(open.length);
+
+    const kpi = (label, value, sub, cls, onclick) => h('div', { class: `card kpi ${cls || ''} ${onclick ? 'clickable' : ''}`, onclick },
+      h('div', { class: 'label' }, label), h('div', { class: 'value' }, value), h('div', { class: 'sub' }, sub));
+
+    const kpis = h('div', { class: 'grid kpis' },
+      kpi('Open reviews', fmtNum(open.length), `${fmtNum(reviews.length)} total in window`, open.length ? 'high' : 'ok', () => go('reviews')),
+      kpi('Critical risk', fmtNum(crit.length), 'open items with score ≥ 75', crit.length ? 'crit' : 'ok', () => go('reviews', { min_risk: 75 })),
+      kpi('Hosts observed', fmtNum(hosts.length), `${fmtNum(hosts.filter(x => x.pending_reviews > 0).length)} with pending reviews`, '', () => go('hosts')),
+      kpi('Gateways online', `${online}/${agents.length}`, agents.length - online ? `${agents.length - online} stale or offline` : 'all reporting', agents.length && online === agents.length ? 'ok' : 'med', () => go('gateways')),
+      kpi('Recent egress', fmtBytes(bytesOut), `${fmtNum(flows.length)} flows · ${fmtNum(rawIP)} raw-IP`, '', () => go('flows')),
+    );
+
+    // Risk distribution
+    const tot = Math.max(open.length, 1);
+    const riskCard = card('Open risk distribution', h('div', null,
+      h('div', { class: 'stack' },
+        h('i', { style: { width: crit.length / tot * 100 + '%', background: 'var(--crit)' } }),
+        h('i', { style: { width: elev.length / tot * 100 + '%', background: 'var(--med)' } }),
+        h('i', { style: { width: low / tot * 100 + '%', background: 'var(--ok)' } })),
+      h('div', { class: 'legend' },
+        h('span', { style: { '--c': 'var(--crit)' } }, `Critical ${crit.length}`),
+        h('span', { style: { '--c': 'var(--med)' } }, `Elevated ${elev.length}`),
+        h('span', { style: { '--c': 'var(--ok)' } }, `Low ${low}`)),
+      h('div', { class: 'section-gap' }, h('h4', { class: 'muted small', style: { margin: '0 0 10px' } }, 'BY STATUS'),
+        hbars(topN(countBy(reviews, r => r.status), 8).map(i => ({ ...i, label: statusLabel(i.name) })), { onClick: i => go('reviews', { status: i.name }) }))));
+
+    const reasonCard = card('Trigger reasons (open)', hbars(
+      topN(countBy(open, r => r.trigger_reasons || []), 8).map(i => ({ ...i, color: `var(--${(REASON_STYLE[i.name] || 'b-info').slice(2) === 'info' ? 'accent' : (REASON_STYLE[i.name] || 'b-info').slice(2)})` })),
+      { onClick: i => go('reviews', { reason: i.name }) }));
+
+    // Egress activity over last 24h, hourly
+    const now = Date.now();
+    const buckets = new Array(24).fill(0);
+    for (const f of flows) {
+      const t = parseTs(f.started_at);
+      if (!t) continue;
+      const age = Math.floor((now - t) / 3600000);
+      if (age >= 0 && age < 24) buckets[23 - age] += f.bytes_out || 0;
+    }
+    const activity = card('Egress bytes · last 24h', h('div', null,
+      sparkline(buckets, ['-24h', '-18h', '-12h', '-6h', 'now']),
+      h('div', { class: 'muted small', style: { marginTop: '6px' } }, `Based on the ${fmtNum(flows.length)} most recent flows.`)));
+
+    const destBytes = new Map();
+    for (const f of flows) {
+      const k = f.matched_domain || f.sni || f.http_host || f.dst_ip;
+      destBytes.set(k, (destBytes.get(k) || 0) + (f.bytes_out || 0));
+    }
+    const topDest = card('Top destinations by bytes out', hbars(topN(destBytes, 8), { fmt: fmtBytes, onClick: i => go('flows', { target: i.name }) }));
+
+    const hostPending = card('Hosts with most pending reviews', hbars(
+      hosts.filter(x => x.pending_reviews > 0).sort((a, b) => b.pending_reviews - a.pending_reviews).slice(0, 8)
+        .map(x => ({ name: x.network_id + '/' + x.id, label: x.display_name && x.display_name !== x.id ? `${x.display_name} (${x.id})` : x.id, value: x.pending_reviews, color: 'var(--high)', host: x })),
+      { onClick: i => showHost(i.host.network_id, i.host.id, i.host) }));
+
+    const topOpen = open.slice().sort((a, b) => b.risk_score - a.risk_score || (b.updated_at > a.updated_at ? 1 : -1)).slice(0, 8);
+    const topCard = card('Highest-risk open items', reviewTable(topOpen, { omit: ['hits'] }), {
+      flush: true, actions: h('a', { class: 'btn btn-sm', href: '#/reviews' }, 'Open inbox →'),
+    });
+
+    const gwCard = card('Gateway status', agents.length ? h('div', { style: { display: 'grid', gap: '10px' } }, agents.map(a => {
+      const st = gwStatus(a);
+      return h('div', { class: 'adapter', style: { cursor: 'pointer' }, onclick: () => go('gateways') },
+        h('span', { class: 'status-dot', style: { '--c': st.color } }),
+        h('b', null, a.name || a.id), h('span', { class: 'muted small' }, a.network_id),
+        h('span', { class: 'muted small', style: { marginLeft: 'auto' } }, fmtRel(a.last_heartbeat_at)));
+    })) : emptyState('No gateway agents have reported yet'));
+
+    return h('div', null, kpis,
+      h('div', { class: 'grid cols-3' }, topCard, h('div', { class: 'grid' }, riskCard, gwCard)),
+      h('div', { class: 'grid cols-2 section-gap' }, activity, reasonCard),
+      h('div', { class: 'grid cols-2 section-gap' }, topDest, hostPending));
+  }
+
+  async function viewReviews({ signal, params }) {
+    const status = params.status || 'open';
+    const offset = Number(params.offset) || 0;
+    const limit = PAGE_MAX;
+    const data = await api('/api/v1/reviews', {
+      ...netParam(),
+      status: status === 'open' || status === 'all' ? '' : status,
+      min_risk: params.min_risk || '',
+      trigger_reason: params.reason || '',
+      host_id: params.host_id || '',
+      limit, offset,
+    }, signal);
+    const fetched = data.items || [];
+    let rows = status === 'open' ? fetched.filter(r => OPEN_STATUSES.includes(r.status)) : fetched;
+
+    const tableBox = h('div');
+    const search = h('input', { type: 'search', class: 'search', placeholder: 'Filter target, host, reason…  ( / )', value: params.q || '', id: 'viewSearch' });
+    const redraw = () => {
+      const q = search.value.trim().toLowerCase();
+      const shown = q ? rows.filter(r => [r.target, r.host_id, r.network_id, r.status, ...(r.trigger_reasons || [])].join(' ').toLowerCase().includes(q)) : rows;
+      tableBox.replaceChildren(reviewTable(shown), pager({ offset, count: fetched.length, limit, onPage: o => go('reviews', { ...params, offset: o }) }));
+    };
+    search.addEventListener('input', debounce(() => { setParams({ q: search.value.trim() }); redraw(); }, 150));
+
+    const chipFor = (val, label) => h('button', {
+      class: 'chip' + (status === val ? ' active' : ''), onclick: () => go('reviews', { ...params, status: val, offset: '' }),
+    }, label);
+    const riskSel = h('select', { title: 'Minimum risk', onchange: e => go('reviews', { ...params, min_risk: e.target.value, offset: '' }) },
+      [['', 'Any risk'], ['25', 'Risk ≥ 25'], ['45', 'Risk ≥ 45'], ['75', 'Risk ≥ 75']].map(([v, l]) => h('option', { value: v, selected: (params.min_risk || '') === v }, l)));
+    const reasons = [...new Set([...KNOWN_REASONS, ...fetched.flatMap(r => r.trigger_reasons || [])])];
+    const reasonSel = h('select', { title: 'Trigger reason', onchange: e => go('reviews', { ...params, reason: e.target.value, offset: '' }) },
+      h('option', { value: '' }, 'Any reason'), reasons.map(r => h('option', { value: r, selected: params.reason === r }, r)));
+    const hostIn = h('input', { type: 'text', placeholder: 'Host ID', value: params.host_id || '', style: { width: '140px' } });
+    hostIn.addEventListener('change', () => go('reviews', { ...params, host_id: hostIn.value.trim(), offset: '' }));
+
+    const toolbar = h('div', null,
+      h('div', { class: 'toolbar' }, h('div', { class: 'chips' },
+        chipFor('open', 'Open'), ALL_STATUSES.map(s => chipFor(s, statusLabel(s))), chipFor('all', 'All'))),
+      h('div', { class: 'toolbar' }, search, riskSel, reasonSel, hostIn,
+        (params.min_risk || params.reason || params.host_id || params.q) ? h('button', { class: 'btn btn-ghost btn-sm', onclick: () => go('reviews', { status }) }, 'Clear filters') : null,
+        h('span', { class: 'spacer' }), h('span', { class: 'muted small' }, `${rows.length} item${rows.length === 1 ? '' : 's'}`)));
+
+    redraw();
+    if (params.review) setTimeout(() => $('#drawer').hidden && showReview(params.review), 0);
+    return h('div', null, toolbar, h('div', { class: 'card' }, tableBox));
+  }
+
+  async function viewHosts({ signal, params }) {
+    const data = await api('/api/v1/hosts', { limit: PAGE_MAX }, signal);
+    updateNetworks(data.hosts, null);
+    const all = (data.hosts || []).filter(inNet);
+    const roles = [...new Set(all.map(x => x.role).filter(Boolean))].sort();
+
+    const tableBox = h('div');
+    const search = h('input', { type: 'search', class: 'search', placeholder: 'Search host, name, IP…  ( / )', value: params.q || '', id: 'viewSearch' });
+    const roleSel = h('select', null, h('option', { value: '' }, 'All roles'), roles.map(r => h('option', { value: r, selected: params.role === r }, r)));
+    const pendingOnly = h('input', { type: 'checkbox', checked: params.pending === '1' });
+    const redraw = () => {
+      const q = search.value.trim().toLowerCase();
+      const rows = all.filter(x => (!roleSel.value || x.role === roleSel.value)
+        && (!pendingOnly.checked || x.pending_reviews > 0)
+        && (!q || [x.id, x.display_name, x.network_id, x.role, x.mode, ...(x.active_ips || [])].join(' ').toLowerCase().includes(q)));
+      tableBox.replaceChildren(dataTable({
+        id: 'hosts', rows, empty: 'No hosts match',
+        onRow: x => showHost(x.network_id, x.id, x),
+        selected: x => state.params.host === x.network_id + '/' + x.id,
+        columns: [
+          { key: 'host', label: 'Host', sort: x => x.display_name || x.id, render: x => h('div', null, h('div', { class: 'primary' }, x.display_name || x.id), h('div', { class: 'secondary mono' }, x.id)) },
+          { key: 'net', label: 'Network', sort: x => x.network_id, render: x => badge(x.network_id, 'b-info') },
+          { key: 'role', label: 'Role / mode', sort: x => x.role, render: x => h('span', { class: 'chips' }, badge(x.role || '—', 'b-mute'), badge(x.mode || '—', x.mode === 'enforce' ? 'b-high' : x.mode === 'warn' ? 'b-med' : 'b-mute'), x.protected ? badge('protected', 'b-high') : null) },
+          { key: 'ips', label: 'Active IPs', render: x => (x.active_ips || []).length ? h('div', null, x.active_ips.slice(0, 3).map(tag), x.active_ips.length > 3 ? h('span', { class: 'muted small' }, `+${x.active_ips.length - 3}`) : null) : h('span', { class: 'muted' }, '—') },
+          { key: 'baselines', label: 'Baselines', num: true, sort: x => x.baseline_count, render: x => fmtNum(x.baseline_count) },
+          { key: 'pending', label: 'Pending', num: true, sort: x => x.pending_reviews, render: x => x.pending_reviews ? h('a', { href: buildHash('reviews', { host_id: x.id }), onclick: e => e.stopPropagation() }, badge(String(x.pending_reviews), 'b-high')) : h('span', { class: 'muted' }, '0') },
+          { key: 'updated', label: 'Updated', sort: x => x.updated_at, render: x => timeEl(x.updated_at) },
+        ],
+      }));
+    };
+    const sync = () => { setParams({ q: search.value.trim(), role: roleSel.value, pending: pendingOnly.checked ? '1' : '' }); redraw(); };
+    search.addEventListener('input', debounce(sync, 150));
+    roleSel.addEventListener('change', sync);
+    pendingOnly.addEventListener('change', sync);
+    redraw();
+
+    if (params.host) {
+      const [n, ...rest] = params.host.split('/');
+      const id = rest.join('/');
+      const known = all.find(x => x.network_id === n && x.id === id) || (data.hosts || []).find(x => x.network_id === n && x.id === id);
+      setTimeout(() => $('#drawer').hidden && showHost(n, id, known), 0);
+    }
+    return h('div', null,
+      h('div', { class: 'toolbar' }, search, roleSel, h('label', { class: 'toggle' }, pendingOnly, 'Pending only'),
+        h('span', { class: 'spacer' }), h('span', { class: 'muted small' }, `${all.length} hosts`)),
+      h('div', { class: 'card' }, tableBox));
+  }
+
+  async function viewFlows({ signal, params }) {
+    const limit = Number(params.limit) || 100;
+    const offset = Number(params.offset) || 0;
+    const net = params.net || state.net;
+    const data = await api('/api/v1/flows', {
+      network_id: net || '', host_id: params.host || '', target: params.target || '', limit, offset,
+    }, signal);
+    const rows = data.flows || [];
+    const hostIn = h('input', { type: 'text', placeholder: 'Host ID', value: params.host || '', style: { width: '150px' } });
+    const targetIn = h('input', { type: 'search', class: 'search', placeholder: 'Exact domain / SNI / IP', value: params.target || '', id: 'viewSearch' });
+    const apply = () => go('flows', { ...params, host: hostIn.value.trim(), target: targetIn.value.trim(), offset: '' });
+    hostIn.addEventListener('change', apply);
+    targetIn.addEventListener('change', apply);
+    const sizeSel = h('select', { onchange: e => go('flows', { ...params, limit: e.target.value, offset: '' }) },
+      ['50', '100', '200'].map(v => h('option', { value: v, selected: String(limit) === v }, v + ' / page')));
+
+    const out = rows.reduce((s, f) => s + (f.bytes_out || 0), 0);
+    const inn = rows.reduce((s, f) => s + (f.bytes_in || 0), 0);
+    return h('div', null,
+      h('div', { class: 'toolbar' }, targetIn, hostIn, sizeSel,
+        (params.host || params.target || params.net) ? h('button', { class: 'btn btn-ghost btn-sm', onclick: () => go('flows') }, 'Clear filters') : null,
+        h('span', { class: 'spacer' }),
+        h('span', { class: 'muted small' }, `↑ ${fmtBytes(out)}  ↓ ${fmtBytes(inn)} on this page`)),
+      h('div', { class: 'card' }, flowTable(rows), pager({ offset, count: rows.length, limit, onPage: o => go('flows', { ...params, offset: o }) })));
+  }
+
+  function gwStatus(a) {
+    const t = parseTs(a.last_heartbeat_at);
+    const age = t ? Date.now() - t : Infinity;
+    if (age < ONLINE_MS) return { key: 'online', label: 'Online', color: 'var(--ok)', cls: 'b-ok' };
+    if (age < STALE_MS) return { key: 'stale', label: 'Stale', color: 'var(--med)', cls: 'b-med' };
+    return { key: 'offline', label: 'Offline', color: 'var(--crit)', cls: 'b-crit' };
+  }
+
+  async function viewGateways({ signal }) {
+    const data = await api('/api/v1/gateways', null, signal);
+    updateNetworks(null, data.agents);
+    const agents = (data.agents || []).filter(inNet);
+    if (!agents.length) return card(null, emptyState('No gateway agents have reported yet. Start exitward-agent with an agent token.', '📡'));
+
+    const metric = (k, v, level) => h('div', { class: 'metric' }, h('div', { class: 'k' }, k), h('div', { class: 'v ' + (level || '') }, v));
+    return h('div', { class: 'grid gw-grid' }, agents.map(a => {
+      const st = gwStatus(a);
+      const hl = tryParse(a.health_json) || {};
+      const synced = a.desired_revision === a.installed_revision && a.installed_revision === a.acked_revision;
+      return h('section', { class: 'card gw' },
+        h('div', { class: 'card-head' },
+          h('span', { class: 'status-dot', style: { '--c': st.color } }),
+          h('div', { style: { minWidth: 0 } }, h('h3', null, a.name || a.id), h('div', { class: 'muted small mono' }, a.id)),
+          h('span', { class: 'spacer' }), badge(st.label, st.cls)),
+        h('div', { class: 'card-body', style: { display: 'grid', gap: '12px' } },
+          kv([
+            ['Network', badge(a.network_id, 'b-info')],
+            ['Role', a.role || '—'],
+            ['Version', hl.agent_version || '—'],
+            ['Last heartbeat', h('span', { title: fmtAbs(a.last_heartbeat_at) }, fmtRel(a.last_heartbeat_at))],
+            ['Policy revision', h('span', { class: 'chips' },
+              h('span', { class: 'mono small', title: 'desired / installed / acked' }, `${a.desired_revision} / ${a.installed_revision} / ${a.acked_revision}`),
+              badge(synced ? 'in sync' : 'drift', synced ? 'b-ok' : 'b-med'))],
+          ]),
+          h('div', { class: 'metrics' },
+            metric('Spool', fmtBytes(hl.spool_bytes)),
+            metric('Evictions', fmtNum(hl.spool_evictions || 0), hl.spool_evictions ? 'bad' : ''),
+            metric('Quarantined', fmtNum(hl.quarantined_batches || 0), hl.quarantined_batches ? 'warn' : ''),
+            metric('Parse errors', fmtNum(hl.parse_errors || 0), hl.parse_errors ? 'warn' : ''),
+            metric('Capture drops', fmtNum(hl.capture_drops || 0), hl.capture_drops ? 'bad' : ''),
+            metric('Collector lag', hl.collector_lag_ms != null ? (hl.collector_lag_ms >= 1000 ? (hl.collector_lag_ms / 1000).toFixed(1) + ' s' : hl.collector_lag_ms + ' ms') : '—', hl.collector_lag_ms > 10000 ? 'warn' : '')),
+          (hl.adapters || []).length ? h('div', null,
+            h('div', { class: 'muted small', style: { marginBottom: '6px', textTransform: 'uppercase', letterSpacing: '.05em' } }, 'Adapters'),
+            h('div', { class: 'adapters' }, hl.adapters.map(ad => h('div', { class: 'adapter' },
+              h('span', { class: 'status-dot', style: { '--c': ad.status === 'ok' ? 'var(--ok)' : ad.status === 'degraded' ? 'var(--med)' : 'var(--crit)' } }),
+              h('b', null, ad.name), h('span', { class: 'muted small' }, fmtNum(ad.events_read) + ' events'),
+              ad.last_error ? h('span', { class: 'err', title: ad.last_error }, ad.last_error) : null)))) : null,
+          h('details', null, h('summary', { class: 'muted small', style: { cursor: 'pointer' } }, 'Raw health report'), jsonView(a.health_json || '{}'))));
+    }));
+  }
+
+  async function viewPolicies({ signal, params }) {
+    const data = await api('/api/v1/policies', null, signal);
+    const all = (data.rules || []).filter(inNet);
+    const actions = [...new Set(all.map(r => r.action))].sort();
+    const tableBox = h('div');
+    const search = h('input', { type: 'search', class: 'search', placeholder: 'Search pattern, scope, reason…  ( / )', value: params.q || '', id: 'viewSearch' });
+    let action = params.action || '';
+    const chips = h('div', { class: 'chips' });
+    const drawChips = () => chips.replaceChildren(
+      ...[['', 'All'], ...actions.map(a => [a, a])].map(([v, l]) => h('button', {
+        class: 'chip' + (action === v ? ' active' : ''), onclick: () => { action = v; setParams({ action: v }); drawChips(); redraw(); },
+      }, l, h('span', { class: 'n' }, v ? all.filter(r => r.action === v).length : all.length))));
+    const ruleState = r => r.revoked_at ? badge('revoked', 'b-mute')
+      : !r.enabled ? badge('disabled', 'b-mute')
+        : r.expires_at && parseTs(r.expires_at) < Date.now() ? badge('expired', 'b-mute')
+          : r.expires_at ? badge('expires ' + fmtRel(r.expires_at), 'b-med') : badge('active', 'b-ok');
+    const redraw = () => {
+      const q = search.value.trim().toLowerCase();
+      const rows = all.filter(r => (!action || r.action === action) && (!q || [r.pattern, r.scope_type, r.scope_id, r.reason, r.created_by, r.network_id].join(' ').toLowerCase().includes(q)));
+      tableBox.replaceChildren(dataTable({
+        id: 'policies', rows, empty: 'No policy rules. Approval workflows and allowlisting arrive in Phase 2.',
+        columns: [
+          { key: 'action', label: 'Action', sort: r => r.action, render: r => actionBadge(r.action) },
+          { key: 'pattern', label: 'Match', sort: r => r.pattern, render: r => h('div', null, h('div', { class: 'primary mono trunc' }, r.pattern), h('div', { class: 'secondary' }, r.match_type + (r.dst_port ? ` · ${r.l4_proto || 'any'}/${r.dst_port}` : r.l4_proto ? ` · ${r.l4_proto}` : ''))) },
+          { key: 'scope', label: 'Scope', sort: r => r.scope_type + r.scope_id, render: r => h('div', null, h('div', null, r.scope_type), h('div', { class: 'secondary' }, (r.scope_id || '—') + ' @ ' + r.network_id)) },
+          { key: 'state', label: 'State', render: ruleState },
+          { key: 'by', label: 'Created', sort: r => r.created_at, render: r => h('div', null, timeEl(r.created_at), h('div', { class: 'secondary' }, r.created_by)) },
+          { key: 'reason', label: 'Reason', render: r => h('div', { class: 'trunc', title: r.reason }, r.reason || '—') },
+        ],
+      }));
+    };
+    search.addEventListener('input', debounce(() => { setParams({ q: search.value.trim() }); redraw(); }, 150));
+    drawChips();
+    redraw();
+    return h('div', null, h('div', { class: 'toolbar' }, chips, h('span', { class: 'spacer' }), search), h('div', { class: 'card' }, tableBox));
+  }
+
+  async function viewAudit({ signal, params }) {
+    const data = await api('/api/v1/audit', { limit: PAGE_MAX }, signal);
+    const all = (data.audit || []).filter(inNet);
+    const tableBox = h('div');
+    const search = h('input', { type: 'search', class: 'search', placeholder: 'Search actor, action, target…  ( / )', value: params.q || '', id: 'viewSearch' });
+    const showEntry = e => openDrawer(
+      h('div', null, h('h2', null, e.action), h('div', { class: 'chips' }, badge(`${e.actor_type}:${e.actor_id}`, 'b-info'), badge('rev ' + e.revision, 'b-mute'), badge(e.network_id, 'b-mute'))),
+      h('div', { style: { display: 'grid', gap: '18px' } },
+        section('Details', kv([
+          ['Time', fmtAbs(e.created_at)], ['Target', h('span', { class: 'mono' }, e.target_ref || '—')], ['Reason', e.reason || '—'],
+          ['Token ID', e.token_id ? copyable(e.token_id) : '—'], ['Request ID', e.request_id ? copyable(e.request_id) : '—'],
+          ['Idempotency key', e.idempotency_key ? copyable(e.idempotency_key) : '—'], ['Entry ID', copyable(e.id)],
+        ])),
+        h('div', { class: 'grid cols-2', style: { gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))' } },
+          section('Before', jsonView(e.old_value_json || 'null')), section('After', jsonView(e.new_value_json || 'null')))));
+    const redraw = () => {
+      const q = search.value.trim().toLowerCase();
+      const rows = all.filter(e => !q || [e.actor_type, e.actor_id, e.action, e.target_ref, e.reason, e.network_id].join(' ').toLowerCase().includes(q));
+      tableBox.replaceChildren(dataTable({
+        id: 'audit', rows, empty: 'Audit log is empty. Policy writes are recorded here once enabled.', onRow: showEntry,
+        columns: [
+          { key: 'time', label: 'Time', sort: e => e.created_at, render: e => timeEl(e.created_at) },
+          { key: 'actor', label: 'Actor', sort: e => e.actor_id, render: e => h('div', null, h('div', { class: 'primary' }, e.actor_id), h('div', { class: 'secondary' }, e.actor_type)) },
+          { key: 'action', label: 'Action', sort: e => e.action, render: e => actionBadge(e.action) },
+          { key: 'target', label: 'Target', render: e => h('div', { class: 'mono trunc' }, e.target_ref || '—') },
+          { key: 'net', label: 'Network', sort: e => e.network_id, render: e => e.network_id },
+          { key: 'rev', label: 'Rev', num: true, sort: e => e.revision, render: e => String(e.revision) },
+          { key: 'reason', label: 'Reason', render: e => h('div', { class: 'trunc', title: e.reason }, e.reason || '—') },
+        ],
+      }));
+    };
+    search.addEventListener('input', debounce(() => { setParams({ q: search.value.trim() }); redraw(); }, 150));
+    redraw();
+    return h('div', null, h('div', { class: 'toolbar' }, search, h('span', { class: 'spacer' }), h('span', { class: 'muted small' }, `${all.length} entries (latest ${PAGE_MAX})`)), h('div', { class: 'card' }, tableBox));
+  }
+
+  // ------------------------------------------------------------------ meta
+  function updateNetworks(hosts, agents) {
+    const set = new Set(state.networks);
+    for (const r of [...(hosts || []), ...(agents || [])]) if (r.network_id) set.add(r.network_id);
+    if (state.net) set.add(state.net);
+    const list = [...set].sort();
+    if (list.join('|') === state.networks.join('|')) return;
+    state.networks = list;
+    const sel = $('#netFilter');
+    sel.replaceChildren(h('option', { value: '' }, 'All networks'), list.map(n => h('option', { value: n, selected: n === state.net }, n)));
+  }
+  function setPendingCount(n) {
+    const el = $('#navPending');
+    el.hidden = !n;
+    el.textContent = n > 999 ? '999+' : String(n);
+  }
+  async function refreshMeta() {
+    try {
+      const [hosts, gws] = await Promise.all([api('/api/v1/hosts', { limit: PAGE_MAX }), api('/api/v1/gateways')]);
+      updateNetworks(hosts.hosts, gws.agents);
+      setPendingCount((hosts.hosts || []).filter(inNet).reduce((s, x) => s + (x.pending_reviews || 0), 0));
+    } catch (err) {
+      if (err instanceof AuthError) logout(err.message);
+    }
+  }
+  async function loadServerInfo() {
+    try {
+      const res = await fetch('/api/v1/health');
+      const d = await res.json();
+      $('#serverInfo').replaceChildren(h('span', { class: 'status-dot', style: { '--c': d.status === 'ok' ? 'var(--ok)' : 'var(--crit)', display: 'inline-block', width: '7px', height: '7px', marginRight: '8px' } }), `Server ${d.status} · ${d.driver}`);
+    } catch {
+      $('#serverInfo').textContent = 'Server unreachable';
+    }
+  }
+
+  // ------------------------------------------------------------------ auth
+  function showLogin(msg) {
+    $('#shell').hidden = true;
+    $('#login').hidden = false;
+    $('#loginError').hidden = !msg;
+    $('#loginError').textContent = msg || '';
+    $('#loginToken').value = '';
+    setTimeout(() => $('#loginToken').focus(), 0);
+  }
+  function logout(msg) {
+    state.token = '';
+    sessionStorage.removeItem('exitward_token');
+    localStorage.removeItem('exitward_token');
+    stopAutoRefresh();
+    closeDrawer();
+    if (state.controller) state.controller.abort();
+    showLogin(msg);
+  }
+  async function enterApp() {
+    $('#login').hidden = true;
+    $('#shell').hidden = false;
+    loadServerInfo();
+    refreshMeta();
+    onRoute();
+    if (localStorage.getItem('exitward_live') === '1') { $('#autoRefresh').checked = true; startAutoRefresh(); }
+  }
+
+  $('#loginForm').addEventListener('submit', async e => {
+    e.preventDefault();
+    const tok = $('#loginToken').value.trim();
+    if (!tok) return;
+    const btn = e.submitter || $('#loginForm button');
+    btn.disabled = true;
+    state.token = tok;
+    try {
+      await api('/api/v1/gateways');
+      (($('#loginRemember').checked) ? localStorage : sessionStorage).setItem('exitward_token', tok);
+      enterApp();
+    } catch (err) {
+      state.token = '';
+      $('#loginError').hidden = false;
+      $('#loginError').textContent = err instanceof AuthError ? 'Invalid or expired token.' : err.message;
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  // ------------------------------------------------------------------ chrome wiring
+  function onRoute() {
+    const { name, params } = parseHash();
+    const routeChanged = name !== state.route;
+    state.route = name;
+    state.params = params;
+    if (routeChanged || (!params.review && !params.host)) {
+      $('#drawer').hidden = true;
+      $('#drawerBackdrop').hidden = true;
+    }
+    $('#shell').classList.remove('nav-open');
+    if (state.token) render();
+  }
+  window.addEventListener('hashchange', onRoute);
+
+  function startAutoRefresh() {
+    stopAutoRefresh();
+    state.refreshTimer = setInterval(() => {
+      if (document.hidden) return;
+      const ae = document.activeElement;
+      if (ae && $('#view').contains(ae) && ae.matches('input, select')) return; // don't clobber typing
+      render({ silent: true });
+      refreshMeta();
+    }, REFRESH_MS);
+  }
+  function stopAutoRefresh() { if (state.refreshTimer) clearInterval(state.refreshTimer); state.refreshTimer = null; }
+
+  $('#autoRefresh').addEventListener('change', e => {
+    localStorage.setItem('exitward_live', e.target.checked ? '1' : '0');
+    e.target.checked ? startAutoRefresh() : stopAutoRefresh();
+  });
+  $('#refreshBtn').addEventListener('click', () => { render({ silent: true }); refreshMeta(); });
+  $('#logoutBtn').addEventListener('click', () => logout());
+  $('#netFilter').addEventListener('change', e => {
+    state.net = e.target.value;
+    localStorage.setItem('exitward_net', state.net);
+    refreshMeta();
+    render();
+  });
+  $('#menuBtn').addEventListener('click', () => $('#shell').classList.toggle('nav-open'));
+  $('#drawerClose').addEventListener('click', closeDrawer);
+  $('#drawerBackdrop').addEventListener('click', closeDrawer);
+
+  function applyTheme(t) {
+    document.documentElement.dataset.theme = t;
+    localStorage.setItem('exitward_theme', t);
+  }
+  applyTheme(localStorage.getItem('exitward_theme') || (matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark'));
+  $('#themeBtn').addEventListener('click', () => applyTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark'));
+
+  const KEY_ROUTES = { '1': 'overview', '2': 'reviews', '3': 'hosts', '4': 'flows', '5': 'gateways', '6': 'policies', '7': 'audit' };
+  document.addEventListener('keydown', e => {
+    if (e.key === 'Escape') { closeDrawer(); return; }
+    const typing = e.target.matches('input, select, textarea');
+    if (typing || e.metaKey || e.ctrlKey || e.altKey || !state.token) return;
+    if (e.key === '/') { const s = $('#viewSearch'); if (s) { e.preventDefault(); s.focus(); s.select?.(); } }
+    else if (e.key === 'r') { render({ silent: true }); refreshMeta(); }
+    else if (KEY_ROUTES[e.key]) go(KEY_ROUTES[e.key]);
+  });
+  setInterval(updateLastUpdated, 15000);
+
+  // ------------------------------------------------------------------ boot
+  state.route = parseHash().name;
+  if (state.token) enterApp();
+  else showLogin();
+})();
