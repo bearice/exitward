@@ -1,5 +1,7 @@
 # Exitward
 
+[![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-red.svg)](LICENSE)
+
 **Exitward** is a reusable, deployment-agnostic Go platform for gateway egress observability, anomaly detection, domain-based allowlisting, alerting, recommendation-only OpenAI-compatible LLM triage, and MCP integration for coding and operations agents.
 
 ## Key Capabilities
@@ -34,3 +36,9 @@ CGO_ENABLED=0 go build ./cmd/exitward-cli
 ```
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the complete architecture specification, security boundaries, and release gates.
+
+## License
+
+Copyright (c) 2026 Bearice Ren.
+
+Licensed under the [MIT + No Capture License (`MITNC-1.1`)](LICENSE), a source-available, MIT-style license (`SPDX-License-Identifier: LicenseRef-MITNC-1.1`). "NC" means *No Capture*, not NonCommercial: commercial use, forks, and redistribution are permitted for everyone except the Excluded Parties defined in the license. It is not an OSI-approved open source license. Third-party dependencies remain under their own licenses.
