@@ -1,0 +1,1296 @@
+package sqlite
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"io/fs"
+	"net/url"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	_ "modernc.org/sqlite"
+
+	"github.com/bearice/exitward/internal/config"
+	"github.com/bearice/exitward/internal/store"
+)
+
+type Store struct {
+	writer *sql.DB
+	reader *sql.DB
+}
+
+func Open(ctx context.Context, cfg config.DatabaseConfig) (*Store, error) {
+	syncMode := strings.ToUpper(strings.TrimSpace(cfg.SQLiteSyncMode))
+	if syncMode != "NORMAL" {
+		syncMode = "FULL"
+	}
+
+	dsn := cfg.DSN
+	if !strings.HasPrefix(dsn, "file:") && dsn != ":memory:" {
+		if dir := filepath.Dir(dsn); dir != "" && dir != "." {
+			if err := os.MkdirAll(dir, 0o750); err != nil {
+				return nil, fmt.Errorf("mkdir sqlite dir: %w", err)
+			}
+		}
+	}
+
+	connDSN := buildDSN(dsn, syncMode)
+	writer, err := sql.Open("sqlite", connDSN)
+	if err != nil {
+		return nil, fmt.Errorf("open sqlite writer: %w", err)
+	}
+	writer.SetMaxOpenConns(1)
+	writer.SetMaxIdleConns(1)
+	writer.SetConnMaxLifetime(0)
+
+	if err := writer.PingContext(ctx); err != nil {
+		_ = writer.Close()
+		return nil, fmt.Errorf("ping sqlite writer: %w", err)
+	}
+
+	reader := writer
+	if dsn != ":memory:" && !strings.Contains(dsn, "mode=memory") {
+		r, err := sql.Open("sqlite", connDSN)
+		if err != nil {
+			_ = writer.Close()
+			return nil, fmt.Errorf("open sqlite reader: %w", err)
+		}
+		maxReads := cfg.MaxOpenConns
+		if maxReads <= 0 {
+			maxReads = 8
+		}
+		r.SetMaxOpenConns(maxReads)
+		r.SetMaxIdleConns(maxReads)
+		if err := r.PingContext(ctx); err != nil {
+			_ = r.Close()
+			_ = writer.Close()
+			return nil, fmt.Errorf("ping sqlite reader: %w", err)
+		}
+		reader = r
+	}
+
+	return &Store{writer: writer, reader: reader}, nil
+}
+
+func buildDSN(raw, syncMode string) string {
+	base := raw
+	if !strings.HasPrefix(base, "file:") && base != ":memory:" {
+		base = "file:" + base
+	}
+	sep := "?"
+	if strings.Contains(base, "?") {
+		sep = "&"
+	}
+	params := url.Values{}
+	params.Add("_pragma", "journal_mode(WAL)")
+	params.Add("_pragma", "foreign_keys(ON)")
+	params.Add("_pragma", "busy_timeout(5000)")
+	params.Add("_pragma", "synchronous("+syncMode+")")
+	params.Add("_txlock", "immediate")
+	return base + sep + params.Encode()
+}
+
+func (s *Store) Driver() string { return "sqlite" }
+
+func (s *Store) Close() error {
+	var err1 error
+	if s.reader != nil && s.reader != s.writer {
+		err1 = s.reader.Close()
+	}
+	err2 := s.writer.Close()
+	if err1 != nil {
+		return err1
+	}
+	return err2
+}
+
+func isBusyErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "SQLITE_BUSY") || strings.Contains(msg, "database is locked")
+}
+
+func (s *Store) withWriteTx(ctx context.Context, fn func(tx *sql.Tx) error) error {
+	var lastErr error
+	for attempt := 0; attempt < 6; attempt++ {
+		tx, err := s.writer.BeginTx(ctx, nil)
+		if err != nil {
+			if isBusyErr(err) {
+				lastErr = err
+				time.Sleep(time.Duration(25*(attempt+1)) * time.Millisecond)
+				continue
+			}
+			return err
+		}
+		if err := fn(tx); err != nil {
+			_ = tx.Rollback()
+			if isBusyErr(err) {
+				lastErr = err
+				time.Sleep(time.Duration(25*(attempt+1)) * time.Millisecond)
+				continue
+			}
+			return err
+		}
+		if err := tx.Commit(); err != nil {
+			if isBusyErr(err) {
+				lastErr = err
+				time.Sleep(time.Duration(25*(attempt+1)) * time.Millisecond)
+				continue
+			}
+			return err
+		}
+		return nil
+	}
+	return lastErr
+}
+
+func (s *Store) Migrate(ctx context.Context) error {
+	entries, err := fs.Glob(store.MigrationsFS, "migrations/sqlite/*.sql")
+	if err != nil {
+		return err
+	}
+	sort.Strings(entries)
+
+	return s.withWriteTx(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `
+			CREATE TABLE IF NOT EXISTS schema_migrations (
+				version TEXT PRIMARY KEY,
+				sha256 TEXT NOT NULL,
+				applied_at TEXT NOT NULL
+			)`); err != nil {
+			return err
+		}
+		for _, path := range entries {
+			version := filepath.Base(path)
+			body, err := store.MigrationsFS.ReadFile(path)
+			if err != nil {
+				return err
+			}
+			sum := store.SHA256Hex(body)
+			var existing string
+			err = tx.QueryRowContext(ctx, `SELECT sha256 FROM schema_migrations WHERE version = ?`, version).Scan(&existing)
+			if err == nil {
+				if existing != sum {
+					return fmt.Errorf("%w: %s", store.ErrMigrationDrift, version)
+				}
+				continue
+			}
+			if !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, string(body)); err != nil {
+				return fmt.Errorf("apply sqlite migration %s: %w", version, err)
+			}
+			if _, err := tx.ExecContext(ctx,
+				`INSERT INTO schema_migrations (version, sha256, applied_at) VALUES (?, ?, ?)`,
+				version, sum, store.FormatTime(time.Now().UTC()),
+			); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+func (s *Store) UpsertAgentHeartbeat(ctx context.Context, a store.AgentRecord) error {
+	if a.LastHeartbeatAt.IsZero() {
+		a.LastHeartbeatAt = time.Now().UTC()
+	}
+	if a.HealthJSON == "" {
+		a.HealthJSON = "{}"
+	}
+	if a.Role == "" {
+		a.Role = "ingest_only"
+	}
+	return s.withWriteTx(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `
+			INSERT INTO agents (id, network_id, name, role, desired_revision, installed_revision, acked_revision, last_heartbeat_at, health_json)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+			ON CONFLICT(id) DO UPDATE SET
+				network_id = excluded.network_id,
+				name = excluded.name,
+				role = excluded.role,
+				installed_revision = MAX(agents.installed_revision, excluded.installed_revision),
+				acked_revision = MAX(agents.acked_revision, excluded.acked_revision),
+				last_heartbeat_at = excluded.last_heartbeat_at,
+				health_json = excluded.health_json
+		`, a.ID, a.NetworkID, a.Name, a.Role, a.DesiredRevision, a.InstalledRevision, a.AckedRevision, store.FormatTime(a.LastHeartbeatAt), a.HealthJSON)
+		return err
+	})
+}
+
+func (s *Store) ListAgents(ctx context.Context, networkIDs []string) ([]store.AgentRecord, error) {
+	if len(networkIDs) == 0 {
+		return []store.AgentRecord{}, nil
+	}
+	ph, args := inClause(networkIDs)
+	rows, err := s.reader.QueryContext(ctx, `
+		SELECT id, network_id, name, role, desired_revision, installed_revision, acked_revision, last_heartbeat_at, health_json
+		FROM agents WHERE network_id IN (`+ph+`) ORDER BY id ASC`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]store.AgentRecord, 0)
+	for rows.Next() {
+		var r store.AgentRecord
+		var ts string
+		if err := rows.Scan(&r.ID, &r.NetworkID, &r.Name, &r.Role, &r.DesiredRevision, &r.InstalledRevision, &r.AckedRevision, &ts, &r.HealthJSON); err != nil {
+			return nil, err
+		}
+		r.LastHeartbeatAt = store.ParseTime(ts)
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) UpsertHost(ctx context.Context, h store.HostRecord) error {
+	now := time.Now().UTC()
+	if h.CreatedAt.IsZero() {
+		h.CreatedAt = now
+	}
+	if h.UpdatedAt.IsZero() {
+		h.UpdatedAt = now
+	}
+	if h.Role == "" {
+		h.Role = "unknown"
+	}
+	if h.Mode == "" {
+		h.Mode = "observe"
+	}
+	if h.AgentAutonomy == "" {
+		h.AgentAutonomy = "suggest_only"
+	}
+	if h.DisplayName == "" {
+		h.DisplayName = h.ID
+	}
+	prot := 0
+	if h.Protected {
+		prot = 1
+	}
+	return s.withWriteTx(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO network_state (network_id, state_version) VALUES (?, 0) ON CONFLICT(network_id) DO NOTHING`, h.NetworkID); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `
+			INSERT INTO hosts (id, network_id, display_name, role, mode, protected, agent_autonomy, notes, created_at, updated_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			ON CONFLICT(network_id, id) DO UPDATE SET
+				display_name = excluded.display_name,
+				role = excluded.role,
+				mode = excluded.mode,
+				protected = excluded.protected,
+				agent_autonomy = excluded.agent_autonomy,
+				notes = excluded.notes,
+				updated_at = excluded.updated_at
+		`, h.ID, h.NetworkID, h.DisplayName, h.Role, h.Mode, prot, h.AgentAutonomy, h.Notes, store.FormatTime(h.CreatedAt), store.FormatTime(h.UpdatedAt))
+		return err
+	})
+}
+
+func (s *Store) GetHost(ctx context.Context, networkID, hostID string) (*store.HostRecord, error) {
+	var h store.HostRecord
+	var prot int
+	var cAt, uAt string
+	err := s.reader.QueryRowContext(ctx, `
+		SELECT id, network_id, display_name, role, mode, protected, agent_autonomy, notes, created_at, updated_at
+		FROM hosts WHERE network_id = ? AND id = ?`, networkID, hostID).
+		Scan(&h.ID, &h.NetworkID, &h.DisplayName, &h.Role, &h.Mode, &prot, &h.AgentAutonomy, &h.Notes, &cAt, &uAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, store.ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	h.Protected = prot == 1
+	h.CreatedAt = store.ParseTime(cAt)
+	h.UpdatedAt = store.ParseTime(uAt)
+	return &h, nil
+}
+
+func (s *Store) ListHosts(ctx context.Context, networkIDs []string, limit int) ([]store.HostSummary, error) {
+	if len(networkIDs) == 0 {
+		return []store.HostSummary{}, nil
+	}
+	limit = store.NormalizeLimit(limit, 50, 200)
+	ph, args := inClause(networkIDs)
+	args = append(args, limit)
+	rows, err := s.reader.QueryContext(ctx, `
+		SELECT h.id, h.network_id, h.display_name, h.role, h.mode, h.protected, h.agent_autonomy, h.notes, h.created_at, h.updated_at,
+		       (SELECT COUNT(*) FROM egress_baselines b WHERE b.network_id = h.network_id AND b.host_id = h.id) AS baseline_cnt,
+		       (SELECT COUNT(*) FROM review_items r WHERE r.network_id = h.network_id AND r.host_id = h.id AND r.status IN ('new','enriching','agent_triaged','needs_human')) AS pending_cnt
+		FROM hosts h
+		WHERE h.network_id IN (`+ph+`)
+		ORDER BY pending_cnt DESC, h.id ASC
+		LIMIT ?`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]store.HostSummary, 0)
+	for rows.Next() {
+		var hs store.HostSummary
+		var prot int
+		var cAt, uAt string
+		if err := rows.Scan(&hs.ID, &hs.NetworkID, &hs.DisplayName, &hs.Role, &hs.Mode, &prot, &hs.AgentAutonomy, &hs.Notes, &cAt, &uAt, &hs.BaselineCount, &hs.PendingReviews); err != nil {
+			return nil, err
+		}
+		hs.Protected = prot == 1
+		hs.CreatedAt = store.ParseTime(cAt)
+		hs.UpdatedAt = store.ParseTime(uAt)
+		out = append(out, hs)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	for i := range out {
+		ipRows, err := s.reader.QueryContext(ctx, `
+			SELECT ip FROM host_address_bindings
+			WHERE network_id = ? AND host_id = ? AND valid_to IS NULL
+			ORDER BY ip ASC`, out[i].NetworkID, out[i].ID)
+		if err != nil {
+			return nil, err
+		}
+		for ipRows.Next() {
+			var ip string
+			if err := ipRows.Scan(&ip); err == nil {
+				out[i].ActiveIPs = append(out[i].ActiveIPs, ip)
+			}
+		}
+		_ = ipRows.Close()
+	}
+	return out, nil
+}
+
+func (s *Store) BindHostAddress(ctx context.Context, b store.AddressBinding) error {
+	if b.ID == "" {
+		b.ID = store.NewID()
+	}
+	if b.ValidFrom.IsZero() {
+		b.ValidFrom = time.Now().UTC()
+	}
+	if b.Source == "" {
+		b.Source = "observed"
+	}
+	newFrom := store.FormatTime(b.ValidFrom)
+	var newTo any
+	if b.ValidTo != nil {
+		if !b.ValidTo.After(b.ValidFrom) {
+			return store.ErrOverlapBinding
+		}
+		newTo = store.FormatTime(*b.ValidTo)
+	}
+
+	return s.withWriteTx(ctx, func(tx *sql.Tx) error {
+		var sameID string
+		err := tx.QueryRowContext(ctx, `
+			SELECT id FROM host_address_bindings
+			WHERE network_id = ? AND ip = ? AND host_id = ? AND valid_to IS NULL`,
+			b.NetworkID, b.IP, b.HostID).Scan(&sameID)
+		if err == nil && b.ValidTo == nil {
+			return nil
+		}
+
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE host_address_bindings
+			SET valid_to = ?
+			WHERE network_id = ? AND ip = ? AND valid_to IS NULL AND valid_from < ?`,
+			newFrom, b.NetworkID, b.IP, newFrom); err != nil {
+			return err
+		}
+
+		var overlapCnt int
+		if b.ValidTo == nil {
+			err = tx.QueryRowContext(ctx, `
+				SELECT COUNT(*) FROM host_address_bindings
+				WHERE network_id = ? AND ip = ?
+				  AND (valid_to IS NULL OR valid_to > ?)`,
+				b.NetworkID, b.IP, newFrom).Scan(&overlapCnt)
+		} else {
+			err = tx.QueryRowContext(ctx, `
+				SELECT COUNT(*) FROM host_address_bindings
+				WHERE network_id = ? AND ip = ?
+				  AND valid_from < ? AND (valid_to IS NULL OR valid_to > ?)`,
+				b.NetworkID, b.IP, newTo, newFrom).Scan(&overlapCnt)
+		}
+		if err != nil {
+			return err
+		}
+		if overlapCnt > 0 {
+			return store.ErrOverlapBinding
+		}
+
+		_, err = tx.ExecContext(ctx, `
+			INSERT INTO host_address_bindings (id, network_id, ip, host_id, mac, source, valid_from, valid_to)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+			b.ID, b.NetworkID, b.IP, b.HostID, b.MAC, b.Source, newFrom, newTo)
+		return err
+	})
+}
+
+func (s *Store) ResolveHostAt(ctx context.Context, networkID, ip string, at time.Time) (*store.HostRecord, error) {
+	ts := store.FormatTime(at.UTC())
+	var h store.HostRecord
+	var prot int
+	var cAt, uAt string
+	err := s.reader.QueryRowContext(ctx, `
+		SELECT h.id, h.network_id, h.display_name, h.role, h.mode, h.protected, h.agent_autonomy, h.notes, h.created_at, h.updated_at
+		FROM host_address_bindings b
+		JOIN hosts h ON h.network_id = b.network_id AND h.id = b.host_id
+		WHERE b.network_id = ? AND b.ip = ?
+		  AND b.valid_from <= ? AND (b.valid_to IS NULL OR b.valid_to > ?)
+		ORDER BY b.valid_from DESC
+		LIMIT 1`, networkID, ip, ts, ts).
+		Scan(&h.ID, &h.NetworkID, &h.DisplayName, &h.Role, &h.Mode, &prot, &h.AgentAutonomy, &h.Notes, &cAt, &uAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, store.ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	h.Protected = prot == 1
+	h.CreatedAt = store.ParseTime(cAt)
+	h.UpdatedAt = store.ParseTime(uAt)
+	return &h, nil
+}
+
+func (s *Store) BeginIngestBatch(ctx context.Context, agentID, bootEpoch string, batchSeq int64, payloadSHA256 string, recordCount int) (bool, error) {
+	var dup bool
+	err := s.withWriteTx(ctx, func(tx *sql.Tx) error {
+		var existingHash, status string
+		err := tx.QueryRowContext(ctx, `
+			SELECT payload_sha256, status FROM ingest_batches
+			WHERE agent_id = ? AND boot_epoch = ? AND batch_seq = ?`,
+			agentID, bootEpoch, batchSeq).Scan(&existingHash, &status)
+		if err == nil {
+			if existingHash != payloadSHA256 {
+				return store.ErrPayloadMismatch
+			}
+			if status == "committed" {
+				dup = true
+				return nil
+			}
+			return store.ErrBatchInProgress
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, `
+			INSERT INTO ingest_batches (agent_id, boot_epoch, batch_seq, payload_sha256, record_count, status, received_at)
+			VALUES (?, ?, ?, ?, ?, 'in_progress', ?)`,
+			agentID, bootEpoch, batchSeq, payloadSHA256, recordCount, store.FormatTime(time.Now().UTC()))
+		return err
+	})
+	return dup, err
+}
+
+func (s *Store) CommitIngestBatch(ctx context.Context, agentID, bootEpoch string, batchSeq int64) error {
+	return s.withWriteTx(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `
+			UPDATE ingest_batches SET status = 'committed', committed_at = ?
+			WHERE agent_id = ? AND boot_epoch = ? AND batch_seq = ?`,
+			store.FormatTime(time.Now().UTC()), agentID, bootEpoch, batchSeq)
+		return err
+	})
+}
+
+func (s *Store) AbortIngestBatch(ctx context.Context, agentID, bootEpoch string, batchSeq int64) error {
+	return s.withWriteTx(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `
+			DELETE FROM ingest_batches
+			WHERE agent_id = ? AND boot_epoch = ? AND batch_seq = ? AND status = 'in_progress'`,
+			agentID, bootEpoch, batchSeq)
+		return err
+	})
+}
+
+func (s *Store) InsertDNSObservation(ctx context.Context, obs store.DNSObservationRecord) error {
+	if obs.ID == "" {
+		obs.ID = store.NewID()
+	}
+	if obs.CNAMEJSON == "" {
+		obs.CNAMEJSON = "[]"
+	}
+	return s.withWriteTx(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `
+			INSERT INTO dns_observations (id, agent_id, network_id, host_id, client_ip, resolver_ip, sensor_source, qname, rrtype, rcode, resolved_ip, cname_chain_json, dns_ttl_sec, observed_at, expires_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			obs.ID, obs.AgentID, obs.NetworkID, obs.HostID, obs.ClientIP, obs.ResolverIP, obs.SensorSource,
+			obs.QName, obs.RRType, obs.RCode, obs.ResolvedIP, obs.CNAMEJSON, obs.DNSTTLSec,
+			store.FormatTime(obs.ObservedAt), store.FormatTime(obs.ExpiresAt))
+		return err
+	})
+}
+
+func (s *Store) LookupRecentDNS(ctx context.Context, networkID, hostID, resolvedIP string, at time.Time, maxLookback time.Duration) ([]store.DNSObservationRecord, error) {
+	since := store.FormatTime(at.UTC().Add(-maxLookback))
+	// Allow small clock skew (+5s) for out-of-order EVE timestamps, and require valid expiry
+	// (or TTL=0 immediate grace within 10s of observed_at).
+	until := store.FormatTime(at.UTC().Add(5 * time.Second))
+	atStr := store.FormatTime(at.UTC())
+	ttl0Cutoff := store.FormatTime(at.UTC().Add(-10 * time.Second))
+	rows, err := s.reader.QueryContext(ctx, `
+		SELECT id, agent_id, network_id, host_id, client_ip, resolver_ip, sensor_source, qname, rrtype, rcode, resolved_ip, cname_chain_json, dns_ttl_sec, observed_at, expires_at
+		FROM dns_observations
+		WHERE network_id = ? AND host_id = ? AND resolved_ip = ?
+		  AND observed_at >= ? AND observed_at <= ?
+		  AND (expires_at >= ? OR (dns_ttl_sec = 0 AND observed_at >= ?))
+		ORDER BY observed_at DESC
+		LIMIT 10`, networkID, hostID, resolvedIP, since, until, atStr, ttl0Cutoff)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]store.DNSObservationRecord, 0)
+	for rows.Next() {
+		var r store.DNSObservationRecord
+		var oAt, eAt string
+		if err := rows.Scan(&r.ID, &r.AgentID, &r.NetworkID, &r.HostID, &r.ClientIP, &r.ResolverIP, &r.SensorSource,
+			&r.QName, &r.RRType, &r.RCode, &r.ResolvedIP, &r.CNAMEJSON, &r.DNSTTLSec, &oAt, &eAt); err != nil {
+			return nil, err
+		}
+		r.ObservedAt = store.ParseTime(oAt)
+		r.ExpiresAt = store.ParseTime(eAt)
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) UpsertFlowSummary(ctx context.Context, f store.FlowSummaryRecord) (store.FlowUpsertResult, error) {
+	if f.ID == "" {
+		f.ID = store.NewID()
+	}
+	if f.State == "" {
+		f.State = "closed"
+	}
+	var res store.FlowUpsertResult
+	err := s.withWriteTx(ctx, func(tx *sql.Tx) error {
+		var prevOut, prevIn int64
+		var prevSNI, prevHost, prevMatched string
+		err := tx.QueryRowContext(ctx, `
+			SELECT bytes_out, bytes_in, sni, http_host, matched_domain
+			FROM flow_summaries
+			WHERE network_id = ? AND agent_id = ? AND sensor_instance_id = ? AND sensor_run_id = ? AND sensor_flow_id = ?`,
+			f.NetworkID, f.AgentID, f.SensorInstanceID, f.SensorRunID, f.SensorFlowID).
+			Scan(&prevOut, &prevIn, &prevSNI, &prevHost, &prevMatched)
+		if err == nil {
+			if f.BytesOut > prevOut {
+				res.DeltaBytesOut = f.BytesOut - prevOut
+			}
+			if f.BytesIn > prevIn {
+				res.DeltaBytesIn = f.BytesIn - prevIn
+			}
+			if prevMatched != "" {
+				res.ExistingDomain = prevMatched
+			} else if prevSNI != "" {
+				res.ExistingDomain = prevSNI
+			} else if prevHost != "" {
+				res.ExistingDomain = prevHost
+			}
+		} else if errors.Is(err, sql.ErrNoRows) {
+			res.DeltaBytesOut = f.BytesOut
+			res.DeltaBytesIn = f.BytesIn
+		} else {
+			return err
+		}
+
+		_, err = tx.ExecContext(ctx, `
+			INSERT INTO flow_summaries (id, agent_id, sensor_instance_id, sensor_run_id, sensor_flow_id, capture_point, network_id, host_id, src_ip, src_port, dst_ip, l4_proto, dst_port, sni, http_host, matched_domain, app_proto, bytes_out, bytes_in, duration_sec, started_at, ended_at, state)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			ON CONFLICT(network_id, agent_id, sensor_instance_id, sensor_run_id, sensor_flow_id) DO UPDATE SET
+				sni = CASE WHEN excluded.sni != '' THEN excluded.sni ELSE flow_summaries.sni END,
+				http_host = CASE WHEN excluded.http_host != '' THEN excluded.http_host ELSE flow_summaries.http_host END,
+				matched_domain = CASE WHEN excluded.matched_domain != '' THEN excluded.matched_domain ELSE flow_summaries.matched_domain END,
+				app_proto = CASE WHEN excluded.app_proto != '' THEN excluded.app_proto ELSE flow_summaries.app_proto END,
+				bytes_out = MAX(flow_summaries.bytes_out, excluded.bytes_out),
+				bytes_in = MAX(flow_summaries.bytes_in, excluded.bytes_in),
+				duration_sec = MAX(flow_summaries.duration_sec, excluded.duration_sec),
+				ended_at = MAX(flow_summaries.ended_at, excluded.ended_at),
+				state = CASE WHEN excluded.state = 'closed' THEN 'closed' ELSE flow_summaries.state END
+		`, f.ID, f.AgentID, f.SensorInstanceID, f.SensorRunID, f.SensorFlowID, f.CapturePoint, f.NetworkID, f.HostID,
+			f.SrcIP, f.SrcPort, f.DstIP, f.L4Proto, f.DstPort, f.SNI, f.HTTPHost, f.MatchedDomain, f.AppProto,
+			f.BytesOut, f.BytesIn, f.DurationSec, store.FormatTime(f.StartedAt), store.FormatTime(f.EndedAt), f.State)
+		return err
+	})
+	return res, err
+}
+
+func (s *Store) UpdateFlowMatchedDomain(ctx context.Context, networkID, agentID, sensorInstanceID, sensorRunID, sensorFlowID, matchedDomain string) error {
+	return s.withWriteTx(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `
+			UPDATE flow_summaries SET matched_domain = ?
+			WHERE network_id = ? AND agent_id = ? AND sensor_instance_id = ? AND sensor_run_id = ? AND sensor_flow_id = ?
+			  AND matched_domain = ''`,
+			matchedDomain, networkID, agentID, sensorInstanceID, sensorRunID, sensorFlowID)
+		return err
+	})
+}
+
+func (s *Store) ListFlowTimeline(ctx context.Context, q store.FlowTimelineQuery) ([]store.FlowSummaryRecord, error) {
+	if len(q.NetworkIDs) == 0 {
+		return []store.FlowSummaryRecord{}, nil
+	}
+	limit := store.NormalizeLimit(q.Limit, 50, 200)
+	ph, args := inClause(q.NetworkIDs)
+	where := []string{"network_id IN (" + ph + ")"}
+	if q.HostID != "" {
+		where = append(where, "host_id = ?")
+		args = append(args, q.HostID)
+	}
+	if q.Target != "" {
+		where = append(where, "(matched_domain = ? OR sni = ? OR http_host = ? OR dst_ip = ?)")
+		args = append(args, q.Target, q.Target, q.Target, q.Target)
+	}
+	if q.Since != nil {
+		where = append(where, "started_at >= ?")
+		args = append(args, store.FormatTime(*q.Since))
+	}
+	if q.Until != nil {
+		where = append(where, "started_at <= ?")
+		args = append(args, store.FormatTime(*q.Until))
+	}
+	args = append(args, limit, q.Offset)
+	rows, err := s.reader.QueryContext(ctx, `
+		SELECT id, agent_id, sensor_instance_id, sensor_run_id, sensor_flow_id, capture_point, network_id, host_id, src_ip, src_port, dst_ip, l4_proto, dst_port, sni, http_host, matched_domain, app_proto, bytes_out, bytes_in, duration_sec, started_at, ended_at, state
+		FROM flow_summaries
+		WHERE `+strings.Join(where, " AND ")+`
+		ORDER BY started_at DESC
+		LIMIT ? OFFSET ?`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]store.FlowSummaryRecord, 0)
+	for rows.Next() {
+		var r store.FlowSummaryRecord
+		var sAt, eAt string
+		if err := rows.Scan(&r.ID, &r.AgentID, &r.SensorInstanceID, &r.SensorRunID, &r.SensorFlowID, &r.CapturePoint, &r.NetworkID, &r.HostID,
+			&r.SrcIP, &r.SrcPort, &r.DstIP, &r.L4Proto, &r.DstPort, &r.SNI, &r.HTTPHost, &r.MatchedDomain, &r.AppProto,
+			&r.BytesOut, &r.BytesIn, &r.DurationSec, &sAt, &eAt, &r.State); err != nil {
+			return nil, err
+		}
+		r.StartedAt = store.ParseTime(sAt)
+		r.EndedAt = store.ParseTime(eAt)
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) InsertExternalSignal(ctx context.Context, sig store.ExternalSignalRecord) (bool, error) {
+	if sig.ID == "" {
+		sig.ID = store.NewID()
+	}
+	if sig.RawSummaryJSON == "" {
+		sig.RawSummaryJSON = "{}"
+	}
+	var inserted bool
+	err := s.withWriteTx(ctx, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx, `
+			INSERT INTO external_signals (id, agent_id, sensor_instance_id, sensor_run_id, source_event_id, network_id, host_id, source, signal_type, sensor_flow_id, indicator, severity, signature_or_scenario, raw_summary_json, observed_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			ON CONFLICT(network_id, agent_id, sensor_instance_id, sensor_run_id, source_event_id) DO NOTHING`,
+			sig.ID, sig.AgentID, sig.SensorInstanceID, sig.SensorRunID, sig.SourceEventID, sig.NetworkID, sig.HostID,
+			sig.Source, sig.SignalType, sig.SensorFlowID, sig.Indicator, sig.Severity, sig.SignatureOrScenario,
+			sig.RawSummaryJSON, store.FormatTime(sig.ObservedAt))
+		if err != nil {
+			return err
+		}
+		n, _ := res.RowsAffected()
+		inserted = n > 0
+		return nil
+	})
+	return inserted, err
+}
+
+func (s *Store) ListExternalSignalsForHost(ctx context.Context, networkID, hostID string, limit int) ([]store.ExternalSignalRecord, error) {
+	limit = store.NormalizeLimit(limit, 20, 100)
+	rows, err := s.reader.QueryContext(ctx, `
+		SELECT id, agent_id, sensor_instance_id, sensor_run_id, source_event_id, network_id, host_id, source, signal_type, sensor_flow_id, indicator, severity, signature_or_scenario, raw_summary_json, observed_at
+		FROM external_signals
+		WHERE network_id = ? AND host_id = ?
+		ORDER BY observed_at DESC
+		LIMIT ?`, networkID, hostID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]store.ExternalSignalRecord, 0)
+	for rows.Next() {
+		var r store.ExternalSignalRecord
+		var oAt string
+		if err := rows.Scan(&r.ID, &r.AgentID, &r.SensorInstanceID, &r.SensorRunID, &r.SourceEventID, &r.NetworkID, &r.HostID,
+			&r.Source, &r.SignalType, &r.SensorFlowID, &r.Indicator, &r.Severity, &r.SignatureOrScenario,
+			&r.RawSummaryJSON, &oAt); err != nil {
+			return nil, err
+		}
+		r.ObservedAt = store.ParseTime(oAt)
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) BaselineExists(ctx context.Context, networkID, hostID, targetType, target, l4Proto string, dstPort int) (bool, error) {
+	var id string
+	err := s.reader.QueryRowContext(ctx, `
+		SELECT id FROM egress_baselines
+		WHERE network_id = ? AND host_id = ? AND target_type = ? AND target = ? AND l4_proto = ? AND dst_port = ?`,
+		networkID, hostID, targetType, target, l4Proto, dstPort).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+func (s *Store) UpsertBaseline(ctx context.Context, b store.BaselineRecord) (bool, error) {
+	if b.ID == "" {
+		b.ID = store.NewID()
+	}
+	var isNew bool
+	err := s.withWriteTx(ctx, func(tx *sql.Tx) error {
+		var existingID, existingSources string
+		err := tx.QueryRowContext(ctx, `
+			SELECT id, signal_sources FROM egress_baselines
+			WHERE network_id = ? AND host_id = ? AND target_type = ? AND target = ? AND l4_proto = ? AND dst_port = ?`,
+			b.NetworkID, b.HostID, b.TargetType, b.Target, b.L4Proto, b.DstPort).Scan(&existingID, &existingSources)
+		if errors.Is(err, sql.ErrNoRows) {
+			isNew = true
+			if b.HitCount <= 0 {
+				b.HitCount = 1
+			}
+			_, err = tx.ExecContext(ctx, `
+				INSERT INTO egress_baselines (id, network_id, host_id, target_type, target, etld_plus_one, l4_proto, dst_port, signal_sources, first_seen, last_seen, hit_count, bytes_out_total, bytes_in_total, max_flow_duration_sec, beacon_score)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				b.ID, b.NetworkID, b.HostID, b.TargetType, b.Target, b.ETLDPlusOne, b.L4Proto, b.DstPort,
+				store.MergeCSV("", b.SignalSources), store.FormatTime(b.FirstSeen), store.FormatTime(b.LastSeen),
+				b.HitCount, b.BytesOutTotal, b.BytesInTotal, b.MaxFlowDurationSec, b.BeaconScore)
+			return err
+		}
+		if err != nil {
+			return err
+		}
+		inc := b.HitCount
+		if inc <= 0 {
+			inc = 1
+		}
+		merged := store.MergeCSV(existingSources, b.SignalSources)
+		_, err = tx.ExecContext(ctx, `
+			UPDATE egress_baselines SET
+				signal_sources = ?,
+				last_seen = MAX(last_seen, ?),
+				hit_count = hit_count + ?,
+				bytes_out_total = bytes_out_total + ?,
+				bytes_in_total = bytes_in_total + ?,
+				max_flow_duration_sec = MAX(max_flow_duration_sec, ?),
+				beacon_score = MAX(beacon_score, ?)
+			WHERE id = ?`,
+			merged, store.FormatTime(b.LastSeen), inc, b.BytesOutTotal, b.BytesInTotal,
+			b.MaxFlowDurationSec, b.BeaconScore, existingID)
+		return err
+	})
+	return isNew, err
+}
+
+func (s *Store) CountNewBaselinesSince(ctx context.Context, networkID, hostID string, since time.Time) (int, error) {
+	var cnt int
+	err := s.reader.QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM egress_baselines
+		WHERE network_id = ? AND host_id = ? AND first_seen >= ?`,
+		networkID, hostID, store.FormatTime(since)).Scan(&cnt)
+	return cnt, err
+}
+
+func (s *Store) ListBaselines(ctx context.Context, q store.BaselineQuery) ([]store.BaselineRecord, error) {
+	if len(q.NetworkIDs) == 0 {
+		return []store.BaselineRecord{}, nil
+	}
+	limit := store.NormalizeLimit(q.Limit, 50, 200)
+	ph, args := inClause(q.NetworkIDs)
+	where := []string{"network_id IN (" + ph + ")"}
+	if q.HostID != "" {
+		where = append(where, "host_id = ?")
+		args = append(args, q.HostID)
+	}
+	if q.TargetType != "" {
+		where = append(where, "target_type = ?")
+		args = append(args, q.TargetType)
+	}
+	if q.Search != "" {
+		where = append(where, "(target LIKE ? OR etld_plus_one LIKE ?)")
+		pat := "%" + q.Search + "%"
+		args = append(args, pat, pat)
+	}
+	args = append(args, limit, q.Offset)
+	rows, err := s.reader.QueryContext(ctx, `
+		SELECT id, network_id, host_id, target_type, target, etld_plus_one, l4_proto, dst_port, signal_sources, first_seen, last_seen, hit_count, bytes_out_total, bytes_in_total, max_flow_duration_sec, beacon_score
+		FROM egress_baselines
+		WHERE `+strings.Join(where, " AND ")+`
+		ORDER BY last_seen DESC
+		LIMIT ? OFFSET ?`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]store.BaselineRecord, 0)
+	for rows.Next() {
+		var r store.BaselineRecord
+		var fAt, lAt string
+		if err := rows.Scan(&r.ID, &r.NetworkID, &r.HostID, &r.TargetType, &r.Target, &r.ETLDPlusOne,
+			&r.L4Proto, &r.DstPort, &r.SignalSources, &fAt, &lAt, &r.HitCount,
+			&r.BytesOutTotal, &r.BytesInTotal, &r.MaxFlowDurationSec, &r.BeaconScore); err != nil {
+			return nil, err
+		}
+		r.FirstSeen = store.ParseTime(fAt)
+		r.LastSeen = store.ParseTime(lAt)
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) UpsertActiveReview(ctx context.Context, r store.ReviewItemRecord) (bool, *store.ReviewItemRecord, error) {
+	now := time.Now().UTC()
+	if r.ID == "" {
+		r.ID = store.NewID()
+	}
+	if r.Status == "" {
+		r.Status = "needs_human"
+	}
+	if r.CreatedAt.IsZero() {
+		r.CreatedAt = now
+	}
+	if r.UpdatedAt.IsZero() {
+		r.UpdatedAt = now
+	}
+	if r.EvidenceJSON == "" {
+		r.EvidenceJSON = "{}"
+	}
+	var created bool
+	var out store.ReviewItemRecord
+	err := s.withWriteTx(ctx, func(tx *sql.Tx) error {
+		var existingID, existingReasons string
+		var existingRisk int
+		var existingVer, existingOcc int64
+		err := tx.QueryRowContext(ctx, `
+			SELECT id, trigger_reasons_json, risk_score, version, occurrence_count
+			FROM review_items
+			WHERE network_id = ? AND host_id = ? AND target_type = ? AND target = ? AND l4_proto = ? AND dst_port = ?
+			  AND status IN ('new', 'enriching', 'agent_triaged', 'needs_human')`,
+			r.NetworkID, r.HostID, r.TargetType, r.Target, r.L4Proto, r.DstPort).
+			Scan(&existingID, &existingReasons, &existingRisk, &existingVer, &existingOcc)
+		if errors.Is(err, sql.ErrNoRows) {
+			created = true
+			reasonsJSON := store.MarshalStringSlice(r.TriggerReasons)
+			if _, err := tx.ExecContext(ctx, `
+				INSERT INTO review_items (id, network_id, host_id, target_type, target, l4_proto, dst_port, trigger_reasons_json, status, risk_score, version, evidence_digest, evidence_json, occurrence_count, created_at, updated_at)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 1, ?, ?)`,
+				r.ID, r.NetworkID, r.HostID, r.TargetType, r.Target, r.L4Proto, r.DstPort,
+				reasonsJSON, r.Status, r.RiskScore, r.EvidenceDigest, r.EvidenceJSON,
+				store.FormatTime(r.CreatedAt), store.FormatTime(r.UpdatedAt)); err != nil {
+				return err
+			}
+			out = r
+			out.Version = 1
+			out.OccurrenceCount = 1
+			out.TriggerReasons = store.MergeStringSlices(r.TriggerReasons, nil)
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		mergedReasons := store.MergeStringSlices(store.UnmarshalStringSlice(existingReasons), r.TriggerReasons)
+		newRisk := existingRisk
+		replaceEvidence := false
+		if r.RiskScore >= existingRisk {
+			newRisk = r.RiskScore
+			replaceEvidence = r.EvidenceDigest != "" && r.EvidenceJSON != "{}"
+		}
+		if replaceEvidence {
+			_, err = tx.ExecContext(ctx, `
+				UPDATE review_items SET
+					trigger_reasons_json = ?,
+					risk_score = ?,
+					version = version + 1,
+					evidence_digest = ?,
+					evidence_json = ?,
+					occurrence_count = occurrence_count + 1,
+					updated_at = ?
+				WHERE id = ?`,
+				store.MarshalStringSlice(mergedReasons), newRisk, r.EvidenceDigest, r.EvidenceJSON, store.FormatTime(now), existingID)
+		} else {
+			_, err = tx.ExecContext(ctx, `
+				UPDATE review_items SET
+					trigger_reasons_json = ?,
+					version = version + 1,
+					occurrence_count = occurrence_count + 1,
+					updated_at = ?
+				WHERE id = ?`,
+				store.MarshalStringSlice(mergedReasons), store.FormatTime(now), existingID)
+		}
+		if err != nil {
+			return err
+		}
+		out = r
+		out.ID = existingID
+		out.TriggerReasons = mergedReasons
+		out.RiskScore = newRisk
+		out.Version = existingVer + 1
+		out.OccurrenceCount = existingOcc + 1
+		out.UpdatedAt = now
+		return nil
+	})
+	if err != nil {
+		return false, nil, err
+	}
+	return created, &out, nil
+}
+
+func (s *Store) CountActiveReviews(ctx context.Context, networkID, hostID string) (int, error) {
+	var cnt int
+	err := s.reader.QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM review_items
+		WHERE network_id = ? AND host_id = ? AND status IN ('new','enriching','agent_triaged','needs_human')`,
+		networkID, hostID).Scan(&cnt)
+	return cnt, err
+}
+
+func (s *Store) ListReviewItems(ctx context.Context, q store.ReviewQuery) ([]store.ReviewItemRecord, error) {
+	if len(q.NetworkIDs) == 0 {
+		return []store.ReviewItemRecord{}, nil
+	}
+	limit := store.NormalizeLimit(q.Limit, 50, 200)
+	ph, args := inClause(q.NetworkIDs)
+	where := []string{"network_id IN (" + ph + ")"}
+	if q.HostID != "" {
+		where = append(where, "host_id = ?")
+		args = append(args, q.HostID)
+	}
+	if q.Status != "" {
+		where = append(where, "status = ?")
+		args = append(args, q.Status)
+	}
+	if q.MinRisk > 0 {
+		where = append(where, "risk_score >= ?")
+		args = append(args, q.MinRisk)
+	}
+	if q.TriggerReason != "" {
+		where = append(where, "EXISTS (SELECT 1 FROM json_each(review_items.trigger_reasons_json) WHERE value = ?)")
+		args = append(args, q.TriggerReason)
+	}
+	args = append(args, limit, q.Offset)
+	rows, err := s.reader.QueryContext(ctx, `
+		SELECT id, network_id, host_id, target_type, target, l4_proto, dst_port, trigger_reasons_json, status, risk_score, version, evidence_digest, evidence_json, occurrence_count, created_at, updated_at, resolved_at, resolved_by
+		FROM review_items
+		WHERE `+strings.Join(where, " AND ")+`
+		ORDER BY risk_score DESC, updated_at DESC
+		LIMIT ? OFFSET ?`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]store.ReviewItemRecord, 0)
+	for rows.Next() {
+		var r store.ReviewItemRecord
+		var reasonsRaw, cAt, uAt string
+		var resAt sql.NullString
+		if err := rows.Scan(&r.ID, &r.NetworkID, &r.HostID, &r.TargetType, &r.Target, &r.L4Proto, &r.DstPort,
+			&reasonsRaw, &r.Status, &r.RiskScore, &r.Version, &r.EvidenceDigest, &r.EvidenceJSON,
+			&r.OccurrenceCount, &cAt, &uAt, &resAt, &r.ResolvedBy); err != nil {
+			return nil, err
+		}
+		r.TriggerReasons = store.UnmarshalStringSlice(reasonsRaw)
+		r.CreatedAt = store.ParseTime(cAt)
+		r.UpdatedAt = store.ParseTime(uAt)
+		if resAt.Valid {
+			t := store.ParseTime(resAt.String)
+			r.ResolvedAt = &t
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) GetReviewDetail(ctx context.Context, networkIDs []string, reviewID string) (*store.ReviewDetail, error) {
+	if len(networkIDs) == 0 {
+		return nil, store.ErrNotFound
+	}
+	ph, args := inClause(networkIDs)
+	args = append([]any{reviewID}, args...)
+	var r store.ReviewItemRecord
+	var reasonsRaw, cAt, uAt string
+	var resAt sql.NullString
+	err := s.reader.QueryRowContext(ctx, `
+		SELECT id, network_id, host_id, target_type, target, l4_proto, dst_port, trigger_reasons_json, status, risk_score, version, evidence_digest, evidence_json, occurrence_count, created_at, updated_at, resolved_at, resolved_by
+		FROM review_items WHERE id = ? AND network_id IN (`+ph+`)`, args...).
+		Scan(&r.ID, &r.NetworkID, &r.HostID, &r.TargetType, &r.Target, &r.L4Proto, &r.DstPort,
+			&reasonsRaw, &r.Status, &r.RiskScore, &r.Version, &r.EvidenceDigest, &r.EvidenceJSON,
+			&r.OccurrenceCount, &cAt, &uAt, &resAt, &r.ResolvedBy)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, store.ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	r.TriggerReasons = store.UnmarshalStringSlice(reasonsRaw)
+	r.CreatedAt = store.ParseTime(cAt)
+	r.UpdatedAt = store.ParseTime(uAt)
+	if resAt.Valid {
+		t := store.ParseTime(resAt.String)
+		r.ResolvedAt = &t
+	}
+
+	host, _ := s.GetHost(ctx, r.NetworkID, r.HostID)
+	signals, _ := s.ListExternalSignalsForHost(ctx, r.NetworkID, r.HostID, 20)
+
+	aRows, err := s.reader.QueryContext(ctx, `
+		SELECT id, review_item_id, actor_type, actor_id, provider, model_name, prompt_version, evidence_digest, recommended_action, risk_score, confidence, reasoning, evidence_refs_json, created_at
+		FROM agent_assessments WHERE review_item_id = ? ORDER BY created_at DESC LIMIT 20`, reviewID)
+	if err != nil {
+		return nil, err
+	}
+	defer aRows.Close()
+	assessments := make([]store.AssessmentRecord, 0)
+	for aRows.Next() {
+		var a store.AssessmentRecord
+		var ts string
+		if err := aRows.Scan(&a.ID, &a.ReviewItemID, &a.ActorType, &a.ActorID, &a.Provider, &a.ModelName,
+			&a.PromptVersion, &a.EvidenceDigest, &a.RecommendedAction, &a.RiskScore, &a.Confidence,
+			&a.Reasoning, &a.EvidenceRefsJSON, &ts); err != nil {
+			return nil, err
+		}
+		a.CreatedAt = store.ParseTime(ts)
+		assessments = append(assessments, a)
+	}
+	return &store.ReviewDetail{
+		Item:            r,
+		Host:            host,
+		Assessments:     assessments,
+		ExternalSignals: signals,
+	}, nil
+}
+
+func (s *Store) InsertAssessment(ctx context.Context, a store.AssessmentRecord) error {
+	if a.ID == "" {
+		a.ID = store.NewID()
+	}
+	if a.CreatedAt.IsZero() {
+		a.CreatedAt = time.Now().UTC()
+	}
+	if a.EvidenceRefsJSON == "" {
+		a.EvidenceRefsJSON = "[]"
+	}
+	return s.withWriteTx(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `
+			INSERT INTO agent_assessments (id, review_item_id, actor_type, actor_id, provider, model_name, prompt_version, evidence_digest, recommended_action, risk_score, confidence, reasoning, evidence_refs_json, created_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			a.ID, a.ReviewItemID, a.ActorType, a.ActorID, a.Provider, a.ModelName, a.PromptVersion,
+			a.EvidenceDigest, a.RecommendedAction, a.RiskScore, a.Confidence, a.Reasoning,
+			a.EvidenceRefsJSON, store.FormatTime(a.CreatedAt))
+		return err
+	})
+}
+
+func (s *Store) ListPolicyRules(ctx context.Context, networkIDs []string, scopeType, scopeID string) ([]store.PolicyRuleRecord, error) {
+	if len(networkIDs) == 0 {
+		return []store.PolicyRuleRecord{}, nil
+	}
+	ph, args := inClause(networkIDs)
+	where := []string{"network_id IN (" + ph + ")"}
+	if scopeType != "" {
+		where = append(where, "scope_type = ?")
+		args = append(args, scopeType)
+	}
+	if scopeID != "" {
+		where = append(where, "scope_id = ?")
+		args = append(args, scopeID)
+	}
+	rows, err := s.reader.QueryContext(ctx, `
+		SELECT id, network_id, scope_type, scope_id, action, match_type, pattern, l4_proto, dst_port, expires_at, created_by, reason, enabled, created_at, revoked_at
+		FROM policy_rules WHERE `+strings.Join(where, " AND ")+` ORDER BY created_at DESC LIMIT 200`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanSQLiteRules(rows)
+}
+
+func (s *Store) ListActivePolicyRules(ctx context.Context, networkID string, now time.Time) ([]store.PolicyRuleRecord, error) {
+	rows, err := s.reader.QueryContext(ctx, `
+		SELECT id, network_id, scope_type, scope_id, action, match_type, pattern, l4_proto, dst_port, expires_at, created_by, reason, enabled, created_at, revoked_at
+		FROM policy_rules
+		WHERE network_id = ? AND enabled = 1 AND revoked_at IS NULL
+		  AND (expires_at IS NULL OR expires_at > ?)
+		ORDER BY created_at DESC`, networkID, store.FormatTime(now.UTC()))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanSQLiteRules(rows)
+}
+
+func scanSQLiteRules(rows *sql.Rows) ([]store.PolicyRuleRecord, error) {
+	out := make([]store.PolicyRuleRecord, 0)
+	for rows.Next() {
+		var r store.PolicyRuleRecord
+		var expAt, revAt sql.NullString
+		var en int
+		var cAt string
+		if err := rows.Scan(&r.ID, &r.NetworkID, &r.ScopeType, &r.ScopeID, &r.Action, &r.MatchType, &r.Pattern,
+			&r.L4Proto, &r.DstPort, &expAt, &r.CreatedBy, &r.Reason, &en, &cAt, &revAt); err != nil {
+			return nil, err
+		}
+		r.Enabled = en == 1
+		r.CreatedAt = store.ParseTime(cAt)
+		if expAt.Valid {
+			t := store.ParseTime(expAt.String)
+			r.ExpiresAt = &t
+		}
+		if revAt.Valid {
+			t := store.ParseTime(revAt.String)
+			r.RevokedAt = &t
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) ListAuditLog(ctx context.Context, networkIDs []string, limit int) ([]store.PolicyAuditRecord, error) {
+	if len(networkIDs) == 0 {
+		return []store.PolicyAuditRecord{}, nil
+	}
+	limit = store.NormalizeLimit(limit, 50, 200)
+	ph, args := inClause(networkIDs)
+	args = append(args, limit)
+	rows, err := s.reader.QueryContext(ctx, `
+		SELECT id, network_id, revision, actor_type, actor_id, token_id, request_id, idempotency_key, action, target_ref, old_value_json, new_value_json, reason, created_at
+		FROM policy_audit_log WHERE network_id IN (`+ph+`) ORDER BY created_at DESC LIMIT ?`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]store.PolicyAuditRecord, 0)
+	for rows.Next() {
+		var r store.PolicyAuditRecord
+		var cAt string
+		if err := rows.Scan(&r.ID, &r.NetworkID, &r.Revision, &r.ActorType, &r.ActorID, &r.TokenID,
+			&r.RequestID, &r.IdempotencyKey, &r.Action, &r.TargetRef, &r.OldValueJSON, &r.NewValueJSON,
+			&r.Reason, &cAt); err != nil {
+			return nil, err
+		}
+		r.CreatedAt = store.ParseTime(cAt)
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) EnqueueAlert(ctx context.Context, a store.AlertOutboxRecord) (bool, error) {
+	if a.ID == "" {
+		a.ID = store.NewID()
+	}
+	now := time.Now().UTC()
+	if a.CreatedAt.IsZero() {
+		a.CreatedAt = now
+	}
+	if a.NextAttempt.IsZero() {
+		a.NextAttempt = now
+	}
+	var enqueued bool
+	err := s.withWriteTx(ctx, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx, `
+			INSERT INTO alert_outbox (id, network_id, review_item_id, dedup_key, severity, title, body, status, attempts, last_error, next_attempt, created_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', 0, '', ?, ?)
+			ON CONFLICT(dedup_key) DO NOTHING`,
+			a.ID, a.NetworkID, a.ReviewItemID, a.DedupKey, a.Severity, a.Title, a.Body,
+			store.FormatTime(a.NextAttempt), store.FormatTime(a.CreatedAt))
+		if err != nil {
+			return err
+		}
+		n, _ := res.RowsAffected()
+		enqueued = n > 0
+		return nil
+	})
+	return enqueued, err
+}
+
+func (s *Store) ClaimPendingAlerts(ctx context.Context, limit int, now time.Time, lease time.Duration) ([]store.AlertOutboxRecord, error) {
+	limit = store.NormalizeLimit(limit, 20, 100)
+	if lease <= 0 {
+		lease = 2 * time.Minute
+	}
+	nowStr := store.FormatTime(now.UTC())
+	leaseUntil := store.FormatTime(now.UTC().Add(lease))
+	out := make([]store.AlertOutboxRecord, 0)
+
+	err := s.withWriteTx(ctx, func(tx *sql.Tx) error {
+		rows, err := tx.QueryContext(ctx, `
+			SELECT id, network_id, review_item_id, dedup_key, severity, title, body, status, attempts, last_error, next_attempt, created_at
+			FROM alert_outbox
+			WHERE status = 'pending' AND next_attempt <= ?
+			ORDER BY created_at ASC
+			LIMIT ?`, nowStr, limit)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		var ids []string
+		for rows.Next() {
+			var r store.AlertOutboxRecord
+			var nAt, cAt string
+			if err := rows.Scan(&r.ID, &r.NetworkID, &r.ReviewItemID, &r.DedupKey, &r.Severity,
+				&r.Title, &r.Body, &r.Status, &r.Attempts, &r.LastError, &nAt, &cAt); err != nil {
+				return err
+			}
+			r.NextAttempt = store.ParseTime(nAt)
+			r.CreatedAt = store.ParseTime(cAt)
+			out = append(out, r)
+			ids = append(ids, r.ID)
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		for _, id := range ids {
+			if _, err := tx.ExecContext(ctx, `UPDATE alert_outbox SET next_attempt = ? WHERE id = ?`, leaseUntil, id); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	return out, err
+}
+
+func (s *Store) MarkAlertResult(ctx context.Context, id string, sent bool, errMsg string, nextRetry *time.Time) error {
+	now := time.Now().UTC()
+	return s.withWriteTx(ctx, func(tx *sql.Tx) error {
+		if sent {
+			_, err := tx.ExecContext(ctx, `
+				UPDATE alert_outbox SET status = 'sent', attempts = attempts + 1, last_error = '', sent_at = ?
+				WHERE id = ? AND status = 'pending'`, store.FormatTime(now), id)
+			return err
+		}
+		if nextRetry != nil {
+			_, err := tx.ExecContext(ctx, `
+				UPDATE alert_outbox SET status = 'pending', attempts = attempts + 1, last_error = ?, next_attempt = ?
+				WHERE id = ? AND status = 'pending'`, errMsg, store.FormatTime(*nextRetry), id)
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `
+			UPDATE alert_outbox SET status = 'failed', attempts = attempts + 1, last_error = ?
+			WHERE id = ? AND status = 'pending'`, errMsg, id)
+		return err
+	})
+}
+
+func inClause(vals []string) (string, []any) {
+	ph := make([]string, len(vals))
+	args := make([]any, len(vals))
+	for i, v := range vals {
+		ph[i] = "?"
+		args[i] = v
+	}
+	return strings.Join(ph, ","), args
+}

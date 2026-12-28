@@ -1,0 +1,114 @@
+package store
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+)
+
+// FixedWidthUTC is a 27-character fixed-width UTC timestamp with microsecond precision
+// matching PostgreSQL TIMESTAMPTZ precision and preserving strict lexicographical order in SQLite.
+const FixedWidthUTC = "2006-01-02T15:04:05.000000Z"
+
+func NewID() string {
+	id, err := uuid.NewV7()
+	if err != nil {
+		return uuid.NewString()
+	}
+	return id.String()
+}
+
+func FormatTime(t time.Time) string {
+	return t.UTC().Truncate(time.Microsecond).Format(FixedWidthUTC)
+}
+
+func ParseTime(s string) time.Time {
+	if s == "" {
+		return time.Time{}
+	}
+	if t, err := time.Parse(FixedWidthUTC, s); err == nil {
+		return t.UTC()
+	}
+	if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
+		return t.UTC()
+	}
+	if t, err := time.Parse(time.RFC3339, s); err == nil {
+		return t.UTC()
+	}
+	return time.Time{}
+}
+
+func MergeStringSlices(a, b []string) []string {
+	set := make(map[string]struct{}, len(a)+len(b))
+	for _, v := range a {
+		v = strings.TrimSpace(v)
+		if v != "" {
+			set[v] = struct{}{}
+		}
+	}
+	for _, v := range b {
+		v = strings.TrimSpace(v)
+		if v != "" {
+			set[v] = struct{}{}
+		}
+	}
+	out := make([]string, 0, len(set))
+	for v := range set {
+		out = append(out, v)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func MergeCSV(a, b string) string {
+	var parts []string
+	if a != "" {
+		parts = append(parts, strings.Split(a, ",")...)
+	}
+	if b != "" {
+		parts = append(parts, strings.Split(b, ",")...)
+	}
+	return strings.Join(MergeStringSlices(parts, nil), ",")
+}
+
+func MarshalStringSlice(s []string) string {
+	if len(s) == 0 {
+		return "[]"
+	}
+	b, err := json.Marshal(MergeStringSlices(s, nil))
+	if err != nil {
+		return "[]"
+	}
+	return string(b)
+}
+
+func UnmarshalStringSlice(raw string) []string {
+	if raw == "" {
+		return nil
+	}
+	var out []string
+	if err := json.Unmarshal([]byte(raw), &out); err != nil {
+		return nil
+	}
+	return out
+}
+
+func SHA256Hex(b []byte) string {
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
+}
+
+func NormalizeLimit(limit, def, max int) int {
+	if limit <= 0 {
+		return def
+	}
+	if limit > max {
+		return max
+	}
+	return limit
+}

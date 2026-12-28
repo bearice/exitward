@@ -1,0 +1,237 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Exitward — Egress Observability Console</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0f1419;
+      --panel: #171f27;
+      --border: #26323f;
+      --text: #e6edf3;
+      --muted: #8b9bb0;
+      --accent: #4aa3ff;
+      --high: #f85149;
+      --med: #d29922;
+      --ok: #3fb950;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: ui-sans-serif, system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--text); }
+    header { display: flex; justify-content: space-between; align-items: center; padding: 14px 20px; border-bottom: 1px solid var(--border); background: var(--panel); gap: 12px; flex-wrap: wrap; }
+    h1 { margin: 0; font-size: 18px; letter-spacing: 0.3px; }
+    .token-box { display: flex; gap: 8px; align-items: center; }
+    input, button, select { background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 7px 10px; font-size: 13px; }
+    button { cursor: pointer; background: #1f2b38; }
+    button:hover { border-color: var(--accent); }
+    nav { display: flex; gap: 8px; padding: 12px 20px; border-bottom: 1px solid var(--border); }
+    nav button.active { border-color: var(--accent); color: var(--accent); }
+    main { padding: 18px 20px; max-width: 1320px; margin: 0 auto; }
+    .card { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 14px; margin-bottom: 14px; overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); vertical-align: top; }
+    th { color: var(--muted); font-weight: 600; }
+    .badge { display: inline-block; padding: 2px 7px; border-radius: 999px; font-size: 11px; border: 1px solid var(--border); margin-right: 4px; }
+    .risk-high { color: var(--high); border-color: var(--high); }
+    .risk-med { color: var(--med); border-color: var(--med); }
+    .risk-low { color: var(--ok); border-color: var(--ok); }
+    .muted { color: var(--muted); font-size: 12px; }
+    pre { background: var(--bg); padding: 10px; border-radius: 6px; border: 1px solid var(--border); overflow-x: auto; font-size: 12px; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Exitward — Egress Observability (Phase 1 Read-Only)</h1>
+    <div class="token-box">
+      <input id="token" type="password" placeholder="Bearer API Token (read / admin)" size="34" />
+      <button id="saveToken">Connect</button>
+    </div>
+  </header>
+  <nav>
+    <button data-tab="reviews" class="active">Review Inbox</button>
+    <button data-tab="hosts">Hosts &amp; Baselines</button>
+    <button data-tab="flows">Flow Timeline</button>
+    <button data-tab="gateways">Gateways Health</button>
+  </nav>
+  <main id="app"><div class="card muted">Enter a read-scoped Bearer token above and click Connect.</div></main>
+  <script>
+    const state = { tab: 'reviews', token: sessionStorage.getItem('exitward_token') || '', reqSeq: 0, controller: null };
+    const tokenEl = document.getElementById('token');
+    tokenEl.value = state.token;
+
+    document.getElementById('saveToken').addEventListener('click', () => {
+      state.token = tokenEl.value.trim();
+      sessionStorage.setItem('exitward_token', state.token);
+      render();
+    });
+
+    document.querySelectorAll('nav button').forEach(btn => {
+      btn.addEventListener('click', () => {
+        document.querySelectorAll('nav button').forEach(b => b.classList.remove('active'));
+        btn.classList.add('active');
+        state.tab = btn.dataset.tab;
+        render();
+      });
+    });
+
+    async function apiGet(path, signal) {
+      const res = await fetch(path, { headers: { 'Authorization': 'Bearer ' + state.token }, signal });
+      if (!res.ok) throw new Error('HTTP ' + res.status + ': ' + await res.text());
+      return res.json();
+    }
+
+    function el(tag, text, cls) {
+      const e = document.createElement(tag);
+      if (cls) e.className = cls;
+      if (text !== undefined && text !== null) e.textContent = String(text);
+      return e;
+    }
+
+    function makeTable(headers, rows) {
+      const t = document.createElement('table');
+      const thead = document.createElement('thead');
+      const tr = document.createElement('tr');
+      headers.forEach(h => tr.appendChild(el('th', h)));
+      thead.appendChild(tr);
+      t.appendChild(thead);
+      const tbody = document.createElement('tbody');
+      rows.forEach(r => {
+        const row = document.createElement('tr');
+        r.forEach(cell => {
+          const td = document.createElement('td');
+          if (cell instanceof Node) td.appendChild(cell);
+          else td.textContent = String(cell ?? '');
+          row.appendChild(td);
+        });
+        tbody.appendChild(row);
+      });
+      t.appendChild(tbody);
+      return t;
+    }
+
+    async function render() {
+      if (state.controller) state.controller.abort();
+      const controller = new AbortController();
+      state.controller = controller;
+      const seq = ++state.reqSeq;
+
+      const app = document.getElementById('app');
+      app.replaceChildren();
+      if (!state.token) {
+        app.appendChild(el('div', 'Enter a read-scoped Bearer token above and click Connect.', 'card muted'));
+        return;
+      }
+      try {
+        if (state.tab === 'reviews') {
+          const data = await apiGet('/api/v1/reviews?limit=100', controller.signal);
+          if (seq !== state.reqSeq) return;
+          const card = el('div', null, 'card');
+          card.appendChild(el('h3', 'Pending & Recent Review Items (' + (data.items?.length || 0) + ')'));
+          const rows = (data.items || []).map(it => {
+            const cls = it.risk_score >= 75 ? 'badge risk-high' : it.risk_score >= 45 ? 'badge risk-med' : 'badge risk-low';
+            return [
+              el('span', it.risk_score, cls),
+              it.network_id + ' / ' + it.host_id,
+              it.target + ' (' + it.target_type + ')',
+              it.l4_proto + '/' + it.dst_port,
+              (it.trigger_reasons || []).join(', '),
+              it.status,
+              it.occurrence_count,
+              it.updated_at
+            ];
+          });
+          card.appendChild(makeTable(['Risk', 'Host', 'Target', 'Proto/Port', 'Reasons', 'Status', 'Hits', 'Updated'], rows));
+          app.appendChild(card);
+        } else if (state.tab === 'hosts') {
+          const data = await apiGet('/api/v1/hosts?limit=100', controller.signal);
+          if (seq !== state.reqSeq) return;
+          const card = el('div', null, 'card');
+          card.appendChild(el('h3', 'Managed & Observed Hosts (' + (data.hosts?.length || 0) + ')'));
+          const rows = (data.hosts || []).map(h => {
+            const btn = el('button', 'View Baselines');
+            btn.addEventListener('click', () => loadBaselines(h.network_id, h.id, seq, controller.signal));
+            return [
+              h.network_id,
+              h.id + ' (' + h.display_name + ')',
+              h.role + (h.protected ? ' [protected]' : ''),
+              h.mode,
+              (h.active_ips || []).join(', '),
+              h.baseline_count,
+              h.pending_reviews,
+              btn
+            ];
+          });
+          card.appendChild(makeTable(['Network', 'Host', 'Role', 'Mode', 'Active IPs', 'Baselines', 'Pending', 'Action'], rows));
+          app.appendChild(card);
+          const bp = el('div', null, 'card');
+          bp.id = 'baseline-panel';
+          app.appendChild(bp);
+        } else if (state.tab === 'flows') {
+          const data = await apiGet('/api/v1/flows?limit=100', controller.signal);
+          if (seq !== state.reqSeq) return;
+          const card = el('div', null, 'card');
+          card.appendChild(el('h3', 'Recent Outbound Flow Timeline (' + (data.flows?.length || 0) + ')'));
+          const rows = (data.flows || []).map(f => [
+            f.started_at,
+            f.network_id + ' / ' + f.host_id,
+            f.src_ip + ' -> ' + f.dst_ip + ':' + f.dst_port,
+            f.matched_domain || f.sni || f.http_host || '(raw IP)',
+            f.app_proto || f.l4_proto,
+            f.bytes_out + ' / ' + f.bytes_in,
+            f.state
+          ]);
+          card.appendChild(makeTable(['Started', 'Host', 'Tuple', 'Domain / SNI', 'Proto', 'Out / In Bytes', 'State'], rows));
+          app.appendChild(card);
+        } else if (state.tab === 'gateways') {
+          const data = await apiGet('/api/v1/gateways', controller.signal);
+          if (seq !== state.reqSeq) return;
+          const card = el('div', null, 'card');
+          card.appendChild(el('h3', 'Connected Gateway Agents (' + (data.agents?.length || 0) + ')'));
+          const rows = (data.agents || []).map(a => [
+            a.id,
+            a.network_id,
+            a.role,
+            a.desired_revision + ' / ' + a.installed_revision + ' / ' + a.acked_revision,
+            a.last_heartbeat_at,
+            el('pre', a.health_json)
+          ]);
+          card.appendChild(makeTable(['Agent ID', 'Network', 'Role', 'Rev (Des/Inst/Ack)', 'Last Heartbeat', 'Health'], rows));
+          app.appendChild(card);
+        }
+      } catch (err) {
+        if (err.name === 'AbortError' || seq !== state.reqSeq) return;
+        app.appendChild(el('div', 'Error: ' + err.message, 'card risk-high'));
+      }
+    }
+
+    async function loadBaselines(netId, hostId, parentSeq, signal) {
+      const panel = document.getElementById('baseline-panel');
+      if (!panel || parentSeq !== state.reqSeq) return;
+      panel.replaceChildren(el('div', 'Loading baselines for ' + hostId + '...', 'muted'));
+      try {
+        const data = await apiGet('/api/v1/hosts/' + encodeURIComponent(netId) + '/' + encodeURIComponent(hostId) + '/baselines?limit=100', signal);
+        if (parentSeq !== state.reqSeq) return;
+        panel.replaceChildren(el('h3', 'Observed Egress Baselines: ' + netId + ' / ' + hostId));
+        const rows = (data.baselines || []).map(b => [
+          b.target,
+          b.target_type,
+          b.etld_plus_one,
+          b.l4_proto + '/' + b.dst_port,
+          b.signal_sources,
+          b.hit_count,
+          b.bytes_out_total,
+          b.first_seen,
+          b.last_seen
+        ]);
+        panel.appendChild(makeTable(['Target', 'Type', 'eTLD+1', 'Proto/Port', 'Signals', 'Hits', 'Bytes Out', 'First Seen', 'Last Seen'], rows));
+      } catch (err) {
+        if (err.name === 'AbortError' || parentSeq !== state.reqSeq) return;
+        panel.replaceChildren(el('div', 'Error: ' + err.message, 'risk-high'));
+      }
+    }
+
+    if (state.token) render();
+  </script>
+</body>
+</html>

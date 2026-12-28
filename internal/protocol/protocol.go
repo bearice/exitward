@@ -1,0 +1,207 @@
+package protocol
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"time"
+)
+
+const SchemaVersionV1 = "v1"
+
+type EventKind string
+
+const (
+	EventKindDNSObservation EventKind = "dns_observation"
+	EventKindL7Observation  EventKind = "l7_observation"
+	EventKindFlowSummary    EventKind = "flow_summary"
+	EventKindExternalSignal EventKind = "external_signal"
+	EventKindSensorStats    EventKind = "sensor_stats"
+)
+
+// IngestBatch is the versioned, replay-safe transport envelope sent by exitward-agent.
+// Agent identity and network scope are derived strictly from authenticated credentials
+// on the server, never trusted from the payload.
+type IngestBatch struct {
+	SchemaVersion string           `json:"schema_version"`
+	BootEpoch     string           `json:"boot_epoch"`
+	BatchSeq      int64            `json:"batch_seq"`
+	PayloadSHA256 string           `json:"payload_sha256"`
+	SentAt        time.Time        `json:"sent_at"`
+	Events        []TelemetryEvent `json:"events"`
+	Health        *AgentHealth     `json:"health,omitempty"`
+}
+
+type AgentHealth struct {
+	AgentVersion    string    `json:"agent_version"`
+	SpoolBytes      int64     `json:"spool_bytes"`
+	SpoolEvictions  int64     `json:"spool_evictions"`
+	Quarantined     int64     `json:"quarantined_batches"`
+	ParseErrors     int64     `json:"parse_errors"`
+	CaptureDrops    int64     `json:"capture_drops"`
+	CollectorLagMs  int64     `json:"collector_lag_ms"`
+	AdapterStatuses []Adapter `json:"adapters,omitempty"`
+	ReportedAt      time.Time `json:"reported_at"`
+}
+
+type Adapter struct {
+	Name       string `json:"name"`
+	Status     string `json:"status"` // "ok" | "degraded" | "error"
+	LastError  string `json:"last_error,omitempty"`
+	EventsRead int64  `json:"events_read"`
+}
+
+type TelemetryEvent struct {
+	Kind             EventKind       `json:"kind"`
+	EventID          string          `json:"event_id"`
+	SensorInstanceID string          `json:"sensor_instance_id"`
+	SensorRunID      string          `json:"sensor_run_id,omitempty"`
+	SensorFlowID     string          `json:"sensor_flow_id,omitempty"` // lossless decimal/hex string
+	CapturePoint     string          `json:"capture_point,omitempty"`
+	ObservedAt       time.Time       `json:"observed_at"`
+	DNS              *DNSObservation `json:"dns,omitempty"`
+	L7               *L7Observation  `json:"l7,omitempty"`
+	Flow             *FlowSummary    `json:"flow,omitempty"`
+	Signal           *ExternalSignal `json:"signal,omitempty"`
+	Stats            *SensorStats    `json:"stats,omitempty"`
+}
+
+type DNSObservation struct {
+	ClientIP   string   `json:"client_ip"`
+	ResolverIP string   `json:"resolver_ip,omitempty"`
+	QName      string   `json:"qname"`
+	RRType     string   `json:"rrtype,omitempty"`
+	RCode      string   `json:"rcode,omitempty"`
+	Answers    []DNSRR  `json:"answers,omitempty"`
+	CNAMEChain []string `json:"cname_chain,omitempty"`
+	View       string   `json:"view,omitempty"`
+}
+
+type DNSRR struct {
+	Owner  string `json:"owner,omitempty"`
+	RRType string `json:"rrtype"`
+	RData  string `json:"rdata"`
+	TTLSec int    `json:"ttl_sec"`
+}
+
+type L7Observation struct {
+	SrcIP      string `json:"src_ip"`
+	SrcPort    int    `json:"src_port,omitempty"`
+	DstIP      string `json:"dst_ip"`
+	DstPort    int    `json:"dst_port"`
+	L4Proto    string `json:"l4_proto"`  // "tcp" | "udp"
+	AppProto   string `json:"app_proto"` // "tls" | "quic" | "http"
+	SNI        string `json:"sni,omitempty"`
+	HTTPHost   string `json:"http_host,omitempty"`
+	HTTPMethod string `json:"http_method,omitempty"`
+	HTTPStatus int    `json:"http_status,omitempty"`
+	TLSVersion string `json:"tls_version,omitempty"`
+	JA4        string `json:"ja4,omitempty"`
+	HasSNI     *bool  `json:"has_sni,omitempty"`
+	TxID       int64  `json:"tx_id,omitempty"`
+}
+
+type FlowSummary struct {
+	SrcIP       string    `json:"src_ip"`
+	SrcPort     int       `json:"src_port,omitempty"`
+	DstIP       string    `json:"dst_ip"`
+	DstPort     int       `json:"dst_port"`
+	L4Proto     string    `json:"l4_proto"`
+	AppProto    string    `json:"app_proto,omitempty"`
+	BytesOut    int64     `json:"bytes_out"`
+	BytesIn     int64     `json:"bytes_in"`
+	DurationSec int       `json:"duration_sec"`
+	StartedAt   time.Time `json:"started_at"`
+	EndedAt     time.Time `json:"ended_at"`
+	State       string    `json:"state"` // "active" | "closed"
+}
+
+type ExternalSignal struct {
+	Source              string            `json:"source"`      // "suricata" | "crowdsec" | "generic"
+	SignalType          string            `json:"signal_type"` // "ids_alert" | "decision" | "ioc"
+	SrcIP               string            `json:"src_ip,omitempty"`
+	DstIP               string            `json:"dst_ip,omitempty"`
+	DstPort             int               `json:"dst_port,omitempty"`
+	L4Proto             string            `json:"l4_proto,omitempty"`
+	Indicator           string            `json:"indicator,omitempty"`
+	Severity            string            `json:"severity"` // "info" | "medium" | "high" | "critical"
+	SignatureOrScenario string            `json:"signature_or_scenario"`
+	Category            string            `json:"category,omitempty"`
+	Action              string            `json:"action,omitempty"`
+	Metadata            map[string]string `json:"metadata,omitempty"`
+}
+
+type SensorStats struct {
+	CaptureDrops   int64 `json:"capture_drops"`
+	CapturePackets int64 `json:"capture_packets"`
+}
+
+type IngestResponse struct {
+	Accepted      bool   `json:"accepted"`
+	Duplicate     bool   `json:"duplicate"`
+	BatchSeq      int64  `json:"batch_seq"`
+	Processed     int    `json:"processed"`
+	Dropped       int    `json:"dropped"`
+	ServerTimeUTC string `json:"server_time_utc"`
+}
+
+// ComputeEventsHash deterministically hashes the canonical JSON encoding of events.
+func ComputeEventsHash(events []TelemetryEvent) (string, error) {
+	b, err := json.Marshal(events)
+	if err != nil {
+		return "", fmt.Errorf("marshal events for hash: %w", err)
+	}
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:]), nil
+}
+
+// Validate checks envelope invariants, event bounds, and payload integrity before any DB claim.
+func (b *IngestBatch) Validate(maxEvents, maxDNSAnswers int) error {
+	if b.SchemaVersion != SchemaVersionV1 {
+		return fmt.Errorf("unsupported schema_version %q", b.SchemaVersion)
+	}
+	if b.BootEpoch == "" || len(b.BootEpoch) > 128 {
+		return errors.New("boot_epoch is required and <= 128 chars")
+	}
+	if b.BatchSeq <= 0 {
+		return errors.New("batch_seq must be positive")
+	}
+	if maxEvents > 0 && len(b.Events) > maxEvents {
+		return fmt.Errorf("batch event count %d exceeds limit %d", len(b.Events), maxEvents)
+	}
+	if maxDNSAnswers <= 0 {
+		maxDNSAnswers = 64
+	}
+	for i, ev := range b.Events {
+		switch ev.Kind {
+		case EventKindDNSObservation:
+			if ev.DNS != nil && len(ev.DNS.Answers) > maxDNSAnswers {
+				return fmt.Errorf("event[%d] dns answers %d exceeds limit %d", i, len(ev.DNS.Answers), maxDNSAnswers)
+			}
+		case EventKindL7Observation:
+			if ev.L7 != nil && (ev.L7.DstPort < 0 || ev.L7.DstPort > 65535) {
+				return fmt.Errorf("event[%d] invalid l7 dst_port %d", i, ev.L7.DstPort)
+			}
+		case EventKindFlowSummary:
+			if ev.Flow != nil && (ev.Flow.DstPort < 0 || ev.Flow.DstPort > 65535 || ev.Flow.BytesOut < 0 || ev.Flow.BytesIn < 0) {
+				return fmt.Errorf("event[%d] invalid flow fields", i)
+			}
+		case EventKindExternalSignal, EventKindSensorStats:
+		default:
+			return fmt.Errorf("event[%d] unsupported kind %q", i, ev.Kind)
+		}
+	}
+	expected, err := ComputeEventsHash(b.Events)
+	if err != nil {
+		return err
+	}
+	if b.PayloadSHA256 == "" {
+		return errors.New("payload_sha256 is required")
+	}
+	if b.PayloadSHA256 != expected {
+		return errors.New("payload_sha256 mismatch")
+	}
+	return nil
+}

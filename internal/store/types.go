@@ -1,0 +1,269 @@
+package store
+
+import (
+	"errors"
+	"time"
+)
+
+var (
+	ErrNotFound        = errors.New("record not found")
+	ErrPayloadMismatch = errors.New("ingest batch sequence reused with different payload hash")
+	ErrBatchInProgress = errors.New("ingest batch is already in progress")
+	ErrOverlapBinding  = errors.New("overlapping host address binding interval")
+	ErrMigrationDrift  = errors.New("migration checksum mismatch")
+)
+
+type AgentRecord struct {
+	ID                string    `json:"id"`
+	NetworkID         string    `json:"network_id"`
+	Name              string    `json:"name"`
+	Role              string    `json:"role"`
+	DesiredRevision   int64     `json:"desired_revision"`
+	InstalledRevision int64     `json:"installed_revision"`
+	AckedRevision     int64     `json:"acked_revision"`
+	LastHeartbeatAt   time.Time `json:"last_heartbeat_at"`
+	HealthJSON        string    `json:"health_json"`
+}
+
+type HostRecord struct {
+	ID            string    `json:"id"`
+	NetworkID     string    `json:"network_id"`
+	DisplayName   string    `json:"display_name"`
+	Role          string    `json:"role"`
+	Mode          string    `json:"mode"`
+	Protected     bool      `json:"protected"`
+	AgentAutonomy string    `json:"agent_autonomy"`
+	Notes         string    `json:"notes"`
+	CreatedAt     time.Time `json:"created_at"`
+	UpdatedAt     time.Time `json:"updated_at"`
+}
+
+type HostSummary struct {
+	HostRecord
+	ActiveIPs      []string `json:"active_ips"`
+	BaselineCount  int      `json:"baseline_count"`
+	PendingReviews int      `json:"pending_reviews"`
+}
+
+type AddressBinding struct {
+	ID        string     `json:"id"`
+	NetworkID string     `json:"network_id"`
+	IP        string     `json:"ip"`
+	HostID    string     `json:"host_id"`
+	MAC       string     `json:"mac,omitempty"`
+	Source    string     `json:"source"`
+	ValidFrom time.Time  `json:"valid_from"`
+	ValidTo   *time.Time `json:"valid_to,omitempty"`
+}
+
+type DNSObservationRecord struct {
+	ID           string    `json:"id"`
+	AgentID      string    `json:"agent_id"`
+	NetworkID    string    `json:"network_id"`
+	HostID       string    `json:"host_id"`
+	ClientIP     string    `json:"client_ip"`
+	ResolverIP   string    `json:"resolver_ip,omitempty"`
+	SensorSource string    `json:"sensor_source"`
+	QName        string    `json:"qname"`
+	RRType       string    `json:"rrtype"`
+	RCode        string    `json:"rcode"`
+	ResolvedIP   string    `json:"resolved_ip,omitempty"`
+	CNAMEJSON    string    `json:"cname_chain_json"`
+	DNSTTLSec    int       `json:"dns_ttl_sec"`
+	ObservedAt   time.Time `json:"observed_at"`
+	ExpiresAt    time.Time `json:"expires_at"`
+}
+
+type FlowSummaryRecord struct {
+	ID               string    `json:"id"`
+	AgentID          string    `json:"agent_id"`
+	SensorInstanceID string    `json:"sensor_instance_id"`
+	SensorRunID      string    `json:"sensor_run_id"`
+	SensorFlowID     string    `json:"sensor_flow_id"`
+	CapturePoint     string    `json:"capture_point,omitempty"`
+	NetworkID        string    `json:"network_id"`
+	HostID           string    `json:"host_id"`
+	SrcIP            string    `json:"src_ip"`
+	SrcPort          int       `json:"src_port"`
+	DstIP            string    `json:"dst_ip"`
+	L4Proto          string    `json:"l4_proto"`
+	DstPort          int       `json:"dst_port"`
+	SNI              string    `json:"sni,omitempty"`
+	HTTPHost         string    `json:"http_host,omitempty"`
+	MatchedDomain    string    `json:"matched_domain,omitempty"`
+	AppProto         string    `json:"app_proto,omitempty"`
+	BytesOut         int64     `json:"bytes_out"`
+	BytesIn          int64     `json:"bytes_in"`
+	DurationSec      int       `json:"duration_sec"`
+	StartedAt        time.Time `json:"started_at"`
+	EndedAt          time.Time `json:"ended_at"`
+	State            string    `json:"state"`
+}
+
+type FlowUpsertResult struct {
+	DeltaBytesOut  int64
+	DeltaBytesIn   int64
+	ExistingDomain string
+}
+
+type ExternalSignalRecord struct {
+	ID                  string    `json:"id"`
+	AgentID             string    `json:"agent_id"`
+	SensorInstanceID    string    `json:"sensor_instance_id"`
+	SensorRunID         string    `json:"sensor_run_id"`
+	SourceEventID       string    `json:"source_event_id"`
+	NetworkID           string    `json:"network_id"`
+	HostID              string    `json:"host_id,omitempty"`
+	Source              string    `json:"source"`
+	SignalType          string    `json:"signal_type"`
+	SensorFlowID        string    `json:"sensor_flow_id,omitempty"`
+	Indicator           string    `json:"indicator,omitempty"`
+	Severity            string    `json:"severity"`
+	SignatureOrScenario string    `json:"signature_or_scenario"`
+	RawSummaryJSON      string    `json:"raw_summary_json"`
+	ObservedAt          time.Time `json:"observed_at"`
+}
+
+type BaselineRecord struct {
+	ID                 string    `json:"id"`
+	NetworkID          string    `json:"network_id"`
+	HostID             string    `json:"host_id"`
+	TargetType         string    `json:"target_type"`
+	Target             string    `json:"target"`
+	ETLDPlusOne        string    `json:"etld_plus_one"`
+	L4Proto            string    `json:"l4_proto"`
+	DstPort            int       `json:"dst_port"`
+	SignalSources      string    `json:"signal_sources"`
+	FirstSeen          time.Time `json:"first_seen"`
+	LastSeen           time.Time `json:"last_seen"`
+	HitCount           int64     `json:"hit_count"`
+	BytesOutTotal      int64     `json:"bytes_out_total"`
+	BytesInTotal       int64     `json:"bytes_in_total"`
+	MaxFlowDurationSec int       `json:"max_flow_duration_sec"`
+	BeaconScore        float64   `json:"beacon_score"`
+}
+
+type ReviewItemRecord struct {
+	ID              string     `json:"id"`
+	NetworkID       string     `json:"network_id"`
+	HostID          string     `json:"host_id"`
+	TargetType      string     `json:"target_type"`
+	Target          string     `json:"target"`
+	L4Proto         string     `json:"l4_proto"`
+	DstPort         int        `json:"dst_port"`
+	TriggerReasons  []string   `json:"trigger_reasons"`
+	Status          string     `json:"status"`
+	RiskScore       int        `json:"risk_score"`
+	Version         int64      `json:"version"`
+	EvidenceDigest  string     `json:"evidence_digest"`
+	EvidenceJSON    string     `json:"evidence_json"`
+	OccurrenceCount int64      `json:"occurrence_count"`
+	CreatedAt       time.Time  `json:"created_at"`
+	UpdatedAt       time.Time  `json:"updated_at"`
+	ResolvedAt      *time.Time `json:"resolved_at,omitempty"`
+	ResolvedBy      string     `json:"resolved_by,omitempty"`
+}
+
+type AssessmentRecord struct {
+	ID                string    `json:"id"`
+	ReviewItemID      string    `json:"review_item_id"`
+	ActorType         string    `json:"actor_type"`
+	ActorID           string    `json:"actor_id"`
+	Provider          string    `json:"provider"`
+	ModelName         string    `json:"model_name"`
+	PromptVersion     string    `json:"prompt_version"`
+	EvidenceDigest    string    `json:"evidence_digest"`
+	RecommendedAction string    `json:"recommended_action"`
+	RiskScore         int       `json:"risk_score"`
+	Confidence        float64   `json:"confidence"`
+	Reasoning         string    `json:"reasoning"`
+	EvidenceRefsJSON  string    `json:"evidence_refs_json"`
+	CreatedAt         time.Time `json:"created_at"`
+}
+
+type ReviewDetail struct {
+	Item            ReviewItemRecord       `json:"item"`
+	Host            *HostRecord            `json:"host,omitempty"`
+	Assessments     []AssessmentRecord     `json:"assessments"`
+	ExternalSignals []ExternalSignalRecord `json:"external_signals"`
+}
+
+type PolicyRuleRecord struct {
+	ID        string     `json:"id"`
+	NetworkID string     `json:"network_id"`
+	ScopeType string     `json:"scope_type"`
+	ScopeID   string     `json:"scope_id"`
+	Action    string     `json:"action"`
+	MatchType string     `json:"match_type"`
+	Pattern   string     `json:"pattern"`
+	L4Proto   string     `json:"l4_proto"`
+	DstPort   int        `json:"dst_port"`
+	ExpiresAt *time.Time `json:"expires_at,omitempty"`
+	CreatedBy string     `json:"created_by"`
+	Reason    string     `json:"reason"`
+	Enabled   bool       `json:"enabled"`
+	CreatedAt time.Time  `json:"created_at"`
+	RevokedAt *time.Time `json:"revoked_at,omitempty"`
+}
+
+type PolicyAuditRecord struct {
+	ID             string    `json:"id"`
+	NetworkID      string    `json:"network_id"`
+	Revision       int64     `json:"revision"`
+	ActorType      string    `json:"actor_type"`
+	ActorID        string    `json:"actor_id"`
+	TokenID        string    `json:"token_id"`
+	RequestID      string    `json:"request_id"`
+	IdempotencyKey string    `json:"idempotency_key"`
+	Action         string    `json:"action"`
+	TargetRef      string    `json:"target_ref"`
+	OldValueJSON   string    `json:"old_value_json"`
+	NewValueJSON   string    `json:"new_value_json"`
+	Reason         string    `json:"reason"`
+	CreatedAt      time.Time `json:"created_at"`
+}
+
+type AlertOutboxRecord struct {
+	ID           string     `json:"id"`
+	NetworkID    string     `json:"network_id"`
+	ReviewItemID string     `json:"review_item_id"`
+	DedupKey     string     `json:"dedup_key"`
+	Severity     string     `json:"severity"`
+	Title        string     `json:"title"`
+	Body         string     `json:"body"`
+	Status       string     `json:"status"` // "pending" | "sent" | "failed"
+	Attempts     int        `json:"attempts"`
+	LastError    string     `json:"last_error,omitempty"`
+	NextAttempt  time.Time  `json:"next_attempt"`
+	CreatedAt    time.Time  `json:"created_at"`
+	SentAt       *time.Time `json:"sent_at,omitempty"`
+}
+
+type BaselineQuery struct {
+	NetworkIDs []string
+	HostID     string
+	TargetType string
+	Search     string
+	Limit      int
+	Offset     int
+}
+
+type FlowTimelineQuery struct {
+	NetworkIDs []string
+	HostID     string
+	Target     string
+	Since      *time.Time
+	Until      *time.Time
+	Limit      int
+	Offset     int
+}
+
+type ReviewQuery struct {
+	NetworkIDs    []string
+	HostID        string
+	Status        string
+	TriggerReason string
+	MinRisk       int
+	Limit         int
+	Offset        int
+}

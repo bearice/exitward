@@ -1,0 +1,14 @@
+/bin/
+/dist/
+/result
+/result-*
+/exitward-server
+/exitward-agent
+/exitward-cli
+/exitward-spool/
+*.db
+*.db-wal
+*.db-shm
+.DS_Store
+coverage.out
+*.env

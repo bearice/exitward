@@ -1,0 +1,21 @@
+server_url: "http://127.0.0.1:8440"
+token_env: "EXITWARD_AGENT_TOKEN"
+sensor_instance_id: "suricata-gw-01"
+capture_point: "lan-pre-nat"
+
+local_cidrs:
+  - "192.0.2.0/24"
+  - "2001:db8:1::/64"
+
+spool:
+  dir: "/var/lib/exitward-agent/spool"
+  max_bytes: 67108864 # 64 MiB bounded spool
+  flush_interval_ms: 2000
+  max_batch_events: 500
+  heartbeat_interval_sec: 30
+
+suricata:
+  enabled: true
+  eve_path: "/var/log/suricata/eve.json"
+  poll_interval_ms: 250
+  max_line_bytes: 1048576

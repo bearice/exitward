@@ -1,0 +1,270 @@
+# Exitward — Gateway Egress Observability, Domain Control & Agent-Assisted Approval System (v3 Final Spec)
+
+> **Working Project Name:** `exitward` *(alternatives: `egressward`, `outward`)*  
+> **Language:** Go (Go 1.24+, pure Go / `CGO_ENABLED=0` static binaries for `linux/amd64` & `linux/arm64`)  
+> **Scope:** Reusable, deployment-agnostic gateway egress observability, policy enforcement, alerting, external security-stack integration, OpenAI-compatible recommendation triage, and MCP control-plane software.
+
+---
+
+## 1. Threat Model & Honest Security Boundaries
+
+Exitward protects networks spanning servers, workstations, containers, pods, and BMC/IoT devices against stealthy user-space implants and reverse-tunnel C2 agents (e.g., user-level persistence outside immutable OS paths using browser-fingerprint mimicry, newly registered lookalike domains, or hardcoded public IPs such as `198.51.100.72`).
+
+- **What Exitward provides:**
+  - An endpoint-independent network trust boundary on a Linux gateway that compromised endpoints cannot modify.
+  - High-signal observability across DNS, TLS SNI, QUIC SNI, HTTP `Host`, external IDS alerts, CrowdSec LAPI decisions, and L3/L4 flows (`observe` / `warn` modes).
+  - Strict default-deny egress with explicit allowlisting for high-value or restricted hosts (`enforce_whitelist` mode) without TLS MITM or endpoint CA installation.
+  - Audited approval workflows across Web UI, REST API, deterministic alerting, recommendation-only OpenAI-compatible LLM triage, and scoped MCP tools.
+- **Explicit residual risks (never overstated):**
+  - `observe` / `warn` modes provide **visibility and alerting, not containment**.
+  - Metadata-only inspection cannot see TLS 1.3 / QUIC server certificates or encrypted HTTP paths; an implant tunneling over an *already allowlisted* shared CDN/SaaS/code-hosting domain cannot be separated by SNI alone.
+  - Client TLS fingerprints (uTLS mimicry) are weak evidence on their own.
+  - **ECH (RFC 9849)** hides the inner server name; an allowed outer SNI cannot verify the inner destination.
+  - NRD age is sometimes unavailable and aged compromised domains remain dangerous; domain age is one signal among many.
+
+---
+
+## 2. System Architecture & Trust Boundaries
+
+Exitward separates **Data Plane (`exitward-agent` + minimal `exitward-nft-helper`)** from **Control Plane (`exitward-server`)**, split explicitly along privilege and failure boundaries:
+
+- **Control Plane (`exitward-server`):** Pure Go binary running on any host (gateway, hypervisor, VM, or container). Owns authentication/authorization (`internal/authz`), transactional persistence (SQLite WAL or PostgreSQL), correlation, SSRF-hardened enrichment, deterministic alerting, recommendation-only OpenAI-compatible triage, signed policy publication, embedded Web UI, and MCP Server.
+- **Data Plane Unprivileged Agent (`exitward-agent`):** Parses external telemetry (Suricata EVE, `dnstap`/DNS logs, CrowdSec LAPI), manages durable bounded spooling and replay-safe ingest, verifies Ed25519-signed policy snapshots, and runs the unprivileged transparent L7 proxy (receiving pre-opened `IP_TRANSPARENT` sockets via FD passing / service-manager socket activation—zero `CAP_NET_ADMIN` in the parser/proxy process).
+- **Minimal Privileged Enforcer (`exitward-nft-helper`):** Linux-only small binary holding minimal `CAP_NET_ADMIN` with **zero HTTP/LLM/SQL/sensor-parser dependencies**. Exposes a versioned, ACL + peer-credential-checked Unix socket accepting only `status`, `apply`, and `reconcile`. Independently verifies the Ed25519 snapshot signature, target agent ID, monotonic revision, and expiry before compiling a fixed local `nftables` template inside its owned table (`table inet exitward`).
+
+```mermaid
+flowchart LR
+    subgraph EXT_DP["External Gateway Security Stack (Coexisting Peers)"]
+        SUR["Suricata (Passive IDS or Optional Inline IPS)"]
+        CS["CrowdSec (LAPI Decisions + Optional Acquisition)"]
+        DNS["DNS Resolver (dnstap / Query Log / Optional RPZ)"]
+    end
+
+    subgraph DP["Data Plane (Linux Gateway)"]
+        AGT["exitward-agent (Unprivileged: Adapters, Spool, Policy Verifier, TPROXY Proxy)"]
+        HLP["exitward-nft-helper (Minimal CAP_NET_ADMIN: Signed Template Applier)"]
+    end
+
+    subgraph CP["Control Plane (Any Host)"]
+        AUTH["Unified Authz Layer (Principal + Network + Capability + Proposal Hash)"]
+        ING["Authenticated Replay-Safe Ingest & Signed Policy API"]
+        COR["Correlation, Attribution & Anomaly Engine"]
+        DB["Pluggable Store (SQLite WAL or PostgreSQL)"]
+        ENR["SSRF-Hardened Enricher (RDAP / ASN / TI)"]
+        TRI["OpenAI-Compatible Triage (Tool-less, Recommendation-Only in v1)"]
+        ALT["Transactional Alert Outbox (SMTP / Webhooks)"]
+        UI["Embedded Web UI"]
+        MCP["MCP Server (Streamable HTTP 2025-11-25)"]
+    end
+
+    SUR -->|"EVE JSON (sensor_instance + flow_id)"| AGT
+    DNS -->|"dnstap / logs"| AGT
+    CS <-->|"LAPI /v1/decisions/stream (read-only state sync)"| AGT
+    AGT -->|"Unix IPC (peer-cred + signed snapshot)"| HLP
+    AGT <-->|"TLS + Bound Agent Creds + Signed Snapshots"| ING
+    ING --> COR
+    COR <--> DB
+    COR --> ENR
+    ENR --> TRI
+    TRI --> DB
+    DB --> ALT
+    AUTH <--> DB
+    UI <--> AUTH
+    MCP <--> AUTH
+```
+
+---
+
+## 3. Repository & Package Layout
+
+```text
+exitward/
+├── cmd/
+│   ├── exitward-server/        # Control plane daemon
+│   ├── exitward-agent/         # Unprivileged gateway collector, spooler, policy client & L7 proxy
+│   ├── exitward-nft-helper/    # Linux-only minimal CAP_NET_ADMIN netlink helper (isolated dep graph)
+│   └── exitward-cli/           # Admin CLI + local MCP stdio bridge
+├── internal/
+│   ├── protocol/               # Versioned wire DTOs, Ed25519 snapshot signing/verification
+│   ├── eval/                   # Pure deterministic policy evaluator shared by preview & enforcement
+│   ├── authz/                  # Unified capability, network-scope, protected-host & proposal-hash guard
+│   ├── app/                    # Transactional command handlers (idempotency, state_version CAS, outbox)
+│   ├── store/                  # Narrow repository interfaces + real dual-engine test suite
+│   │   ├── sqlite/             # modernc.org/sqlite (per-conn PRAGMAs, single writer, IMMEDIATE TX)
+│   │   ├── postgres/           # pgx/v5 pool + exclusion constraints / row locking
+│   │   └── migrations/         # Explicit sqlite/ and postgres/ checksummed migrations
+│   ├── adapters/               # Pure observation emitters (no store/policy authority)
+│   │   ├── suricata/           # EVE follower (rotation/copytruncate/gap aware)
+│   │   ├── dns/                # dnstap receiver + optional query-log tailers
+│   │   ├── crowdsec/           # LAPI decision state replicator (startup snapshot + delta sync)
+│   │   └── generic/            # Restricted JSONL external sensor adapter
+│   ├── spool/                  # Durable bounded spool + atomic cursor/batch checkpointing
+│   ├── proxy/                  # Dual-stack TPROXY L7 TLS-SNI & HTTP/1.x origin-form proxy
+│   ├── nft/                    # Linux-only fixed-template netlink compiler (no parsers/HTTP/SQL)
+│   ├── correlator/             # Time-aware host attribution, multi-valued DNS history, anomaly engine
+│   ├── enricher/               # SSRF-hardened RDAP, MMDB/ASN, TI feeds, single-flight + negative cache
+│   ├── triage/                 # OpenAI-compatible client (capability profiles + strict JSON validator)
+│   ├── notify/                 # Transactional alert worker (SMTP / Webhooks + dedup)
+│   ├── api/                    # REST API + session/CSRF/token/Origin middleware
+│   ├── mcp/                    # MCP 2025-11-25 Streamable HTTP server (bounded outputs + scoped auth)
+│   └── web/                    # Embedded Web UI (embed.FS)
+├── configs/                    # Synthetic RFC 5737 / RFC 2606 example configs only
+├── packaging/                  # Optional systemd / socket-activation / Docker / Nix examples
+├── flake.nix
+└── go.mod
+```
+
+---
+
+## 4. Enforcement, Packet Path & Failure Contracts (Phase 3 Gates)
+
+### 4.1 Complete Per-Mode Protocol & Verdict Matrix (IPv4 & IPv6)
+
+| Outbound Traffic Class | `observe` | `warn` | `enforce_whitelist` |
+|---|---|---|---|
+| **Approved Gateway DNS** (to configured local resolver) | Allow + log | Allow + log | Allow + log (requires explicit `INPUT` policy for redirected local DNS) |
+| **Direct WAN DNS** (TCP/UDP 53) | Per-gateway policy | Redirect/log + alert | **Reject/Redirect** to approved resolver only |
+| **DoT (TCP/UDP 853) & DoQ (UDP 853)** | Log / optional reject | Reject + alert | **Reject** (`tcp reset` / `icmp port-unreachable`) |
+| **Public DoH IPs (TCP/UDP 443)** | Optional reject (speedbump only; cannot contain arbitrary DoH) | Optional reject + alert | **Default-denied** unless explicitly allowlisted *(Note: arbitrary encrypted DNS on an already allowlisted 443 host remains a documented residual risk)* |
+| **TCP 80 (HTTP)** | Observe `Host` | Alert on anomaly | **TPROXY per-request HTTP/1.x origin-form check** (single valid `Host`, canonical reserialization; reject `CONNECT`/`Upgrade`/HTTP2 prior-knowledge/conflicting authorities) |
+| **TCP 443 (TLS)** | Observe `SNI` | Alert on anomaly | **TPROXY ClientHello SNI check**; **deny** missing SNI, IP-literal SNI, parse error, or unapproved outer ECH SNI *(configurable: accept allowlisted outer SNI only, or reject ECH extension with documented GREASE cost)* |
+| **UDP 443 (QUIC / HTTP3)** | Observe QUIC SNI | Alert on anomaly | **Always explicitly denied** regardless of any external QUIC dataset exporter *(client fallback to TCP is optional client behavior)* |
+| **All Other TCP/UDP/Unknown L4** | Observe `flow` | Alert on anomaly | **Default deny** unless matched by explicit L3/L4 allow rule (`ip_cidr + proto + port`) |
+| **Essential ICMP / ICMPv6 (PMTUD, ND)** | Allow | Allow | Minimal required types only |
+
+### 4.2 TPROXY End-to-End Packet-Path Contract (No `FORWARD` Bypass!)
+Because Linux `TPROXY` delivers intercepted client packets locally to **`INPUT`** and the proxy initiates a new upstream connection via **`OUTPUT`**, intercepted TCP traffic **never traverses `FORWARD`**. Therefore:
+
+| Traffic Leg | Netfilter Path & Visibility | Mandatory Contract |
+|---|---|---|
+| **Client -> Transparent Proxy** | `prerouting` (`mangle`) -> `INPUT` (original src/dst tuple visible) | Classify trusted ingress segment; exclude gateway services, published ports, hairpin VIPs & foreign DNAT selectors before TPROXY; allow only marked transparent sockets narrowly in `INPUT`; deny direct non-transparent access to proxy listener ports; make missed interception fail closed in `FORWARD`. |
+| **Proxy -> Upstream** | `OUTPUT` (gateway src identity, actual pinned dial dst) | **Proxy MUST re-evaluate mandatory destination denies (Exitward global/role/host denies + active TI/CrowdSec outbound deny sets + prohibited local/RFC1918/ULA/mapped-IPv4/internal-route ranges) on the final pinned IP immediately before dialing**, AND `table inet exitward` `OUTPUT` chain constrains the dedicated proxy UID/mark with equivalent mandatory destination blocks! |
+| **Routed Non-Proxy Flows** | `FORWARD` | Apply directional, dual-stack rules per segment. **Disable / exclude managed flows from Linux `nf_flowtable` offload** (flowtable hits bypass classic hooks). |
+
+- **Proxy Telemetry Linkage:** Every accepted or rejected proxy connection emits one `proxy_connection_id` linking `(client_src, orig_dst, validated_sni_or_host, proxy_egress_dst, policy_revision, verdict, dial_outcome)` so the control plane never loses attribution across the two TCP legs.
+- **Destination IP Validation (`validate_original_dst` default vs opt-in `redial_validated`):**
+  - Uses a dedicated DNS client (NOT Go's `net.LookupNetIP` which drops TTL/CNAME metadata) talking over an authenticated or trusted local resolver view with a **no-stale contract** (bounded CNAME walk, TCP retry on truncation, per-link remaining TTL, explicit zero-TTL handling).
+  - Never falls back to dialing an unvalidated original destination IP.
+  - Both modes check the selected literal IP against prohibited ranges, local public/service addresses, internal routes, and mandatory deny lists immediately before dialing (disabling ambient `HTTP_PROXY` and cross-policy connection reuse).
+  - *Honest boundary:* Plaintext HTTP proxying remains **disabled by default** until per-request HTTP/1.x origin-form framing, keep-alive re-authorization, and fuzzing tests pass.
+
+### 4.3 Rule Precedence (No Temporary-Grant Bypass of Denies!)
+- **Canonical Normalization:** Lowercase, IDNA/Punycode ASCII, strip trailing dot, strict label-boundary suffix matching. Versioned PSL is used *only* for analytics grouping (`etld_plus_one`), never automatic grant expansion across shared multi-tenant suffixes (`github.io`, `pages.dev`).
+- **Strict Precedence (Mandatory Denies Always Beat Discretionary Allows):**
+  1. **Invariant / Mandatory Denies** (`global mandatory deny`, `role mandatory deny`, `host deny`, prohibited local/loopback/internal targets) — **cannot** be overridden by `grant_temp` or ordinary allows; exceptions require explicit `override_deny` / `policy_admin` capability and audited override rule.
+  2. **Explicit Host Allow** (exact domain > longest suffix > CIDR)
+  3. **Explicit Role Allow**
+  4. **Explicit Global Allow**
+  5. **Host Mode Default** (`allow` in `observe`/`warn`; `deny` in `enforce_whitelist`)
+
+### 4.4 Bootstrap, Identity & Mixed-Generation Failure Contract
+- **Complete Signed Policy Snapshot:** Signed with Ed25519 over `(agent_id, network_id, revision, compiler_version, local_contract_fingerprint, issued_at, valid_until, hosts[], address_bindings[], rules[], mandatory_denies[], sha256)`. Agent persists `(revision, sha256)` high-water mark, rejects same-revision different-digest payloads and stale restores, and safely handles idempotent re-delivery after a lost ACK.
+- **Fail-Closed Strict Bootstrap:** Gateways serving `enforce_whitelist` segments MUST load a locally provisioned minimal strict-segment guard **before packet forwarding opens**. Unknown addresses (including rotated IPv6 privacy addresses or ambiguous leases), missing/corrupted cache, dead proxy, or expired policy stay **fail-closed** for strict segments. `observe_fallback` is permitted only on explicitly declared observation-only gateways.
+- **No Mixed-Generation Window:** During revision transitions, `exitward-agent` stages a restrictive transition intersection or blocks newly strict hosts until **both** the proxy and `exitward-nft-helper` report the exact same applied digest. Temporary L3 `nftables` grants use kernel element `timeout` so they expire even if the agent process dies; reboots/clock rollbacks trigger explicit fail-closed re-sync for strict segments.
+
+---
+
+## 5. External Data-Plane Ecosystem Integrations (Suricata, CrowdSec, DNS & Generic Sensors)
+
+Exitward is built to coexist cleanly with existing Linux gateway tools via narrow, strictly unidirectional or loop-proofed adapters and an explicit **Netfilter Ownership & Hook Contract**.
+
+### 5.1 Netfilter Ownership & Coexistence Contract
+- **Dedicated Table Only:** `exitward-nft-helper` owns only `table inet exitward` (configurable name). It NEVER runs `flush ruleset` or mutates foreign tables (`main`, `nat`, `crowdsec`, `docker`).
+- **Masked Mark Ownership:** Uses explicit configurable `(fwmark_value, fwmark_mask)` bits via masked updates (`meta mark set meta mark & ~mask | val`), preserving foreign VPN/multi-WAN/MAP-E marks; routing marks and proxy-egress bypass marks are distinct.
+- **Coexistence Verification:** On startup/reconcile, the gateway operator (or preflight checker) validates actual hook priorities, policy-routing table IDs, reverse-path filtering, `nf_flowtable` exclusions, and warns/fails on conflicting equal-priority hooks. An Exitward allow rule can NEVER override a drop in an independent firewall/bouncer table.
+
+### 5.2 Suricata Integration (IDS, Multi-Sensor Correlation & Optional Inline IPS)
+1. **Passive IDS Adapter (`adapters/suricata` — Phase 1):**
+   - Tails `eve.json` with safe rotation/`copytruncate`/partial-line handling and reports `stats.capture.kernel_drops` and collector lag.
+   - **Correct Flow Namespace:** Never keys flows by `agent_boot_epoch` alone. Uses `(sensor_instance_id, sensor_run_id, lossless_flow_id, network_id, capture_point)` plus 5-tuple, direction, and timestamps, preserving multiple HTTP transactions per flow separately and avoiding cumulative byte double-counting.
+   - Correlates Suricata `alert` events (`signature_id`, `category`, `severity`) to `external_signals` with nullable flow linkage (preserving unmatched/ambiguous alerts rather than misattributing them) and surfaces `ids_alert` triggers in reviews, UI, and MCP.
+2. **Optional Inline Dataset Exporter (`export/suricata_dataset` — Phase 3+, Non-Strict Scope Only):**
+   - **Rule:** Exports **only unconditional global denies** that apply uniformly to every client in the Suricata sensor's view (never leaking per-host exceptions or conflating global deny with per-host allowlist).
+   - **Never lifts strict UDP/443 rejection** (see §4.1).
+   - Uses versioned bundle staging + single manifest swap + supported reload + canary verification (never ad-hoc series of non-atomic `dataset-add` calls), pinned to tested Suricata versions and verified keyword buffers.
+
+### 5.3 CrowdSec Integration (State Replication & Anti-Feedback-Loop Rules)
+1. **CrowdSec LAPI Consumer (`adapters/crowdsec` — Phase 1 Read-Only / Phase 3 Outbound Enforcer):**
+   - One logical consumer per credential/LAPI instance over authenticated TLS or protected local channel (key rotation + redaction).
+   - **Proper State Replication:** Bootstraps via `GET /v1/decisions/stream?startup=true`, atomically replaces active state in `external_decisions` keyed by `(source_instance, decision_id)` (preserving overlapping CIDRs/decisions so deleting one decision never clears another active ban covering the same IP!), then applies incremental deltas transactionally; resnapshots on error/gaps without clearing active state on transient errors.
+   - **Strict Direction & Subject Filtering (Anti-False-Positive & Anti-Loop):**
+     - **Enrichment/TI ingestion NEVER auto-publishes policy rules.**
+     - Only decisions matching an explicit positive filter `(trusted_instance, origin, scenario_allowlist, direction == outbound_destination, non_local_subject)` can populate outbound `daddr` deny sets (and proxy `OUTPUT`/pre-dial checks). Inbound web-scanner bans or local-client quarantine subjects remain **evidence-only** unless separately mapped.
+2. **Optional Exitward -> CrowdSec Event Export (`export/crowdsec_log` — Phase 2+):**
+   - Writes structured outbound anomaly logs (`raw_ip`, `beacon_suspected`, `blocked_attempt`) with `event_id` and `parent_provenance`.
+   - **Loop Prevention:** Any CrowdSec scenario triggered by Exitward-exported logs is **explicitly excluded from automatic re-import** into Exitward outbound policy, preventing self-amplifying feedback loops (`blocked_attempt` -> CrowdSec ban -> Exitward TI hit -> new rule).
+
+### 5.4 DNS Resolver Integration (`dnstap`, Query Logs & Optional RPZ)
+- **Primary Standard (`adapters/dns/dnstap`):** Local Unix/restricted-TCP `dnstap` receiver (Unbound, CoreDNS, BIND, Knot, PowerDNS) with authenticated/peer-cred binding, frame size caps, and producer backpressure isolation (so slow ingestion never stalls DNS resolution).
+- **Honest Attribution Semantics:** Recognizes optional `dnstap` fields, client cache hits, resolver views, shared forwarders, and truncated logs. Stores per-RR records `(qname, rrtype, rcode, resolved_ip, cname_chain, served_ttl, view, event_time, receipt_time, attribution_confidence)`. Missing DNS evidence is tracked as uncertainty/coverage gap, not absolute proof of raw-IP bypass when sensor coverage is degraded.
+- **Optional RPZ Exporter (`export/dns_rpz` — Phase 3+):** Exports **only unconditional global denies** matching the resolver view, advancing SOA serials even on rollback and tracking separate desired/applied exporter digests (never part of the local atomic commit).
+
+### 5.5 Generic External Sensors
+- Restricted local JSONL / Unix socket adapter (`adapters/generic`) where `sensor_id`, allowed `network_id`, and trust level are bound strictly to peer credentials/ACL—**never trusting self-declared source labels in payloads**.
+
+---
+
+## 6. Dual-Database Storage (SQLite & PostgreSQL) & Data Model
+
+### 6.1 Dual-Engine Storage Contract
+- Configured via `database.driver: sqlite | postgres` and `database.dsn`.
+- **Separate Dialect Migrations** (`migrations/sqlite/` and `migrations/postgres/`), serialized on a pinned lock connection with schema checksums, rejecting incompatible older writers. Real integration tests run against **both SQLite and PostgreSQL** for migrations, concurrency, overlap constraints, and replay semantics.
+- **SQLite Discipline:** Pin tested embedded `modernc.org/sqlite` release (with WAL reset fix); enforce connection-scoped PRAGMAs (`journal_mode=WAL`, `foreign_keys=ON`, `busy_timeout=5000`, `synchronous=FULL` for crash-durable commit guarantees) on every connection; single writer process with short `BEGIN IMMEDIATE` transactions, bounded retries on `SQLITE_BUSY`, checkpoint lag & disk-watermark monitoring.
+
+### 6.2 Core Schema Highlights (Per-State Nullability, Concurrency & Indexing)
+- **Identity & Segments:** `agents`, `hosts` (includes `network_id`, `protected BOOLEAN NOT NULL DEFAULT FALSE`, `mode`, `agent_autonomy`), `host_address_bindings` with **half-open intervals `[valid_from, valid_to)` and no-overlap enforcement** (PostgreSQL range exclusion constraint; SQLite serialized check inside `BEGIN IMMEDIATE` transaction).
+- **Telemetry & Signals (Bounded Retention):**
+  - `ingest_batches (agent_id, boot_epoch, batch_seq PK, payload_sha256, received_at)` — at-least-once idempotent delivery (rejecting key reuse with changed payload hash!).
+  - `dns_observations` (response metadata + RR rows, multi-valued IP-to-domain history, indexed on `(network_id, host_id, resolved_ip, observed_at DESC)`).
+  - `flow_summaries` (unique `(sensor_instance_id, sensor_run_id, sensor_flow_id, network_id)`, ordered sample accounting + proxy leg linkage).
+  - `external_signals` (Suricata alerts, generic alerts, with nullable flow FK + distinct `source_event_id`) and `external_decisions` (active CrowdSec LAPI state keyed by `(source_instance, decision_id)` with expiry/deletion & sync generation).
+- **Baselines, Enrichment & Reviews:**
+  - `egress_baselines` (unique `(network_id, host_id, target_type, target, l4_proto, dst_port)`; effective allow/deny computed dynamically from `policy_rules` — no conflicting duplicate state).
+  - `enrichment_cache` (`status IN ('pending','fresh','stale','unavailable')`, RDAP age, ASN/org, TI matches, `expires_at`, `last_error`).
+  - `review_items` (`trigger_reasons_json`, `version`, `evidence_digest`, DB-enforced partial unique index on active items per `(network_id, host_id, target_type, target, l4_proto, dst_port)`).
+  - `agent_assessments` (append-only suggestions bound to `review_item_id` + `evidence_digest`).
+- **Atomic Policy, Audit & Outboxes:**
+  - `network_state (network_id PK, state_version BIGINT NOT NULL)` — compare-and-increment CAS anchor for all policy/host/binding mutations!
+  - `policy_rules`, `policy_audit_log` (immutable append-only: `revision`, `actor_type`, `actor_id`, `token_id`, `request_id`, `idempotency_key`, `action`, `old_value_json`, `new_value_json`, `reason`, `assessment_id`, `proposal_hash`), `idempotency_ledger (principal, network_id, operation, idempotency_key PK, request_digest, response_json)`, `policy_outbox`, `policy_revisions`, and transactional `alert_outbox` (unique `dedup_key`, attempt lease, retry history).
+- **Cardinality & Flood Bounds:** Max body/decompressed bytes, per-host/global baseline & active-review ceilings with `cardinality_overflow` summary aggregation, bounded enrichment queues with single-flight + negative cache, and short bounded telemetry transactions so policy/audit writes are never starved.
+
+---
+
+## 7. OpenAI-Compatible Triage (Tool-less & Recommendation-Only in v1)
+
+- **Capability Profiles:** Configurable `structured_output_mode` (`json_schema` | `json_object` | `prompt_json`), explicit `allow_mode_fallback: false`, non-streaming, bounded input/output tokens, aggregate daily budget across workers, and **strict allowlist of fields sent to external providers** (no raw events, private credentials, or unredacted local host notes by default).
+- **v1 Strict Mode:** Both `auto_approve` and `auto_deny` by LLM are **unreachable in v1**. Disabled, over-budget, timed-out, refused, or invalid LLM outputs all route cleanly to `needs_human` with deterministic rules & alerts remaining fully functional.
+- **Strict Independent Validation:** Rejects duplicate JSON keys, trailing data, unknown fields/enums, out-of-range numbers, and stale/invented `evidence_refs`. Assessments bind to `evidence_digest`—if stronger evidence arrives later, stale assessments cannot resolve the review.
+
+---
+
+## 8. Unified Authorization, Web UI & MCP Server API
+
+### 8.1 Unified Authorization (`internal/authz` — Shared by UI, REST & MCP)
+- **Principal + Network + Capability Binding:** Every credential is hashed at rest, supports expiry & immediate per-request revocation, and is scoped to explicit `network_ids`, allowed `capabilities`, and resource audience—**no global cross-network read leak via cursors, timelines, audit, or previews**.
+- **Granular Capabilities:**
+  - `read` — scoped observability, baselines, timelines, reviews, external signals, policies, audit log, health.
+  - `triage` — rate-limited re-enrichment + append `agent_assessments` only.
+  - `grant_temp` — host-scoped exact-domain + explicit proto/port temporary allow only (`ttl <= max_ttl`, capped aggregate renewal lifetime, **forbidden on `protected` hosts**, **rejected if it would shadow any mandatory/role/global deny**).
+  - `policy_admin` — permanent/suffix/CIDR/role/global rules and deny management.
+  - `override_deny` — explicit separate capability required to create exceptions overriding mandatory denies.
+  - `mode_admin` — host `mode`, `protected`, or `agent_autonomy` transitions.
+- **Transactional Write Contract:** Every mutation executes in one DB transaction: claim scoped `idempotency_key` + request digest -> authorize principal & affected objects -> compare before/after effective access (including indirect role/global/binding/mode effects on `protected` hosts) -> CAS increment `network_state.state_version` -> verify `review_item.version` & `evidence_digest` -> commit rule + immutable `policy_audit_log` + canonical `policy_outbox`.
+- **Protected-Host Two-Step Confirmation:** Bound cryptographically to `(authorized_principal, canonical_operation, affected_hosts, state_version, expires_at, single_use_nonce)` and recomputed at commit time; any intervening change invalidates the preview.
+
+### 8.2 Honest MCP Server Profile (Spec `2025-11-25`)
+- **Transport:** MCP Streamable HTTP (`2025-11-25`) at `/mcp` implementing initialization, protocol-version negotiation, strict `Origin`/`Host` validation (rejecting invalid Origins; configurable policy for missing Origin on non-browser CLI clients), session binding, and `exitward-cli mcp-stdio` bridge.
+- **Auth Profile Honesty:** Static scoped bearer tokens represent a private profile; full MCP OAuth/resource-metadata discovery is documented separately if enabled later. Read/write MCP clients use **separate credentials**.
+- **Output Caps & Tool Visibility:** Every tool enforces both row limits (`max: 200`) and response byte caps (`64 KiB`) with cursor pagination. Unsupported/unenabled phase tools are hidden from `tools/list`.
+- **Phase 1 Read-Only MCP Tools (`read`):** `list_hosts`, `get_host_baseline`, `get_flow_timeline`, `explain_decision` *(explicitly labels whether output is live-verified on `acked_revision` or a control-plane policy simulation)*, `list_review_items`, `get_review_detail`, `list_policies`, `list_audit_log`, `get_gateway_health`, `draft_host_whitelist` *(query-budgeted)*, `preview_policy_diff` *(pure dry-run, zero side effects)*.
+- **Phase 2+ Triage & Write MCP Tools (`triage` / `grant_temp` / `policy_admin` / `mode_admin`):** `submit_triage_note`, `trigger_enrichment`, `grant_temporary_allow`, `resolve_review_item`, `upsert_policy_rule`, `revoke_policy_rule`, `set_host_mode`.
+
+---
+
+## 9. Phased Implementation Plan & Release Gates
+
+| Phase | Deliverable Slice | Mandatory Release Gate Before Promotion |
+|---|---|---|
+| **Phase 1 — Passive Observability MVP *(Start Now)*** | Repo scaffold; dual SQLite + PostgreSQL stores & migrations; versioned wire envelopes; Suricata EVE adapter + durable spool + replay-safe ingest; `dnstap` & CrowdSec LAPI read-only state sync (incremental PRs); segment-aware host bindings & multi-valued DNS correlation; deterministic anomaly engine (`raw_ip`, `no_sni`, `first_seen`, `ids_alert`, `ti_hit`); **transactional SMTP/Webhook alerts**; minimal read-only Web UI & scoped `read` MCP server. | **Passive MVP Gate:** Both SQLite & PostgreSQL produce identical review/alert counts under replay, lost ACK, concurrent ingest, log rotation, delayed DNS, overlapping sensor IDs, and IPv6 lease handoff; flood tests prove bounded growth & visible capture drops; cross-network token isolation verified. |
+| **Phase 2 — Enrichment, Approval Workflows & LLM Triage** | SSRF-hardened RDAP/ASN/TI enricher; beacon/long-tunnel detector; transactional policy writes + `policy_audit_log` + Ed25519 signed `policy_revisions` + expiry reaper; full Web UI inbox; recommendation-only OpenAI-compatible LLM triage; `triage` & `grant_temp` MCP tools; optional CrowdSec JSONL export (loop-proofed). | **Policy Write Gate:** Concurrent grants cannot defeat denies or reuse confirmations; changed evidence invalidates stale assessments; matched rules or TI-only hits emit zero spurious policy revisions; outbox recovery reproduces exact committed digest. *(Approvals are explicitly labeled "desired only" until Phase 3.)* |
+| **Phase 3 — Active Data-Plane Enforcement** | Unprivileged dual-stack `TPROXY` L7 TLS-SNI proxy (with `validate_original_dst` default, `OUTPUT` mandatory-deny parity, `proxy_connection_id` linkage, and parser fuzzing); optional HTTP/1.x origin-form proxy; Linux `exitward-nft-helper` (fixed template, Unix IPC peer-cred, independent signature verification, two-phase generation staging, strict UDP/443 deny); optional Suricata dataset & RPZ exporters (unconditional global denies only). | **Active Enforcement & External Action Gates:** Linux netns dual-stack counters prove zero unauthorized upstream dial during cold boot, proxy crash, missing route, flowtable exclusion, mark conflict, denied destination (even on allowed SNI!), TTL expiry, and generation switch; LAPI delta repair, overlapping decision retention, non-amplifying exports, and strict UDP/443 denial all verified. |

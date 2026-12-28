@@ -1,0 +1,36 @@
+# Exitward
+
+**Exitward** is a reusable, deployment-agnostic Go platform for gateway egress observability, anomaly detection, domain-based allowlisting, alerting, recommendation-only OpenAI-compatible LLM triage, and MCP integration for coding and operations agents.
+
+## Key Capabilities
+
+- **Data Plane / Control Plane Split**:
+  - `exitward-agent`: Lightweight gateway daemon ingesting telemetry (Suricata `eve.json`, extensible to `dnstap` and CrowdSec LAPI) with a durable bounded disk spool and replay-safe at-least-once delivery.
+  - `exitward-server`: Control plane providing multi-segment host attribution, DNS-to-flow correlation, cardinality-bounded anomaly detection, transactional alerting (SMTP & Webhooks), OpenAI-compatible recommendation triage, an embedded Web UI, and a scoped MCP Streamable HTTP (`2025-11-25`) API.
+  - `exitward-cli`: Administrative CLI and local MCP stdio-to-HTTP bridge (`exitward-cli mcp-stdio`).
+- **Dual Database Support**: First-class pure-Go **SQLite (WAL)** and **PostgreSQL (`pgx/v5`)** backends selectable via config, with separate checksummed dialect migrations and shared compliance tests.
+- **Zero CGO**: Compiles to static binaries for `linux/amd64` and `linux/arm64`.
+- **Phased Rollout**:
+  1. **Phase 1 (Current MVP)**: Passive observability, DNS/SNI/QUIC/raw-IP/IDS-alert correlation, deterministic alerting, read-only Web UI & scoped MCP server.
+  2. **Phase 2**: Metadata enrichment (RDAP/ASN/TI), lightweight DNS + `nftables` allowlisting, transactional approval workflows, and recommendation-only OpenAI-compatible triage.
+  3. **Phase 3 (Optional Advanced Enforcement)**: Dual-stack transparent L7 SNI/HTTP-Host proxy (`TPROXY`) and isolated `exitward-nft-helper` for shared-CDN domain separation.
+
+## Quick Start
+
+```bash
+# Run tests (SQLite; set EXITWARD_TEST_PG_DSN to also test PostgreSQL)
+go test -race ./...
+
+# Build static binaries
+CGO_ENABLED=0 go build ./cmd/exitward-server
+CGO_ENABLED=0 go build ./cmd/exitward-agent
+CGO_ENABLED=0 go build ./cmd/exitward-cli
+
+# Start server with synthetic example config
+./exitward-server -config configs/server.example.yaml
+
+# Start agent pointing at a Suricata eve.json file
+./exitward-agent -config configs/agent.example.yaml
+```
+
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the complete architecture specification, security boundaries, and release gates.

@@ -1,0 +1,106 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  release:
+    types: [published]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  go-test:
+    name: Go Vet, Race Tests (SQLite + PostgreSQL) & Cross-Build
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: exitward
+          POSTGRES_PASSWORD: exitward_test_password
+          POSTGRES_DB: exitward_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Check formatting
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "Unformatted Go files:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: Run go vet
+        run: go vet ./...
+
+      - name: Run unit & integration tests (SQLite + PostgreSQL)
+        env:
+          EXITWARD_TEST_PG_DSN: postgres://exitward:exitward_test_password@127.0.0.1:5432/exitward_test?sslmode=disable
+        run: go test -race -v ./...
+
+      - name: Cross-compile static Linux binaries (amd64 & arm64)
+        run: |
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o dist/linux-amd64/ ./cmd/...
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -o dist/linux-arm64/ ./cmd/...
+
+  nix-flake:
+    name: Nix Flake Build & Cache (${{ matrix.system }})
+    needs: [go-test]
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - system: x86_64-linux
+            runner: ubuntu-latest
+          - system: aarch64-linux
+            runner: ubuntu-24.04-arm
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@v31
+        with:
+          github_access_token: ${{ secrets.GITHUB_TOKEN }}
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+            trusted-public-keys = mengjiangproject.cachix.org-1:gUqx3YBHzSCW7SBsVsZq1cTfLJX/8cFrcFO97NM4/Lk= cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=
+            substituters = https://mengjiangproject.cachix.org https://cache.nixos.org/
+
+      - name: GitHub Actions Magic Nix Cache
+        uses: DeterminateSystems/magic-nix-cache-action@main
+
+      - name: Configure Cachix
+        uses: cachix/cachix-action@v17
+        with:
+          name: mengjiangproject
+          authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
+          skipPush: ${{ (github.event_name != 'push' && github.event_name != 'release') || secrets.CACHIX_AUTH_TOKEN == '' }}
+
+      - name: Run nix flake check & build
+        run: |
+          nix flake check --print-build-logs
+          nix build .#packages.${{ matrix.system }}.default --print-build-logs

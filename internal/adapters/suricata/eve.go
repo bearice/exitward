@@ -1,0 +1,639 @@
+package suricata
+
+import (
+	"bufio"
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/netip"
+	"os"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/bearice/exitward/internal/domain"
+	"github.com/bearice/exitward/internal/protocol"
+)
+
+type Cursor struct {
+	Inode  uint64 `json:"inode"`
+	Offset int64  `json:"offset"`
+}
+
+type Follower struct {
+	path             string
+	sensorInstanceID string
+	sensorRunID      string
+	capturePoint     string
+	localPrefixes    []netip.Prefix
+	maxLineBytes     int
+
+	cursor       Cursor
+	parseErrors  int64
+	captureDrops int64
+	eventsRead   int64
+}
+
+func NewFollower(path, sensorInstanceID, sensorRunID, capturePoint string, localCIDRs []string, maxLineBytes int, start Cursor) (*Follower, error) {
+	prefixes := make([]netip.Prefix, 0, len(localCIDRs))
+	for _, c := range localCIDRs {
+		p, err := netip.ParsePrefix(c)
+		if err != nil {
+			return nil, fmt.Errorf("parse local cidr %q: %w", c, err)
+		}
+		prefixes = append(prefixes, p)
+	}
+	if maxLineBytes <= 0 {
+		maxLineBytes = 1 << 20
+	}
+	return &Follower{
+		path:             path,
+		sensorInstanceID: sensorInstanceID,
+		sensorRunID:      sensorRunID,
+		capturePoint:     capturePoint,
+		localPrefixes:    prefixes,
+		maxLineBytes:     maxLineBytes,
+		cursor:           start,
+	}, nil
+}
+
+func (f *Follower) Cursor() Cursor        { return f.cursor }
+func (f *Follower) CommitCursor(c Cursor) { f.cursor = c }
+func (f *Follower) ParseErrors() int64    { return f.parseErrors }
+func (f *Follower) CaptureDrops() int64   { return f.captureDrops }
+func (f *Follower) EventsRead() int64     { return f.eventsRead }
+
+// ReadBatch reads up to maxEvents (and maxBatchBytes estimated JSON) complete JSON lines.
+// It returns nextCursor without committing f.cursor until the caller calls CommitCursor
+// after durably persisting the batch in the spool.
+func (f *Follower) ReadBatch(maxEvents int, maxBatchBytes int64) ([]protocol.TelemetryEvent, Cursor, error) {
+	if maxEvents <= 0 {
+		maxEvents = 500
+	}
+	if maxBatchBytes <= 0 {
+		maxBatchBytes = 2 << 20
+	}
+	file, err := os.Open(f.path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, f.cursor, nil
+		}
+		return nil, f.cursor, err
+	}
+	defer file.Close()
+
+	st, err := file.Stat()
+	if err != nil {
+		return nil, f.cursor, err
+	}
+	ino := fileInode(st)
+	cur := f.cursor
+	if cur.Inode != 0 && cur.Inode != ino {
+		cur.Inode = ino
+		cur.Offset = 0
+	} else if cur.Inode == 0 {
+		cur.Inode = ino
+	}
+	if st.Size() < cur.Offset {
+		// copytruncate detected.
+		cur.Offset = 0
+	}
+	if _, err := file.Seek(cur.Offset, io.SeekStart); err != nil {
+		return nil, f.cursor, err
+	}
+
+	reader := bufio.NewReaderSize(file, 64*1024)
+	events := make([]protocol.TelemetryEvent, 0, min(maxEvents, 64))
+	var approxBytes int64
+
+	for len(events) < maxEvents && approxBytes < maxBatchBytes {
+		line, complete, oversized, err := readBoundedLine(reader, f.maxLineBytes)
+		if err != nil && !errors.Is(err, io.EOF) {
+			return events, cur, err
+		}
+		if !complete {
+			// Incomplete trailing line (no newline yet): do not advance offset.
+			break
+		}
+		cur.Offset += int64(len(line))
+		if oversized {
+			f.parseErrors++
+			continue
+		}
+		trimmed := bytes.TrimSpace(line)
+		if len(trimmed) == 0 {
+			continue
+		}
+		ev, ok, perr := ParseEveLine(trimmed, f.sensorInstanceID, f.sensorRunID, f.capturePoint, f.localPrefixes)
+		if perr != nil {
+			f.parseErrors++
+			continue
+		}
+		if !ok {
+			continue
+		}
+		f.eventsRead++
+		if ev.Kind == protocol.EventKindSensorStats && ev.Stats != nil {
+			f.captureDrops = ev.Stats.CaptureDrops
+		}
+		events = append(events, ev)
+		approxBytes += int64(len(trimmed)) + 128
+		if errors.Is(err, io.EOF) {
+			break
+		}
+	}
+
+	return events, cur, nil
+}
+
+// readBoundedLine reads one '\n'-terminated line while capping allocation at maxBytes.
+// Oversized lines are still drained to '\n' so the cursor advances past them cleanly.
+func readBoundedLine(r *bufio.Reader, maxBytes int) ([]byte, bool, bool, error) {
+	var buf bytes.Buffer
+	var total int
+	oversized := false
+	for {
+		frag, err := r.ReadSlice('\n')
+		total += len(frag)
+		if !oversized {
+			if buf.Len()+len(frag) > maxBytes {
+				oversized = true
+				buf.Reset()
+			} else {
+				buf.Write(frag)
+			}
+		}
+		if err == nil {
+			if oversized {
+				// Return synthetic slice of length total so caller advances offset accurately.
+				return make([]byte, total), true, true, nil
+			}
+			return buf.Bytes(), true, false, nil
+		}
+		if errors.Is(err, bufio.ErrBufferFull) {
+			continue
+		}
+		if errors.Is(err, io.EOF) {
+			if total == 0 {
+				return nil, false, false, io.EOF
+			}
+			// No trailing newline yet.
+			return nil, false, false, io.EOF
+		}
+		return nil, false, false, err
+	}
+}
+
+func fileInode(info os.FileInfo) uint64 {
+	if sys, ok := info.Sys().(*syscall.Stat_t); ok {
+		return sys.Ino
+	}
+	return 0
+}
+
+type rawEveRecord struct {
+	Timestamp string       `json:"timestamp"`
+	FlowID    json.Number  `json:"flow_id"`
+	EventType string       `json:"event_type"`
+	SrcIP     string       `json:"src_ip"`
+	SrcPort   int          `json:"src_port"`
+	DestIP    string       `json:"dest_ip"`
+	DestPort  int          `json:"dest_port"`
+	Proto     string       `json:"proto"`
+	AppProto  string       `json:"app_proto"`
+	TxID      int64        `json:"tx_id"`
+	DNS       *rawEveDNS   `json:"dns"`
+	TLS       *rawEveTLS   `json:"tls"`
+	QUIC      *rawEveQUIC  `json:"quic"`
+	HTTP      *rawEveHTTP  `json:"http"`
+	Flow      *rawEveFlow  `json:"flow"`
+	Alert     *rawEveAlert `json:"alert"`
+	Stats     *rawEveStats `json:"stats"`
+}
+
+type rawEveDNS struct {
+	Type    string              `json:"type"`    // "query" | "answer"
+	Version int                 `json:"version"` // 2 or 3 (Suricata 8)
+	RRName  string              `json:"rrname"`
+	RRType  string              `json:"rrtype"`
+	RCode   string              `json:"rcode"`
+	RData   string              `json:"rdata"`
+	TTL     int                 `json:"ttl"`
+	Queries []rawEveDNSQuery    `json:"queries"` // Suricata 8 DNS v3 detailed format
+	Answers []rawEveDNSAnswer   `json:"answers"`
+	Grouped map[string][]string `json:"grouped"`
+}
+
+type rawEveDNSQuery struct {
+	RRName string `json:"rrname"`
+	RRType string `json:"rrtype"`
+}
+
+type rawEveDNSAnswer struct {
+	RRName string `json:"rrname"`
+	RRType string `json:"rrtype"`
+	RData  string `json:"rdata"`
+	TTL    int    `json:"ttl"`
+}
+
+type rawEveTLS struct {
+	SNI     string `json:"sni"`
+	Version string `json:"version"`
+	JA4     string `json:"ja4"`
+}
+
+type rawEveQUIC struct {
+	SNI     string `json:"sni"`
+	Version string `json:"version"`
+	JA4     string `json:"ja4"`
+}
+
+type rawEveHTTP struct {
+	Hostname   string `json:"hostname"`
+	HTTPMethod string `json:"http_method"`
+	Status     int    `json:"status"`
+}
+
+type rawEveFlow struct {
+	BytesToServer int64  `json:"bytes_toserver"`
+	BytesToClient int64  `json:"bytes_toclient"`
+	Start         string `json:"start"`
+	End           string `json:"end"`
+	State         string `json:"state"`
+}
+
+type rawEveAlert struct {
+	Action      string `json:"action"`
+	SignatureID int64  `json:"signature_id"`
+	Signature   string `json:"signature"`
+	Category    string `json:"category"`
+	Severity    int    `json:"severity"`
+}
+
+type rawEveStats struct {
+	Capture struct {
+		KernelPackets int64 `json:"kernel_packets"`
+		KernelDrops   int64 `json:"kernel_drops"`
+	} `json:"capture"`
+}
+
+// ParseEveLine parses one Suricata EVE JSON line (including Suricata 8 DNS v2 & v3)
+// into a normalized TelemetryEvent.
+func ParseEveLine(line []byte, sensorInstanceID, sensorRunID, capturePoint string, localPrefixes []netip.Prefix) (protocol.TelemetryEvent, bool, error) {
+	dec := json.NewDecoder(bytes.NewReader(line))
+	dec.UseNumber()
+	var raw rawEveRecord
+	if err := dec.Decode(&raw); err != nil {
+		return protocol.TelemetryEvent{}, false, err
+	}
+
+	ts := parseSuricataTime(raw.Timestamp)
+	if ts.IsZero() {
+		ts = time.Now().UTC()
+	}
+	sum := sha256.Sum256(line)
+	eventID := hex.EncodeToString(sum[:16])
+
+	base := protocol.TelemetryEvent{
+		EventID:          eventID,
+		SensorInstanceID: sensorInstanceID,
+		SensorRunID:      sensorRunID,
+		SensorFlowID:     raw.FlowID.String(),
+		CapturePoint:     capturePoint,
+		ObservedAt:       ts,
+	}
+
+	proto := strings.ToLower(strings.TrimSpace(raw.Proto))
+	if proto == "" {
+		proto = "tcp"
+	}
+
+	switch raw.EventType {
+	case "dns":
+		if raw.DNS == nil || raw.DNS.Type != "answer" {
+			return protocol.TelemetryEvent{}, false, nil
+		}
+		clientIP, resolverIP := pickClientAndResolver(raw.SrcIP, raw.SrcPort, raw.DestIP, raw.DestPort, localPrefixes)
+		if clientIP == "" {
+			return protocol.TelemetryEvent{}, false, nil
+		}
+		// Extract question name from v2 top-level rrname, v3 queries[0].rrname, or first answer owner.
+		rawQName := strings.TrimSpace(raw.DNS.RRName)
+		rawRRType := strings.TrimSpace(raw.DNS.RRType)
+		if rawQName == "" && len(raw.DNS.Queries) > 0 {
+			rawQName = strings.TrimSpace(raw.DNS.Queries[0].RRName)
+			if rawRRType == "" {
+				rawRRType = strings.TrimSpace(raw.DNS.Queries[0].RRType)
+			}
+		}
+		if rawQName == "" && len(raw.DNS.Answers) > 0 {
+			rawQName = strings.TrimSpace(raw.DNS.Answers[0].RRName)
+		}
+		qname, err := domain.Normalize(rawQName)
+		if err != nil {
+			return protocol.TelemetryEvent{}, false, nil
+		}
+
+		var answers []protocol.DNSRR
+		var cnames []string
+		for _, a := range raw.DNS.Answers {
+			rt := strings.ToUpper(a.RRType)
+			owner := qname
+			if normOwner, err := domain.Normalize(a.RRName); err == nil {
+				owner = normOwner
+			}
+			if rt == "CNAME" && a.RData != "" {
+				if cn, err := domain.Normalize(a.RData); err == nil {
+					cnames = append(cnames, cn)
+				}
+				continue
+			}
+			if (rt == "A" || rt == "AAAA") && a.RData != "" {
+				if addr, ok := domain.CanonicalIP(a.RData); ok {
+					answers = append(answers, protocol.DNSRR{
+						Owner:  owner,
+						RRType: rt,
+						RData:  addr.String(),
+						TTLSec: max(a.TTL, 0),
+					})
+				}
+			}
+		}
+		if len(answers) == 0 && raw.DNS.RData != "" {
+			rt := strings.ToUpper(rawRRType)
+			if addr, ok := domain.CanonicalIP(raw.DNS.RData); ok && (rt == "A" || rt == "AAAA") {
+				answers = append(answers, protocol.DNSRR{
+					Owner:  qname,
+					RRType: rt,
+					RData:  addr.String(),
+					TTLSec: max(raw.DNS.TTL, 0),
+				})
+			}
+		}
+		if len(answers) == 0 && len(raw.DNS.Grouped) > 0 {
+			for _, rt := range []string{"A", "AAAA"} {
+				for _, ipStr := range raw.DNS.Grouped[rt] {
+					if addr, ok := domain.CanonicalIP(ipStr); ok {
+						answers = append(answers, protocol.DNSRR{
+							Owner:  qname,
+							RRType: rt,
+							RData:  addr.String(),
+							TTLSec: max(raw.DNS.TTL, 0),
+						})
+					}
+				}
+			}
+		}
+		base.Kind = protocol.EventKindDNSObservation
+		base.DNS = &protocol.DNSObservation{
+			ClientIP:   clientIP,
+			ResolverIP: resolverIP,
+			QName:      qname,
+			RRType:     strings.ToUpper(rawRRType),
+			RCode:      strings.ToUpper(raw.DNS.RCode),
+			Answers:    answers,
+			CNAMEChain: cnames,
+		}
+		return base, true, nil
+
+	case "tls":
+		if raw.TLS == nil {
+			return protocol.TelemetryEvent{}, false, nil
+		}
+		src, dst, ok := outboundEndpoints(raw.SrcIP, raw.DestIP, localPrefixes)
+		if !ok {
+			return protocol.TelemetryEvent{}, false, nil
+		}
+		hasSNI := strings.TrimSpace(raw.TLS.SNI) != ""
+		base.Kind = protocol.EventKindL7Observation
+		base.L7 = &protocol.L7Observation{
+			SrcIP:      src,
+			SrcPort:    raw.SrcPort,
+			DstIP:      dst,
+			DstPort:    raw.DestPort,
+			L4Proto:    proto,
+			AppProto:   "tls",
+			SNI:        strings.TrimSpace(raw.TLS.SNI),
+			TLSVersion: raw.TLS.Version,
+			JA4:        raw.TLS.JA4,
+			HasSNI:     &hasSNI,
+		}
+		return base, true, nil
+
+	case "quic":
+		if raw.QUIC == nil {
+			return protocol.TelemetryEvent{}, false, nil
+		}
+		src, dst, ok := outboundEndpoints(raw.SrcIP, raw.DestIP, localPrefixes)
+		if !ok {
+			return protocol.TelemetryEvent{}, false, nil
+		}
+		hasSNI := strings.TrimSpace(raw.QUIC.SNI) != ""
+		base.Kind = protocol.EventKindL7Observation
+		base.L7 = &protocol.L7Observation{
+			SrcIP:      src,
+			SrcPort:    raw.SrcPort,
+			DstIP:      dst,
+			DstPort:    raw.DestPort,
+			L4Proto:    "udp",
+			AppProto:   "quic",
+			SNI:        strings.TrimSpace(raw.QUIC.SNI),
+			TLSVersion: raw.QUIC.Version,
+			JA4:        raw.QUIC.JA4,
+			HasSNI:     &hasSNI,
+		}
+		return base, true, nil
+
+	case "http":
+		if raw.HTTP == nil {
+			return protocol.TelemetryEvent{}, false, nil
+		}
+		src, dst, ok := outboundEndpoints(raw.SrcIP, raw.DestIP, localPrefixes)
+		if !ok {
+			return protocol.TelemetryEvent{}, false, nil
+		}
+		base.Kind = protocol.EventKindL7Observation
+		base.L7 = &protocol.L7Observation{
+			SrcIP:      src,
+			SrcPort:    raw.SrcPort,
+			DstIP:      dst,
+			DstPort:    raw.DestPort,
+			L4Proto:    proto,
+			AppProto:   "http",
+			HTTPHost:   strings.TrimSpace(raw.HTTP.Hostname),
+			HTTPMethod: raw.HTTP.HTTPMethod,
+			HTTPStatus: raw.HTTP.Status,
+			TxID:       raw.TxID,
+		}
+		return base, true, nil
+
+	case "flow":
+		if raw.Flow == nil {
+			return protocol.TelemetryEvent{}, false, nil
+		}
+		src, dst, ok := outboundEndpoints(raw.SrcIP, raw.DestIP, localPrefixes)
+		if !ok {
+			return protocol.TelemetryEvent{}, false, nil
+		}
+		startAt := parseSuricataTime(raw.Flow.Start)
+		if startAt.IsZero() {
+			startAt = ts
+		}
+		endAt := parseSuricataTime(raw.Flow.End)
+		if endAt.IsZero() {
+			endAt = ts
+		}
+		dur := int(endAt.Sub(startAt).Seconds())
+		if dur < 0 {
+			dur = 0
+		}
+		state := "closed"
+		if strings.EqualFold(raw.Flow.State, "new") || strings.EqualFold(raw.Flow.State, "established") {
+			state = "active"
+		}
+		base.Kind = protocol.EventKindFlowSummary
+		base.Flow = &protocol.FlowSummary{
+			SrcIP:       src,
+			SrcPort:     raw.SrcPort,
+			DstIP:       dst,
+			DstPort:     raw.DestPort,
+			L4Proto:     proto,
+			AppProto:    strings.ToLower(raw.AppProto),
+			BytesOut:    raw.Flow.BytesToServer,
+			BytesIn:     raw.Flow.BytesToClient,
+			DurationSec: dur,
+			StartedAt:   startAt,
+			EndedAt:     endAt,
+			State:       state,
+		}
+		return base, true, nil
+
+	case "alert":
+		if raw.Alert == nil {
+			return protocol.TelemetryEvent{}, false, nil
+		}
+		srcAddr, srcOK := domain.CanonicalIP(raw.SrcIP)
+		dstAddr, dstOK := domain.CanonicalIP(raw.DestIP)
+		if !srcOK || !dstOK {
+			return protocol.TelemetryEvent{}, false, nil
+		}
+		sev := "medium"
+		switch raw.Alert.Severity {
+		case 1:
+			sev = "critical"
+		case 2:
+			sev = "high"
+		default:
+			sev = "medium"
+		}
+		indicator := dstAddr.String()
+		if len(localPrefixes) > 0 {
+			if domain.InAnyPrefix(dstAddr, localPrefixes) && !domain.InAnyPrefix(srcAddr, localPrefixes) {
+				indicator = srcAddr.String()
+			}
+		} else if !domain.IsPublicIP(dstAddr) && domain.IsPublicIP(srcAddr) {
+			indicator = srcAddr.String()
+		}
+		base.Kind = protocol.EventKindExternalSignal
+		base.Signal = &protocol.ExternalSignal{
+			Source:              "suricata",
+			SignalType:          "ids_alert",
+			SrcIP:               srcAddr.String(),
+			DstIP:               dstAddr.String(),
+			DstPort:             raw.DestPort,
+			L4Proto:             proto,
+			Indicator:           indicator,
+			Severity:            sev,
+			SignatureOrScenario: fmt.Sprintf("SID:%d %s", raw.Alert.SignatureID, raw.Alert.Signature),
+			Category:            raw.Alert.Category,
+			Action:              raw.Alert.Action,
+		}
+		return base, true, nil
+
+	case "stats":
+		if raw.Stats == nil {
+			return protocol.TelemetryEvent{}, false, nil
+		}
+		base.Kind = protocol.EventKindSensorStats
+		base.Stats = &protocol.SensorStats{
+			CaptureDrops:   raw.Stats.Capture.KernelDrops,
+			CapturePackets: raw.Stats.Capture.KernelPackets,
+		}
+		return base, true, nil
+
+	default:
+		return protocol.TelemetryEvent{}, false, nil
+	}
+}
+
+func outboundEndpoints(srcRaw, dstRaw string, localPrefixes []netip.Prefix) (string, string, bool) {
+	src, ok1 := domain.CanonicalIP(srcRaw)
+	dst, ok2 := domain.CanonicalIP(dstRaw)
+	if !ok1 || !ok2 {
+		return "", "", false
+	}
+	if len(localPrefixes) > 0 {
+		if !domain.InAnyPrefix(src, localPrefixes) {
+			return "", "", false
+		}
+		if domain.InAnyPrefix(dst, localPrefixes) {
+			return "", "", false
+		}
+	}
+	if !domain.IsPublicIP(dst) {
+		return "", "", false
+	}
+	return src.String(), dst.String(), true
+}
+
+func pickClientAndResolver(srcRaw string, srcPort int, dstRaw string, dstPort int, localPrefixes []netip.Prefix) (string, string) {
+	src, ok1 := domain.CanonicalIP(srcRaw)
+	dst, ok2 := domain.CanonicalIP(dstRaw)
+	if !ok1 || !ok2 {
+		return "", ""
+	}
+	// Port 53 strongly identifies the resolver side on DNS answers.
+	if srcPort == 53 && dstPort != 53 {
+		return dst.String(), src.String()
+	}
+	if dstPort == 53 && srcPort != 53 {
+		return src.String(), dst.String()
+	}
+	if len(localPrefixes) > 0 {
+		srcLocal := domain.InAnyPrefix(src, localPrefixes)
+		dstLocal := domain.InAnyPrefix(dst, localPrefixes)
+		if srcLocal && !dstLocal {
+			return src.String(), dst.String()
+		}
+		if dstLocal && !srcLocal {
+			return dst.String(), src.String()
+		}
+		if dstLocal {
+			return dst.String(), src.String()
+		}
+	}
+	return src.String(), dst.String()
+}
+
+func parseSuricataTime(s string) time.Time {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return time.Time{}
+	}
+	layouts := []string{
+		time.RFC3339Nano,
+		"2006-01-02T15:04:05.999999-0700",
+		"2006-01-02T15:04:05-0700",
+		time.RFC3339,
+	}
+	for _, layout := range layouts {
+		if t, err := time.Parse(layout, s); err == nil {
+			return t.UTC()
+		}
+	}
+	return time.Time{}
+}

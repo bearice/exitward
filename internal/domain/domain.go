@@ -1,0 +1,123 @@
+package domain
+
+import (
+	"errors"
+	"net/netip"
+	"strings"
+
+	"golang.org/x/net/idna"
+	"golang.org/x/net/publicsuffix"
+)
+
+var (
+	ErrInvalidDomain = errors.New("invalid domain name")
+	cgnatPrefix      = netip.MustParsePrefix("100.64.0.0/10")
+)
+
+// Normalize converts a domain name into canonical lowercase ASCII (IDNA/Punycode),
+// stripping a single trailing root dot and rejecting IP literals or malformed labels.
+func Normalize(raw string) (string, error) {
+	s := strings.TrimSpace(raw)
+	s = strings.TrimSuffix(s, ".")
+	if s == "" || len(s) > 253 {
+		return "", ErrInvalidDomain
+	}
+	if strings.ContainsAny(s, " \t\r\n/:@\\") {
+		return "", ErrInvalidDomain
+	}
+	// Reject literal IP addresses masquerading as domains.
+	if _, err := netip.ParseAddr(strings.Trim(s, "[]")); err == nil {
+		return "", ErrInvalidDomain
+	}
+	ascii, err := idna.Lookup.ToASCII(strings.ToLower(s))
+	if err != nil || ascii == "" || len(ascii) > 253 {
+		return "", ErrInvalidDomain
+	}
+	ascii = strings.ToLower(strings.TrimSuffix(ascii, "."))
+	labels := strings.Split(ascii, ".")
+	for _, label := range labels {
+		if len(label) == 0 || len(label) > 63 {
+			return "", ErrInvalidDomain
+		}
+		if label[0] == '-' || label[len(label)-1] == '-' {
+			return "", ErrInvalidDomain
+		}
+		for i := 0; i < len(label); i++ {
+			c := label[i]
+			if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_') {
+				return "", ErrInvalidDomain
+			}
+		}
+	}
+	return ascii, nil
+}
+
+// ETLDPlusOne returns the effective TLD+1 for analytics grouping only.
+// Callers must never use this to auto-expand allowlist grants across shared suffixes.
+func ETLDPlusOne(canonical string) string {
+	etld, err := publicsuffix.EffectiveTLDPlusOne(canonical)
+	if err != nil || etld == "" {
+		return canonical
+	}
+	return etld
+}
+
+// MatchesSuffix performs strict DNS label-boundary suffix matching.
+// Pattern "*.example.com" matches "a.example.com" and "b.a.example.com",
+// never "notexample.com" and never apex "example.com".
+// Pattern "example.com" matches only exact "example.com".
+func MatchesSuffix(fqdn, pattern string) bool {
+	fqdn = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(fqdn), "."))
+	pattern = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(pattern), "."))
+	if fqdn == "" || pattern == "" {
+		return false
+	}
+	if strings.HasPrefix(pattern, "*.") {
+		base := strings.TrimPrefix(pattern, "*.")
+		if base == "" || len(fqdn) <= len(base)+1 {
+			return false
+		}
+		return strings.HasSuffix(fqdn, "."+base)
+	}
+	return fqdn == pattern
+}
+
+// CanonicalIP parses an IPv4/IPv6 string and returns its canonical unmapped form.
+func CanonicalIP(raw string) (netip.Addr, bool) {
+	s := strings.TrimSpace(raw)
+	s = strings.Trim(s, "[]")
+	addr, err := netip.ParseAddr(s)
+	if err != nil {
+		return netip.Addr{}, false
+	}
+	return addr.Unmap(), true
+}
+
+// IsPublicIP reports whether addr is globally routable (excluding private, loopback,
+// link-local, multicast, unspecified, and RFC 6598 CGNAT ranges).
+func IsPublicIP(addr netip.Addr) bool {
+	addr = addr.Unmap()
+	if !addr.IsValid() {
+		return false
+	}
+	if addr.IsPrivate() || addr.IsLoopback() || addr.IsLinkLocalUnicast() ||
+		addr.IsLinkLocalMulticast() || addr.IsMulticast() || addr.IsUnspecified() ||
+		addr.IsInterfaceLocalMulticast() {
+		return false
+	}
+	if addr.Is4() && cgnatPrefix.Contains(addr) {
+		return false
+	}
+	return true
+}
+
+// InAnyPrefix reports whether addr falls inside any prefix in the slice.
+func InAnyPrefix(addr netip.Addr, prefixes []netip.Prefix) bool {
+	addr = addr.Unmap()
+	for _, p := range prefixes {
+		if p.Contains(addr) {
+			return true
+		}
+	}
+	return false
+}

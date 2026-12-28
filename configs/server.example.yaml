@@ -1,0 +1,110 @@
+listen_addr: "127.0.0.1:8440"
+trusted_origins:
+  - "http://127.0.0.1:8440"
+  - "https://exitward.example.invalid"
+
+database:
+  driver: "sqlite" # "sqlite" or "postgres"
+  dsn: "/var/lib/exitward/exitward.db"
+  # Example PostgreSQL:
+  # driver: "postgres"
+  # dsn: "postgres://exitward:changeme@198.51.100.10:5432/exitward?sslmode=require"
+  sqlite_sync_mode: "FULL" # "FULL" (crash-durable) or "NORMAL"
+  max_open_conns: 16
+  retention:
+    dns_days: 7
+    flow_days: 14
+    external_signals_days: 30
+    resolved_reviews_days: 90
+
+limits:
+  max_ingest_body_bytes: 4194304        # 4 MiB compressed
+  max_ingest_decompressed_bytes: 16777216 # 16 MiB decompressed
+  max_events_per_batch: 2000
+  max_new_baselines_per_host_per_hour: 500
+  max_active_reviews_per_host: 200
+  dns_reconcile_grace_sec: 10
+
+networks:
+  - id: "corp-lan"
+    name: "Primary LAN Segment"
+    local_cidrs:
+      - "192.0.2.0/24"
+      - "2001:db8:1::/64"
+
+# Static host inventory (optional; unknown observed IPs are still tracked per segment).
+static_hosts:
+  - id: "app-srv-01"
+    network_id: "corp-lan"
+    display_name: "Application Server 01"
+    role: "server"
+    mode: "observe"
+    protected: true
+    agent_autonomy: "suggest_only"
+    notes: "Primary application node; expected to contact OS package mirrors and container registries."
+    ips:
+      - "192.0.2.10"
+      - "2001:db8:1::10"
+  - id: "workstation-01"
+    network_id: "corp-lan"
+    display_name: "Developer Workstation 01"
+    role: "workstation"
+    mode: "observe"
+    protected: false
+    agent_autonomy: "suggest_only"
+    ips:
+      - "192.0.2.50"
+      - "2001:db8:1::50"
+
+# Pre-configured credentials. Store sha256 hex hashes or supply tokens via env vars in production.
+# Generate hash: printf '%s' 'my-secret-token' | shasum -a 256
+agents:
+  - id: "gw-primary"
+    network_id: "corp-lan"
+    name: "Primary Gateway Agent"
+    role: "ingest_only" # "ingest_only" or "enforcer"
+    token_env: "EXITWARD_AGENT_TOKEN"
+
+api_tokens:
+  - id: "mcp-readonly"
+    principal: "coding-agent"
+    token_env: "EXITWARD_MCP_READ_TOKEN"
+    network_ids: ["corp-lan"]
+    capabilities: ["read"]
+  - id: "admin-ui"
+    principal: "operator"
+    token_env: "EXITWARD_ADMIN_TOKEN"
+    network_ids: ["corp-lan"]
+    capabilities: ["read", "triage", "grant_temp", "policy_admin", "mode_admin"]
+
+notifications:
+  dedup_window_sec: 3600
+  min_severity: "medium" # "info" | "medium" | "high" | "critical"
+  smtp:
+    enabled: false
+    host: "192.0.2.25"
+    port: 587
+    starttls: true
+    username_env: "EXITWARD_SMTP_USER"
+    password_env: "EXITWARD_SMTP_PASS"
+    from: "exitward@example.invalid"
+    to: ["security@example.invalid"]
+  webhooks:
+    - name: "ops-webhook"
+      enabled: false
+      url: "https://hooks.example.invalid/exitward"
+      bearer_token_env: "EXITWARD_WEBHOOK_TOKEN"
+      timeout_sec: 10
+
+# Optional OpenAI-compatible recommendation triage (tool-less, recommendation-only in v1).
+llm:
+  enabled: false
+  base_url: "https://llm.example.invalid/v1"
+  api_key_env: "EXITWARD_LLM_API_KEY"
+  model: "gpt-4.1-mini"
+  structured_output_mode: "json_schema" # "json_schema" | "json_object" | "prompt_json"
+  allow_mode_fallback: false
+  include_host_notes: false # notes stay redacted unless explicitly opted in
+  timeout_sec: 30
+  max_output_tokens: 512
+  daily_budget_requests: 500
