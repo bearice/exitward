@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/netip"
 	"os"
+	"strconv"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -24,13 +25,96 @@ type ServerConfig struct {
 	Notifications  NotificationsConfig `yaml:"notifications"`
 	LLM            LLMConfig           `yaml:"llm"`
 	Triage         TriageConfig        `yaml:"triage"`
+	Policy         PolicyConfig        `yaml:"policy"`
+	Enrichment     EnrichmentConfig    `yaml:"enrichment"`
+	Export         ExportConfig        `yaml:"export"`
+}
+
+// PolicyConfig controls transactional policy writes, Ed25519 revision signing,
+// temporary-grant bounds, protected-host confirmations, and the expiry reaper.
+type PolicyConfig struct {
+	SigningKeyPath      string `yaml:"signing_key_path"`       // PEM PKCS#8 Ed25519 key; generated (0600) if missing
+	SigningKeyEnv       string `yaml:"signing_key_env"`        // env var holding base64/hex 32-byte seed (takes precedence)
+	DataDir             string `yaml:"data_dir"`               // fallback location for an auto-generated signing key
+	MaxTempTTLSec       int    `yaml:"max_temp_ttl_sec"`       // per-grant TTL ceiling (default 24h)
+	MaxRenewalWindowSec int    `yaml:"max_renewal_window_sec"` // aggregate renewal lifetime cap per grant key (default 72h)
+	ConfirmationTTLSec  int    `yaml:"confirmation_ttl_sec"`   // protected-host confirmation token lifetime (default 300s)
+	RevisionValiditySec int    `yaml:"revision_validity_sec"`  // signed revision valid_until horizon (default 24h)
+	ReaperIntervalSec   int    `yaml:"reaper_interval_sec"`    // expiry reaper tick (default 30s)
+}
+
+// EnrichmentConfig controls the SSRF-hardened RDAP enricher.
+type EnrichmentConfig struct {
+	Enabled          bool   `yaml:"enabled"`
+	RDAPBootstrapURL string `yaml:"rdap_bootstrap_url"` // IANA RDAP DNS bootstrap registry
+	RDAPBaseURL      string `yaml:"rdap_base_url"`      // optional fixed RDAP base (skips bootstrap)
+	TimeoutSec       int    `yaml:"timeout_sec"`
+	MaxResponseBytes int64  `yaml:"max_response_bytes"`
+	Workers          int    `yaml:"workers"`
+	QueueSize        int    `yaml:"queue_size"`
+	FreshTTLSec      int    `yaml:"fresh_ttl_sec"`
+	NegativeTTLSec   int    `yaml:"negative_ttl_sec"`
+	ForceCooldownSec int    `yaml:"force_cooldown_sec"`
+	NRDDays          int    `yaml:"nrd_days"` // domains younger than this raise newly_registered_domain
+
+	// UnsafeAllowPrivateTargets disables the SSRF private-address dial guard.
+	// It is intentionally not settable from YAML and exists only for tests that
+	// point the enricher at a loopback mock server.
+	UnsafeAllowPrivateTargets bool `yaml:"-"`
+}
+
+type ExportConfig struct {
+	CrowdSec CrowdSecExportConfig `yaml:"crowdsec"`
+}
+
+// CrowdSecExportConfig controls the optional loop-proofed JSONL anomaly export.
+type CrowdSecExportConfig struct {
+	Enabled  bool     `yaml:"enabled"`
+	Path     string   `yaml:"path"`
+	MaxBytes int64    `yaml:"max_bytes"` // rotate to <path>.1 when exceeded (default 64 MiB)
+	Reasons  []string `yaml:"reasons"`   // exported trigger reasons (default raw_ip, beacon_suspected, no_sni, sni_is_ip)
 }
 
 type TriageConfig struct {
-	IgnoreAlertSIDs        []int            `yaml:"ignore_alert_sids"`
-	SuppressZeroReplyRawIP bool             `yaml:"suppress_zero_reply_raw_ip"`
-	RawIPLowRiskPorts      []PortRule       `yaml:"raw_ip_low_risk_ports"`
-	ExemptFlows            []FlowExemptRule `yaml:"exempt_flows"`
+	IgnoreAlertSIDs          []int            `yaml:"ignore_alert_sids"`
+	SuppressZeroReplyRawIP   bool             `yaml:"suppress_zero_reply_raw_ip"`
+	SuppressQUICNoSNI        bool             `yaml:"suppress_quic_no_sni"`         // QUIC Retry/0-RTT/resumption packets lack ClientHello SNI
+	ReviewFirstSeenInObserve bool             `yaml:"review_first_seen_in_observe"` // default false: observe hosts never raise first_seen
+	RawIPLowRiskPorts        []PortRule       `yaml:"raw_ip_low_risk_ports"`
+	ExemptFlows              []FlowExemptRule `yaml:"exempt_flows"`
+	Beacon                   BeaconConfig     `yaml:"beacon"`
+}
+
+// BeaconConfig tunes the deterministic periodic-beacon / long-tunnel detector.
+type BeaconConfig struct {
+	Enabled        *bool   `yaml:"enabled"`          // nil defaults to true
+	MinSamples     int     `yaml:"min_samples"`      // inter-arrival samples before periodicity scoring (default 8)
+	MinIntervalSec int     `yaml:"min_interval_sec"` // ignore sub-interval bursts (default 10)
+	MaxCV          float64 `yaml:"max_cv"`           // coefficient-of-variation ceiling for "periodic" (default 0.15)
+	ScoreThreshold float64 `yaml:"score_threshold"`  // review threshold (default 0.8)
+	LongTunnelSec  int     `yaml:"long_tunnel_sec"`  // raw-IP flow duration treated as tunnel (default 3600)
+}
+
+func (b BeaconConfig) IsEnabled() bool { return b.Enabled == nil || *b.Enabled }
+
+// WithDefaults returns a copy with zero values replaced by detector defaults.
+func (b BeaconConfig) WithDefaults() BeaconConfig {
+	if b.MinSamples <= 0 {
+		b.MinSamples = 8
+	}
+	if b.MinIntervalSec <= 0 {
+		b.MinIntervalSec = 10
+	}
+	if b.MaxCV <= 0 {
+		b.MaxCV = 0.15
+	}
+	if b.ScoreThreshold <= 0 {
+		b.ScoreThreshold = 0.8
+	}
+	if b.LongTunnelSec <= 0 {
+		b.LongTunnelSec = 3600
+	}
+	return b
 }
 
 type PortRule struct {
@@ -39,13 +123,62 @@ type PortRule struct {
 }
 
 type FlowExemptRule struct {
-	NetworkID    string `yaml:"network_id"`
-	HostID       string `yaml:"host_id"`       // optional; empty matches any host in network_id
-	Proto        string `yaml:"proto"`         // "tcp" | "udp" | "icmp" | "icmpv6" | "any"
-	SrcPorts     []int  `yaml:"src_ports"`     // optional; if non-empty, flow src_port must match
-	DstPorts     []int  `yaml:"dst_ports"`     // optional; if non-empty, flow dst_port must match
-	SkipBaseline *bool  `yaml:"skip_baseline"` // nil defaults to true (prevents P2P cardinality overflow)
-	Reason       string `yaml:"reason"`
+	NetworkID     string   `yaml:"network_id"`
+	HostID        string   `yaml:"host_id"`         // optional; empty matches any host in network_id
+	Proto         string   `yaml:"proto"`           // "tcp" | "udp" | "icmp" | "icmpv6" (alias "ipv6-icmp") | "any"
+	SrcPorts      []int    `yaml:"src_ports"`       // optional; if non-empty (with ranges), flow src_port must match
+	DstPorts      []int    `yaml:"dst_ports"`       // optional; if non-empty (with ranges), flow dst_port must match
+	SrcPortRanges []string `yaml:"src_port_ranges"` // optional inclusive ranges like "30300-30599"
+	DstPortRanges []string `yaml:"dst_port_ranges"` // optional inclusive ranges like "30300-30599"
+	SkipBaseline  *bool    `yaml:"skip_baseline"`   // nil defaults to true (prevents P2P cardinality overflow)
+	Reason        string   `yaml:"reason"`
+}
+
+// PortRange is an inclusive [Lo, Hi] L4 port range.
+type PortRange struct{ Lo, Hi int }
+
+func (r PortRange) Contains(p int) bool { return p >= r.Lo && p <= r.Hi }
+
+// ParsePortRange parses "lo-hi" or a single "port" into an inclusive range.
+func ParsePortRange(raw string) (PortRange, error) {
+	s := strings.TrimSpace(raw)
+	loS, hiS, isRange := strings.Cut(s, "-")
+	if !isRange {
+		hiS = loS
+	}
+	lo, err1 := strconv.Atoi(strings.TrimSpace(loS))
+	hi, err2 := strconv.Atoi(strings.TrimSpace(hiS))
+	if err1 != nil || err2 != nil {
+		return PortRange{}, fmt.Errorf("invalid port range %q", raw)
+	}
+	if lo < 0 || hi > 65535 || lo > hi {
+		return PortRange{}, fmt.Errorf("port range %q out of bounds (0 <= lo <= hi <= 65535)", raw)
+	}
+	return PortRange{Lo: lo, Hi: hi}, nil
+}
+
+// ParsePortRanges parses a list of range strings.
+func ParsePortRanges(raws []string) ([]PortRange, error) {
+	out := make([]PortRange, 0, len(raws))
+	for _, r := range raws {
+		pr, err := ParsePortRange(r)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, pr)
+	}
+	return out, nil
+}
+
+// NormalizeL4Proto lowercases protocol names and folds Suricata's "IPv6-ICMP"
+// and the "icmp6" alias onto the canonical "icmpv6".
+func NormalizeL4Proto(p string) string {
+	p = strings.ToLower(strings.TrimSpace(p))
+	switch p {
+	case "ipv6-icmp", "icmp6", "icmpv6":
+		return "icmpv6"
+	}
+	return p
 }
 
 func (r FlowExemptRule) ShouldSkipBaseline() bool {
@@ -161,6 +294,8 @@ type LLMConfig struct {
 	TimeoutSec           int    `yaml:"timeout_sec"`
 	MaxOutputTokens      int    `yaml:"max_output_tokens"`
 	DailyBudgetRequests  int    `yaml:"daily_budget_requests"`
+	WorkerIntervalSec    int    `yaml:"worker_interval_sec"` // background triage poll interval (default 60s)
+	WorkerBatchSize      int    `yaml:"worker_batch_size"`   // reviews assessed per tick (default 5)
 }
 
 type AgentConfig struct {
@@ -278,6 +413,73 @@ func (c *ServerConfig) ApplyDefaults() {
 	if c.LLM.DailyBudgetRequests <= 0 {
 		c.LLM.DailyBudgetRequests = 500
 	}
+	if c.LLM.WorkerIntervalSec <= 0 {
+		c.LLM.WorkerIntervalSec = 60
+	}
+	if c.LLM.WorkerBatchSize <= 0 {
+		c.LLM.WorkerBatchSize = 5
+	}
+	c.Policy = c.Policy.WithDefaults()
+	c.Enrichment = c.Enrichment.WithDefaults()
+	c.Triage.Beacon = c.Triage.Beacon.WithDefaults()
+	if c.Export.CrowdSec.MaxBytes <= 0 {
+		c.Export.CrowdSec.MaxBytes = 64 << 20
+	}
+}
+
+// WithDefaults returns a copy with zero values replaced by policy defaults.
+func (p PolicyConfig) WithDefaults() PolicyConfig {
+	if p.MaxTempTTLSec <= 0 {
+		p.MaxTempTTLSec = 24 * 3600
+	}
+	if p.MaxRenewalWindowSec <= 0 {
+		p.MaxRenewalWindowSec = 72 * 3600
+	}
+	if p.MaxRenewalWindowSec < p.MaxTempTTLSec {
+		p.MaxRenewalWindowSec = p.MaxTempTTLSec
+	}
+	if p.ConfirmationTTLSec <= 0 {
+		p.ConfirmationTTLSec = 300
+	}
+	if p.RevisionValiditySec <= 0 {
+		p.RevisionValiditySec = 24 * 3600
+	}
+	if p.ReaperIntervalSec <= 0 {
+		p.ReaperIntervalSec = 30
+	}
+	return p
+}
+
+// WithDefaults returns a copy with zero values replaced by enricher defaults.
+func (e EnrichmentConfig) WithDefaults() EnrichmentConfig {
+	if e.RDAPBootstrapURL == "" {
+		e.RDAPBootstrapURL = "https://data.iana.org/rdap/dns.json"
+	}
+	if e.TimeoutSec <= 0 {
+		e.TimeoutSec = 10
+	}
+	if e.MaxResponseBytes <= 0 {
+		e.MaxResponseBytes = 256 << 10
+	}
+	if e.Workers <= 0 {
+		e.Workers = 2
+	}
+	if e.QueueSize <= 0 {
+		e.QueueSize = 256
+	}
+	if e.FreshTTLSec <= 0 {
+		e.FreshTTLSec = 7 * 24 * 3600
+	}
+	if e.NegativeTTLSec <= 0 {
+		e.NegativeTTLSec = 3600
+	}
+	if e.ForceCooldownSec <= 0 {
+		e.ForceCooldownSec = 300
+	}
+	if e.NRDDays <= 0 {
+		e.NRDDays = 30
+	}
+	return e
 }
 
 func (c *ServerConfig) Validate() error {
@@ -348,8 +550,14 @@ func (c *ServerConfig) Validate() error {
 		}
 	}
 	for i, ef := range c.Triage.ExemptFlows {
-		if len(ef.SrcPorts) == 0 && len(ef.DstPorts) == 0 && strings.TrimSpace(ef.Proto) == "" {
-			return fmt.Errorf("triage.exempt_flows[%d] must specify proto, src_ports, or dst_ports", i)
+		if len(ef.SrcPorts) == 0 && len(ef.DstPorts) == 0 && len(ef.SrcPortRanges) == 0 && len(ef.DstPortRanges) == 0 && strings.TrimSpace(ef.Proto) == "" {
+			return fmt.Errorf("triage.exempt_flows[%d] must specify proto, src_ports, dst_ports, or port ranges", i)
+		}
+		if _, err := ParsePortRanges(ef.SrcPortRanges); err != nil {
+			return fmt.Errorf("triage.exempt_flows[%d] src_port_ranges: %w", i, err)
+		}
+		if _, err := ParsePortRanges(ef.DstPortRanges); err != nil {
+			return fmt.Errorf("triage.exempt_flows[%d] dst_port_ranges: %w", i, err)
 		}
 		for _, p := range ef.SrcPorts {
 			if p < 0 || p > 65535 {
@@ -361,6 +569,15 @@ func (c *ServerConfig) Validate() error {
 				return fmt.Errorf("triage.exempt_flows[%d] invalid dst_port %d", i, p)
 			}
 		}
+	}
+	if c.Export.CrowdSec.Enabled && strings.TrimSpace(c.Export.CrowdSec.Path) == "" {
+		return errors.New("export.crowdsec.path is required when export.crowdsec.enabled is true")
+	}
+	if c.Enrichment.RDAPBaseURL != "" && !strings.HasPrefix(c.Enrichment.RDAPBaseURL, "https://") {
+		return errors.New("enrichment.rdap_base_url must use https://")
+	}
+	if !strings.HasPrefix(c.Enrichment.RDAPBootstrapURL, "https://") && c.Enrichment.RDAPBootstrapURL != "" {
+		return errors.New("enrichment.rdap_bootstrap_url must use https://")
 	}
 	return nil
 }

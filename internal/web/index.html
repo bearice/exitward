@@ -28,7 +28,7 @@
   <!-- Shell -->
   <div id="shell" class="shell" hidden>
     <aside class="sidebar">
-      <div class="brand"><span class="logo"></span><span>Exitward</span><span class="phase">Phase 1</span></div>
+      <div class="brand"><span class="logo"></span><span>Exitward</span><span class="phase" title="Desired policy (enforcement activates in Phase 3)">Phase 2</span></div>
       <nav id="nav">
         <a href="#/overview" data-route="overview"><i class="ico ico-grid"></i>Overview</a>
         <a href="#/reviews" data-route="reviews"><i class="ico ico-inbox"></i>Review Inbox<span id="navPending" class="count" hidden></span></a>
@@ -72,6 +72,10 @@
     </header>
     <div id="drawerBody" class="drawer-body"></div>
   </aside>
+
+  <!-- Confirmation / form modal -->
+  <div id="modalBackdrop" class="modal-backdrop" hidden></div>
+  <div id="modal" class="modal" hidden role="dialog" aria-modal="true"></div>
 
   <div id="toasts" class="toasts"></div>
   <script src="app.js"></script>

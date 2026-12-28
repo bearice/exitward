@@ -13,8 +13,8 @@
 - **Dual Database Support**: First-class pure-Go **SQLite (WAL)** and **PostgreSQL (`pgx/v5`)** backends selectable via config, with separate checksummed dialect migrations and shared compliance tests.
 - **Zero CGO**: Compiles to static binaries for `linux/amd64` and `linux/arm64`.
 - **Phased Rollout**:
-  1. **Phase 1 (Current MVP)**: Passive observability, DNS/SNI/QUIC/raw-IP/IDS-alert correlation, deterministic alerting, read-only Web UI & scoped MCP server.
-  2. **Phase 2**: Metadata enrichment (RDAP/ASN/TI), lightweight DNS + `nftables` allowlisting, transactional approval workflows, and recommendation-only OpenAI-compatible triage.
+  1. **Phase 1**: Passive observability, DNS/SNI/QUIC/raw-IP/IDS-alert correlation, deterministic alerting, read-only Web UI & scoped MCP server.
+  2. **Phase 2 (Current, v0.2.0)**: SSRF-hardened RDAP enrichment, beacon/long-tunnel detection, transactional approval workflows with Ed25519-signed *desired* policy revisions (enforcement activates in Phase 3), recommendation-only OpenAI-compatible triage, capability-gated MCP write tools, and optional loop-proof CrowdSec JSONL export. See [ARCHITECTURE §9.1](docs/ARCHITECTURE.md).
   3. **Phase 3 (Optional Advanced Enforcement)**: Dual-stack transparent L7 SNI/HTTP-Host proxy (`TPROXY`) and isolated `exitward-nft-helper` for shared-CDN domain separation.
 
 ## Quick Start

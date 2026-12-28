@@ -107,7 +107,9 @@ llm:
   include_host_notes: false # notes stay redacted unless explicitly opted in
   timeout_sec: 30
   max_output_tokens: 512
-  daily_budget_requests: 500
+  daily_budget_requests: 500 # durable aggregate budget (shared across restarts/processes)
+  worker_interval_sec: 60     # background recommendation-only triage worker tick
+  worker_batch_size: 5
 
 # Optional triage noise-reduction and workload flow exemptions.
 triage:
@@ -118,6 +120,68 @@ triage:
       dst_port: 123
     - proto: "icmp"
       dst_port: 0
-    - proto: "icmpv6"
+    - proto: "icmpv6" # "ipv6-icmp" / "icmp6" aliases are normalized
       dst_port: 0
+  # QUIC Retry / 0-RTT / resumption packets carry no ClientHello SNI. Empty-SNI
+  # TLS/QUIC flows are first attributed via recent DNS answers; with this set,
+  # unresolved QUIC is baselined instead of raising no_sni. (Go default: false.)
+  suppress_quic_no_sni: true
+  # observe mode is visibility-only: new destinations are baselined silently.
+  # raw_ip / no_sni / ids_alert / beacon / overflow still raise reviews.
+  review_first_seen_in_observe: false
+  beacon:
+    enabled: true
+    min_samples: 8         # inter-arrival samples before periodicity scoring
+    min_interval_sec: 10   # ignore sub-interval bursts
+    max_cv: 0.15           # coefficient-of-variation ceiling for "periodic"
+    score_threshold: 0.8
+    long_tunnel_sec: 3600  # raw-IP flows at least this long raise beacon_suspected
   exempt_flows: []
+  # Example workload exemption (inclusive port ranges are validated):
+  # exempt_flows:
+  #   - network_id: "corp-lan"
+  #     host_id: "p2p-node"
+  #     proto: "tcp"
+  #     dst_port_ranges: ["30300-30599"]
+  #     reason: "P2P peer range"
+
+# Phase 2 policy control plane. Writes are transactional, idempotent, audited,
+# and produce Ed25519-signed revisions only on effective change. Revisions are
+# desired policy only: enforcement activates in Phase 3.
+policy:
+  # Key resolution: signing_key_env (base64/hex 32-byte seed) > signing_key_path
+  # (PKCS#8 PEM) > auto-generated <data_dir>/policy_signing_ed25519.pem (0600).
+  # When data_dir is empty, the directory of the SQLite database is used.
+  signing_key_path: ""
+  signing_key_env: ""
+  data_dir: ""
+  max_temp_ttl_sec: 86400        # per-grant TTL ceiling
+  max_renewal_window_sec: 259200 # aggregate renewal lifetime per (host, domain, proto, port)
+  confirmation_ttl_sec: 300      # protected-host confirmation token lifetime (single use)
+  revision_validity_sec: 86400
+  reaper_interval_sec: 30
+
+# Optional RDAP domain-age enrichment (SSRF-hardened: https only, every resolved
+# address checked at dial time, no proxies, bounded redirects/bytes/timeouts).
+enrichment:
+  enabled: false
+  rdap_bootstrap_url: "https://data.iana.org/rdap/dns.json"
+  rdap_base_url: "" # optional fixed RDAP server (skips bootstrap)
+  timeout_sec: 10
+  max_response_bytes: 262144
+  workers: 2
+  queue_size: 256
+  fresh_ttl_sec: 604800
+  negative_ttl_sec: 3600
+  force_cooldown_sec: 300
+  nrd_days: 30 # younger registrations raise newly_registered_domain
+
+# Optional loop-proof JSONL export for a CrowdSec acquisition file. Records carry
+# provenance "exitward"; IDS/TI-derived reasons are never re-exported, and
+# signals with exitward provenance are never ingested back as reviews.
+export:
+  crowdsec:
+    enabled: false
+    path: "/var/lib/exitward/crowdsec/exitward.jsonl"
+    max_bytes: 67108864
+    reasons: ["raw_ip", "beacon_suspected", "no_sni", "sni_is_ip"]

@@ -11,6 +11,12 @@ var (
 	ErrBatchInProgress = errors.New("ingest batch is already in progress")
 	ErrOverlapBinding  = errors.New("overlapping host address binding interval")
 	ErrMigrationDrift  = errors.New("migration checksum mismatch")
+
+	// Phase 2 transactional policy-write errors.
+	ErrStateConflict       = errors.New("network state_version changed concurrently")
+	ErrIdempotencyConflict = errors.New("idempotency key reused with a different request digest")
+	ErrStaleReview         = errors.New("review item changed (version or evidence_digest mismatch) or is no longer active")
+	ErrNonceReused         = errors.New("confirmation token already consumed")
 )
 
 type AgentRecord struct {
@@ -101,6 +107,7 @@ type FlowSummaryRecord struct {
 }
 
 type FlowUpsertResult struct {
+	Inserted       bool // true when this upsert created the flow row (first sighting)
 	DeltaBytesOut  int64
 	DeltaBytesIn   int64
 	ExistingDomain string
@@ -162,6 +169,20 @@ type ReviewItemRecord struct {
 	UpdatedAt       time.Time  `json:"updated_at"`
 	ResolvedAt      *time.Time `json:"resolved_at,omitempty"`
 	ResolvedBy      string     `json:"resolved_by,omitempty"`
+	Resolution      string     `json:"resolution,omitempty"`
+	ResolutionNote  string     `json:"resolution_note,omitempty"`
+}
+
+// ActiveReviewStatuses are the non-terminal review states covered by the partial unique index.
+var ActiveReviewStatuses = []string{"new", "enriching", "agent_triaged", "needs_human"}
+
+func IsActiveReviewStatus(s string) bool {
+	for _, v := range ActiveReviewStatuses {
+		if v == s {
+			return true
+		}
+	}
+	return false
 }
 
 type AssessmentRecord struct {
@@ -186,6 +207,7 @@ type ReviewDetail struct {
 	Host            *HostRecord            `json:"host,omitempty"`
 	Assessments     []AssessmentRecord     `json:"assessments"`
 	ExternalSignals []ExternalSignalRecord `json:"external_signals"`
+	Enrichment      *EnrichmentRecord      `json:"enrichment,omitempty"`
 }
 
 type PolicyRuleRecord struct {
@@ -204,6 +226,18 @@ type PolicyRuleRecord struct {
 	Enabled   bool       `json:"enabled"`
 	CreatedAt time.Time  `json:"created_at"`
 	RevokedAt *time.Time `json:"revoked_at,omitempty"`
+	// Phase 2
+	Kind         string     `json:"kind"` // "permanent" | "temp_grant"
+	ExpiredAt    *time.Time `json:"expired_at,omitempty"`
+	ReviewItemID string     `json:"review_item_id,omitempty"`
+}
+
+// IsActiveAt reports whether the rule participates in effective policy at now.
+func (r PolicyRuleRecord) IsActiveAt(now time.Time) bool {
+	if !r.Enabled || r.RevokedAt != nil || r.ExpiredAt != nil {
+		return false
+	}
+	return r.ExpiresAt == nil || now.Before(*r.ExpiresAt)
 }
 
 type PolicyAuditRecord struct {
@@ -221,6 +255,77 @@ type PolicyAuditRecord struct {
 	NewValueJSON   string    `json:"new_value_json"`
 	Reason         string    `json:"reason"`
 	CreatedAt      time.Time `json:"created_at"`
+	AssessmentID   string    `json:"assessment_id,omitempty"`
+	ProposalHash   string    `json:"proposal_hash,omitempty"`
+}
+
+type IdempotencyRecord struct {
+	Principal      string    `json:"principal"`
+	NetworkID      string    `json:"network_id"`
+	Operation      string    `json:"operation"`
+	IdempotencyKey string    `json:"idempotency_key"`
+	RequestDigest  string    `json:"request_digest"`
+	ResponseJSON   string    `json:"response_json"`
+	CreatedAt      time.Time `json:"created_at"`
+}
+
+// PolicyRevisionRecord is an immutable Ed25519-signed desired-policy snapshot.
+type PolicyRevisionRecord struct {
+	NetworkID        string    `json:"network_id"`
+	Revision         int64     `json:"revision"`
+	StateVersion     int64     `json:"state_version"`
+	ContentSHA256    string    `json:"content_sha256"`
+	SHA256           string    `json:"sha256"`
+	SignatureEd25519 string    `json:"signature_ed25519"`
+	KeyID            string    `json:"key_id"`
+	PayloadJSON      string    `json:"payload_json"`
+	IssuedAt         time.Time `json:"issued_at"`
+	ValidUntil       time.Time `json:"valid_until"`
+}
+
+type PolicyOutboxRecord struct {
+	ID          string     `json:"id"`
+	NetworkID   string     `json:"network_id"`
+	Revision    int64      `json:"revision"`
+	SHA256      string     `json:"sha256"`
+	Status      string     `json:"status"` // "pending" | "published"
+	CreatedAt   time.Time  `json:"created_at"`
+	PublishedAt *time.Time `json:"published_at,omitempty"`
+}
+
+type EnrichmentRecord struct {
+	TargetType    string     `json:"target_type"`
+	Target        string     `json:"target"`
+	Status        string     `json:"status"` // "pending" | "fresh" | "stale" | "unavailable"
+	RDAPServer    string     `json:"rdap_server,omitempty"`
+	RegisteredAt  *time.Time `json:"registered_at,omitempty"`
+	DomainAgeDays *int       `json:"domain_age_days,omitempty"`
+	Registrar     string     `json:"registrar,omitempty"`
+	ASN           string     `json:"asn,omitempty"`
+	Org           string     `json:"org,omitempty"`
+	TIMatchesJSON string     `json:"ti_matches_json"`
+	LastError     string     `json:"last_error,omitempty"`
+	FetchedAt     time.Time  `json:"fetched_at"`
+	ExpiresAt     time.Time  `json:"expires_at"`
+}
+
+// BaselineKey identifies one egress_baselines row.
+type BaselineKey struct {
+	NetworkID  string
+	HostID     string
+	TargetType string
+	Target     string
+	L4Proto    string
+	DstPort    int
+}
+
+// BeaconStats is the Welford inter-arrival accumulator stored per baseline.
+type BeaconStats struct {
+	Samples     int64      `json:"samples"`
+	MeanSec     float64    `json:"mean_sec"`
+	M2          float64    `json:"m2"`
+	LastStart   *time.Time `json:"last_start,omitempty"`
+	BeaconScore float64    `json:"beacon_score"`
 }
 
 type AlertOutboxRecord struct {
@@ -261,6 +366,7 @@ type FlowTimelineQuery struct {
 type ReviewQuery struct {
 	NetworkIDs    []string
 	HostID        string
+	Target        string
 	Status        string
 	TriggerReason string
 	MinRisk       int

@@ -59,4 +59,61 @@ type Store interface {
 	EnqueueAlert(ctx context.Context, a AlertOutboxRecord) (enqueued bool, err error)
 	ClaimPendingAlerts(ctx context.Context, limit int, now time.Time, lease time.Duration) ([]AlertOutboxRecord, error)
 	MarkAlertResult(ctx context.Context, id string, sent bool, errMsg string, nextRetry *time.Time) error
+
+	// ---- Phase 2 ----
+
+	// WithPolicyTx runs fn inside one serializable write transaction (SQLite
+	// BEGIN IMMEDIATE single writer; PostgreSQL row lock on network_state taken
+	// by PolicyTx.LockNetwork). fn may be retried on transient busy errors and
+	// must not perform external side effects.
+	WithPolicyTx(ctx context.Context, fn func(tx PolicyTx) error) error
+	GetNetworkStateVersion(ctx context.Context, networkID string) (int64, error)
+	ListNetworksWithElapsedRules(ctx context.Context, now time.Time) ([]string, error)
+	GetLatestRevision(ctx context.Context, networkID string) (*PolicyRevisionRecord, error)
+	GetRevision(ctx context.Context, networkID string, revision int64) (*PolicyRevisionRecord, error)
+	ListPendingPolicyOutbox(ctx context.Context, limit int) ([]PolicyOutboxRecord, error)
+	MarkPolicyOutboxPublished(ctx context.Context, id string, at time.Time) error
+
+	UpdateBeaconStats(ctx context.Context, key BaselineKey, flowStart time.Time, minIntervalSec int, score func(BeaconStats) float64) (BeaconStats, error)
+
+	GetEnrichment(ctx context.Context, targetType, target string) (*EnrichmentRecord, error)
+	UpsertEnrichment(ctx context.Context, rec EnrichmentRecord) error
+
+	ConsumeLLMBudget(ctx context.Context, day string, limit int) (bool, error)
+	ListReviewsPendingTriage(ctx context.Context, limit int) ([]ReviewItemRecord, error)
+	// InsertAssessmentBound appends an assessment only if the review's current
+	// evidence_digest still equals a.EvidenceDigest (stale assessments are refused).
+	InsertAssessmentBound(ctx context.Context, a AssessmentRecord) (bool, error)
+}
+
+// PolicyTx is the narrow transactional surface used by the policy service.
+type PolicyTx interface {
+	// LockNetwork ensures a network_state row exists, serializes concurrent
+	// policy writers for the network, and returns the current state_version.
+	LockNetwork(ctx context.Context, networkID string) (int64, error)
+	// BumpStateVersion performs compare-and-increment; ErrStateConflict on mismatch.
+	BumpStateVersion(ctx context.Context, networkID string, expected int64) (int64, error)
+
+	GetIdempotency(ctx context.Context, principal, networkID, operation, key string) (*IdempotencyRecord, error)
+	PutIdempotency(ctx context.Context, rec IdempotencyRecord) error
+	ConsumeNonce(ctx context.Context, nonce, principal, networkID string, expiresAt, now time.Time) error
+
+	ListHosts(ctx context.Context, networkID string) ([]HostRecord, error)
+	GetHost(ctx context.Context, networkID, hostID string) (*HostRecord, error)
+	SetHostPosture(ctx context.Context, networkID, hostID, mode string, protected bool, autonomy string, at time.Time) error
+
+	ListActiveRules(ctx context.Context, networkID string, now time.Time) ([]PolicyRuleRecord, error)
+	ListTempGrantsForKey(ctx context.Context, networkID, hostID, pattern, l4Proto string, dstPort int, since time.Time) ([]PolicyRuleRecord, error)
+	GetRule(ctx context.Context, networkID, id string) (*PolicyRuleRecord, error)
+	InsertRule(ctx context.Context, r PolicyRuleRecord) error
+	RevokeRule(ctx context.Context, networkID, id string, at time.Time) error
+	MarkExpiredRules(ctx context.Context, networkID string, now time.Time) ([]PolicyRuleRecord, error)
+
+	GetReview(ctx context.Context, networkID, id string) (*ReviewItemRecord, error)
+	ResolveReview(ctx context.Context, networkID, id string, expectedVersion int64, expectedDigest, status, resolution, note, by string, at time.Time) error
+
+	InsertAudit(ctx context.Context, a PolicyAuditRecord) error
+	LatestRevision(ctx context.Context, networkID string) (*PolicyRevisionRecord, error)
+	InsertRevision(ctx context.Context, rev PolicyRevisionRecord) error
+	InsertOutbox(ctx context.Context, o PolicyOutboxRecord) error
 }

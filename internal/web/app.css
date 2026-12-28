@@ -322,3 +322,22 @@ kbd { font: 11px var(--mono); border: 1px solid var(--border-2); border-bottom-w
   #lastUpdated { display: none; }
   .kv { grid-template-columns: 120px 1fr; }
 }
+
+/* ---------------------------------------------------------------- Phase 2 */
+.modal-backdrop { position: fixed; inset: 0; background: rgba(0,0,0,.45); z-index: 60; }
+.modal { position: fixed; z-index: 61; top: 50%; left: 50%; transform: translate(-50%, -50%);
+  width: min(560px, calc(100vw - 32px)); max-height: calc(100vh - 48px); overflow: auto;
+  background: var(--panel); border: 1px solid var(--border); border-radius: 14px; padding: 20px; display: grid; gap: 14px;
+  box-shadow: 0 20px 60px rgba(0,0,0,.35); }
+.modal h3 { margin: 0; font-size: 16px; }
+.modal .actions { display: flex; gap: 8px; justify-content: flex-end; flex-wrap: wrap; }
+.modal .warn { border: 1px solid var(--high); background: var(--high-soft); color: var(--high); border-radius: 10px; padding: 10px 12px; }
+.modal textarea, .action-bar textarea { width: 100%; min-height: 72px; resize: vertical; background: var(--bg-2); border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; }
+.action-bar { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.btn-danger { color: var(--crit); border-color: var(--crit); }
+.btn-danger:hover { background: var(--crit-soft); }
+.btn-ok { color: var(--ok); border-color: var(--ok); }
+.btn-ok:hover { background: var(--ok-soft); }
+.rev-card { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
+.impact { display: grid; gap: 6px; }
+.impact-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; font-size: 12px; }

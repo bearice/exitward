@@ -12,6 +12,7 @@ import (
 
 	"github.com/bearice/exitward/internal/authz"
 	"github.com/bearice/exitward/internal/eval"
+	"github.com/bearice/exitward/internal/policy"
 	"github.com/bearice/exitward/internal/store"
 )
 
@@ -24,7 +25,20 @@ type Server struct {
 	store          store.Store
 	auth           *authz.Authorizer
 	trustedOrigins map[string]struct{}
+	policy         *policy.Service
+	enricher       Enqueuer
 }
+
+// Enqueuer is the enrichment queue surface used by trigger_enrichment.
+type Enqueuer interface {
+	Enqueue(targetType, target string, force bool) bool
+}
+
+// WithPolicy enables Phase 2 write tools (still hidden per token capability).
+func (s *Server) WithPolicy(svc *policy.Service) *Server { s.policy = svc; return s }
+
+// WithEnricher enables trigger_enrichment.
+func (s *Server) WithEnricher(e Enqueuer) *Server { s.enricher = e; return s }
 
 func NewServer(st store.Store, auth *authz.Authorizer, trustedOrigins []string) *Server {
 	origins := make(map[string]struct{}, len(trustedOrigins))
@@ -58,6 +72,7 @@ type rpcResponse struct {
 type rpcError struct {
 	Code    int    `json:"code"`
 	Message string `json:"message"`
+	Data    any    `json:"data,omitempty"`
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -130,7 +145,7 @@ func (s *Server) dispatch(ctx context.Context, p *authz.Principal, req rpcReques
 				},
 				"serverInfo": map[string]any{
 					"name":    "exitward-mcp",
-					"version": "0.1.0",
+					"version": "0.2.0",
 				},
 			},
 		}
@@ -211,6 +226,7 @@ func (s *Server) visibleTools(p *authz.Principal) []map[string]any {
 			"limit":      map[string]any{"type": "integer", "maximum": 200},
 		}, []string{"network_id", "host_id"}),
 	}
+	tools = append(tools, s.phase2Tools(p)...)
 	if p.HasCapability(authz.CapTriage) {
 		tools = append(tools, toolDef("submit_triage_note", "Attach a recommendation-only assessment bound to expected_evidence_digest (does not mutate live policy).", map[string]any{
 			"review_item_id":           map[string]any{"type": "string"},
@@ -250,11 +266,7 @@ func (s *Server) handleToolCall(ctx context.Context, p *authz.Principal, req rpc
 
 	result, err := s.executeTool(ctx, p, params.Name, params.Arguments)
 	if err != nil {
-		code := -32000
-		if errors.Is(err, authz.ErrForbidden) {
-			code = -32003
-		}
-		return rpcResponse{JSONRPC: "2.0", ID: req.ID, Error: &rpcError{Code: code, Message: err.Error()}}
+		return rpcResponse{JSONRPC: "2.0", ID: req.ID, Error: toolError(err)}
 	}
 
 	b, err := json.Marshal(result)
@@ -554,12 +566,19 @@ func (s *Server) executeTool(ctx context.Context, p *authz.Principal, name strin
 			Reasoning:         strings.TrimSpace(a.Reasoning),
 			CreatedAt:         time.Now().UTC(),
 		}
-		if err := s.store.InsertAssessment(ctx, rec); err != nil {
+		inserted, err := s.store.InsertAssessmentBound(ctx, rec)
+		if err != nil {
 			return nil, err
+		}
+		if !inserted {
+			return nil, store.ErrStaleReview
 		}
 		return map[string]any{"recorded": true, "note": "recommendation saved; live policy unchanged"}, nil
 
 	default:
+		if out, handled, err := s.executePhase2Tool(ctx, p, name, rawArgs); handled {
+			return out, err
+		}
 		return nil, fmt.Errorf("unknown or disabled tool %q", name)
 	}
 }

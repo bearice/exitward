@@ -7,7 +7,9 @@
   // ------------------------------------------------------------------ constants
   const OPEN_STATUSES = ['new', 'enriching', 'agent_triaged', 'needs_human'];
   const ALL_STATUSES = [...OPEN_STATUSES, 'approved', 'denied', 'suppressed'];
-  const KNOWN_REASONS = ['raw_ip', 'no_sni', 'first_seen', 'ids_alert', 'ti_hit'];
+  const KNOWN_REASONS = ['raw_ip', 'no_sni', 'first_seen', 'ids_alert', 'ti_hit', 'beacon_suspected', 'newly_registered_domain', 'sni_is_ip'];
+  const TEMP_TTLS = [[3600, '1 hour'], [4 * 3600, '4 hours'], [8 * 3600, '8 hours'], [24 * 3600, '24 hours']];
+  const DESIRED_NOTE = 'Desired policy (enforcement activates in Phase 3)';
   const PAGE_MAX = 200; // server-side NormalizeLimit cap
   const REFRESH_MS = 30000;
   const ONLINE_MS = 2 * 60 * 1000;
@@ -35,6 +37,7 @@
     refreshTimer: null,
     lastUpdated: null,
     sort: {},
+    me: null,
   };
 
   const $ = (sel, root = document) => root.querySelector(sel);
@@ -211,6 +214,114 @@
     }
     return out;
   }
+  class ApiError extends Error {
+    constructor(status, data) {
+      super(`HTTP ${status}: ${(data && data.error) || 'request failed'}`);
+      this.status = status; this.data = data || {}; this.code = this.data.code || '';
+    }
+  }
+  const newKey = () => (crypto.randomUUID ? crypto.randomUUID() : String(Date.now()) + Math.random().toString(16).slice(2));
+  async function apiWrite(method, path, body, idemKey) {
+    const headers = { Authorization: 'Bearer ' + state.token, 'Content-Type': 'application/json' };
+    if (idemKey) headers['Idempotency-Key'] = idemKey;
+    const res = await fetch(new URL(path, location.origin), { method, headers, body: body ? JSON.stringify(body) : undefined });
+    let data = null;
+    try { data = await res.json(); } catch { /* empty */ }
+    if (res.status === 401) throw new AuthError('Token rejected (401)');
+    if (!res.ok) throw new ApiError(res.status, data);
+    return data;
+  }
+  const can = cap => !!(state.me && (state.me.capabilities || []).includes(cap));
+  const canWrite = () => !!(state.me && state.me.features && state.me.features.policy_writes);
+  async function loadWhoAmI() {
+    try { state.me = await api('/api/v1/whoami'); } catch (err) {
+      if (err instanceof AuthError) throw err;
+      state.me = null; // older server: read-only console
+    }
+  }
+
+  // ------------------------------------------------------------------ modal
+  function closeModal() { state.modalDone = null; $('#modal').hidden = true; $('#modalBackdrop').hidden = true; $('#modal').replaceChildren(); }
+  // Escape / backdrop: resolve any pending prompt as cancelled.
+  function dismissModal() { const d = state.modalDone; if (d) d(null); else closeModal(); }
+  function openModal(...children) {
+    $('#modal').replaceChildren(...children);
+    $('#modal').hidden = false; $('#modalBackdrop').hidden = false;
+  }
+  function impactList(pv) {
+    const rows = (pv.affected_hosts || []).slice(0, 25);
+    if (!rows.length) return h('div', { class: 'muted small' }, 'No host verdicts change.');
+    return h('div', { class: 'impact' }, rows.map(x => h('div', { class: 'impact-row' },
+      h('b', null, x.host_id), x.protected ? badge('protected', 'b-high') : null, x.indirect ? badge('indirect', 'b-mute') : null,
+      x.mode_before || x.mode_after ? h('span', { class: 'mono' }, `mode ${x.mode_before || '—'} → ${x.mode_after || '—'}`) : null,
+      x.probe_target ? h('span', { class: 'mono muted' }, x.probe_target) : null,
+      x.verdict_before || x.verdict_after ? h('span', { class: 'mono' }, `${x.verdict_before || '—'} → ${x.verdict_after || '—'}`) : null)),
+    (pv.affected_hosts || []).length > rows.length ? h('div', { class: 'muted small' }, `…and ${pv.affected_hosts.length - rows.length} more`) : null);
+  }
+  // Two-step protected-host confirmation. Resolves true to proceed.
+  function confirmProtected(pv) {
+    return new Promise(resolve => {
+      const done = v => { closeModal(); resolve(v); };
+      state.modalDone = done;
+      const ack = h('input', { type: 'checkbox' });
+      const go = h('button', { class: 'btn btn-primary', disabled: true, onclick: () => done(true) }, 'Confirm change');
+      ack.addEventListener('change', () => { go.disabled = !ack.checked; });
+      openModal(
+        h('h3', null, 'Confirm change affecting protected hosts'),
+        h('div', { class: 'warn' }, `This ${pv.operation} changes the desired policy for protected host(s): ${(pv.protected_hosts || []).join(', ')}.`),
+        h('div', null, pv.summary || ''),
+        section('Affected hosts', impactList(pv)),
+        h('div', { class: 'muted small' }, `State version ${pv.state_version}. The confirmation is single-use, bound to this exact operation and state, and expires ${pv.confirmation_expires_at ? fmtRel(pv.confirmation_expires_at) : 'soon'}. ${DESIRED_NOTE}.`),
+        h('label', { class: 'check' }, ack, ' I understand this affects protected hosts'),
+        h('div', { class: 'actions' }, h('button', { class: 'btn', onclick: () => done(false) }, 'Cancel'), go));
+    });
+  }
+  // Performs a policy write with idempotency + protected-host confirmation.
+  async function policyWrite(method, path, body, { success = 'Saved' } = {}) {
+    const key = newKey();
+    try {
+      let res;
+      try {
+        res = await apiWrite(method, path, body, key);
+      } catch (err) {
+        if (!(err instanceof ApiError) || err.status !== 428 || !err.data.preview) throw err;
+        const pv = err.data.preview;
+        if (!(await confirmProtected(pv))) { toast('Cancelled'); return null; }
+        res = await apiWrite(method, path, { ...(body || {}), confirmation_token: pv.confirmation_token }, key);
+      }
+      toast(res && res.summary ? `${success}: ${res.summary}` : success);
+      return res;
+    } catch (err) {
+      if (err instanceof AuthError) { logout(err.message); return null; }
+      const hint = err.code === 'stale_review' || err.code === 'state_conflict' ? ' — reload and retry' : '';
+      toast(err.message + hint, true);
+      return null;
+    }
+  }
+  function promptModal({ title, fields, submit = 'Submit', note }) {
+    return new Promise(resolve => {
+      const done = v => { closeModal(); resolve(v); };
+      state.modalDone = done;
+      const inputs = {};
+      const form = h('form', { style: { display: 'grid', gap: '12px' }, onsubmit: e => {
+        e.preventDefault();
+        const out = {};
+        for (const [k, el] of Object.entries(inputs)) out[k] = el.type === 'number' ? Number(el.value) : el.value;
+        done(out);
+      } },
+      fields.map(f => {
+        const el = f.type === 'select' ? h('select', null, f.options.map(([v, l]) => h('option', { value: v, selected: v === f.value }, l)))
+          : f.type === 'textarea' ? h('textarea', { maxlength: f.max || 1000, required: f.required || null })
+            : h('input', { type: f.type || 'text', value: f.value ?? '', min: f.min, max: f.max, step: f.step, required: f.required || null });
+        inputs[f.key] = el;
+        return h('label', { class: 'field' }, h('span', null, f.label), el);
+      }),
+      note ? h('div', { class: 'muted small' }, note) : null,
+      h('div', { class: 'actions' }, h('button', { class: 'btn', type: 'button', onclick: () => done(null) }, 'Cancel'), h('button', { class: 'btn btn-primary', type: 'submit' }, submit)));
+      openModal(h('h3', null, title), form);
+    });
+  }
+
   const netParam = () => (state.net ? { network_id: state.net } : {});
   const inNet = r => !state.net || r.network_id === state.net;
 
@@ -397,6 +508,9 @@
 
       const evidence = tryParse(it.evidence_json);
       const body = h('div', { style: { display: 'grid', gap: '18px' } },
+        reviewActions(it, d.host),
+        it.resolution ? section('Resolution', kv([['Outcome', actionBadge(it.resolution)], ['Note', it.resolution_note || '—']])) : null,
+        enrichmentSection(d.enrichment, it),
         h('div', { class: 'links' },
           h('a', { class: 'btn btn-sm', href: buildHash('flows', { target: it.target, host: it.host_id, net: it.network_id }) }, 'Flows to target'),
           h('a', { class: 'btn btn-sm', href: buildHash('hosts', { host: it.network_id + '/' + it.host_id }) }, 'Host details'),
@@ -430,7 +544,7 @@
             h('div', { class: 'muted small' }, [a.provider, a.model_name, a.prompt_version && 'prompt ' + a.prompt_version].filter(Boolean).join(' · ')),
             a.reasoning ? h('p', null, a.reasoning) : null,
             a.evidence_digest && a.evidence_digest !== it.evidence_digest ? badge('stale: evidence changed since assessment', 'b-med') : null,
-          ))) : h('div', { class: 'muted' }, 'No assessments yet. LLM triage is recommendation-only and arrives in Phase 2.')),
+          ))) : h('div', { class: 'muted' }, 'No assessments yet. LLM / human triage notes are recommendation-only and never change live policy.')),
         section(`External signals (${(d.external_signals || []).length})`,
           (d.external_signals || []).length ? h('div', { style: { display: 'grid', gap: '10px' } }, d.external_signals.map(s => {
             const sc = sevClass(s.severity);
@@ -449,6 +563,102 @@
       if (err instanceof AuthError) return logout(err.message);
       openDrawer(h('h2', null, 'Review'), h('div', { class: 'error-box' }, err.message));
     }
+  }
+
+  function enrichmentSection(e, it) {
+    if (!e) return section('Enrichment', h('div', { class: 'muted' }, it.target_type === 'domain' ? 'No RDAP enrichment cached for this domain.' : 'Raw-IP targets are not RDAP-enriched.'));
+    return section('Enrichment', kv([
+      ['Status', badge(e.status, e.status === 'fresh' ? 'b-ok' : e.status === 'unavailable' ? 'b-med' : 'b-mute')],
+      ['Registrable domain', h('span', { class: 'mono' }, e.target)],
+      e.registered_at && ['Registered', `${fmtAbs(e.registered_at)}${e.domain_age_days != null ? ` (${e.domain_age_days} days)` : ''}`],
+      e.registrar && ['Registrar', e.registrar],
+      e.rdap_server && ['RDAP server', h('span', { class: 'mono small' }, e.rdap_server)],
+      e.last_error && ['Last error', h('span', { class: 'muted' }, e.last_error)],
+      ['Fetched', fmtAbs(e.fetched_at)],
+      ['Expires', fmtAbs(e.expires_at)],
+    ]));
+  }
+
+  // Review-scoped writes. Every action is bound to the evidence digest the
+  // operator is looking at (compare-and-set on the server).
+  function reviewActions(it, host) {
+    const open = OPEN_STATUSES.includes(it.status);
+    if (!state.me) return null;
+    const bar = h('div', { class: 'action-bar' });
+    const base = () => ({ expected_version: it.version, expected_evidence_digest: it.evidence_digest });
+    const resolve = async (action, extra, label) => {
+      const res = await policyWrite('POST', `/api/v1/reviews/${encodeURIComponent(it.id)}/resolve`, { action, ...base(), ...extra }, { success: label });
+      if (res) { showReview(it.id); render({ silent: true }); refreshMeta(); }
+    };
+    const overflow = (it.trigger_reasons || []).includes('cardinality_overflow');
+    if (open && canWrite()) {
+      if (can('policy_admin') && !overflow) {
+        bar.appendChild(h('button', { class: 'btn btn-sm btn-ok', onclick: async () => {
+          const v = await promptModal({ title: 'Approve (permanent host allow)', submit: 'Approve', fields: [{ key: 'note', label: 'Reason', type: 'textarea' }], note: DESIRED_NOTE });
+          if (v) resolve('approve', { note: v.note, reason: v.note }, 'Approved');
+        } }, 'Approve'));
+      }
+      if ((can('grant_temp') || can('policy_admin')) && it.target_type === 'domain' && !overflow && !(host && host.protected)) {
+        bar.appendChild(h('button', { class: 'btn btn-sm', onclick: async () => {
+          const v = await promptModal({ title: 'Grant temporary allow', submit: 'Grant', fields: [
+            { key: 'ttl', label: 'Duration', type: 'select', options: TEMP_TTLS.map(([s, l]) => [String(s), l]), value: '3600' },
+            { key: 'note', label: 'Reason', type: 'textarea' }],
+          note: `Exact domain ${it.target} · ${it.l4_proto}/${it.dst_port} on ${it.host_id}. Cannot shadow deny rules. ${DESIRED_NOTE}.` });
+          if (v) resolve('approve_temp', { ttl_sec: Number(v.ttl), note: v.note, reason: v.note }, 'Temporary grant');
+        } }, 'Grant Temp'));
+      }
+      if (can('policy_admin') && !overflow) {
+        bar.appendChild(h('button', { class: 'btn btn-sm btn-danger', onclick: async () => {
+          const v = await promptModal({ title: 'Deny (permanent host deny)', submit: 'Deny', fields: [{ key: 'note', label: 'Reason', type: 'textarea' }], note: DESIRED_NOTE });
+          if (v) resolve('deny', { note: v.note, reason: v.note }, 'Denied');
+        } }, 'Deny'));
+      }
+      if (can('grant_temp') || can('policy_admin')) {
+        bar.appendChild(h('button', { class: 'btn btn-sm', onclick: async () => {
+          const v = await promptModal({ title: 'Dismiss review', submit: 'Dismiss', fields: [{ key: 'note', label: 'Reason', type: 'textarea' }] });
+          if (v) resolve('dismiss', { note: v.note, reason: v.note }, 'Dismissed');
+        } }, 'Dismiss'));
+      }
+    }
+    if (can('triage')) {
+      if (state.me.features && state.me.features.enrichment && it.target_type === 'domain') {
+        bar.appendChild(h('button', { class: 'btn btn-sm', onclick: async () => {
+          try {
+            const r = await apiWrite('POST', `/api/v1/reviews/${encodeURIComponent(it.id)}/triage`, { action: 'enrich', expected_evidence_digest: it.evidence_digest });
+            toast(r.queued ? 'Enrichment queued' : 'Enrichment not queued (rate limited or queue full)');
+          } catch (err) { if (err instanceof AuthError) return logout(err.message); toast(err.message, true); }
+        } }, 'Trigger Enrichment'));
+      }
+      bar.appendChild(h('button', { class: 'btn btn-sm', onclick: async () => {
+        const v = await promptModal({ title: 'Add triage note (recommendation only)', submit: 'Save note', fields: [
+          { key: 'recommended_action', label: 'Recommendation', type: 'select', options: ['approve', 'approve_temp', 'deny', 'block', 'escalate'].map(a => [a, a]), value: 'escalate' },
+          { key: 'risk_score', label: 'Risk score (0–100)', type: 'number', min: 0, max: 100, value: it.risk_score },
+          { key: 'confidence', label: 'Confidence (0–1)', type: 'number', min: 0, max: 1, step: 0.05, value: 0.5 },
+          { key: 'reasoning', label: 'Reasoning', type: 'textarea', required: true }],
+        note: 'Notes are bound to the current evidence digest and never change live policy.' });
+        if (!v) return;
+        try {
+          await apiWrite('POST', `/api/v1/reviews/${encodeURIComponent(it.id)}/triage`, { action: 'note', expected_evidence_digest: it.evidence_digest, ...v });
+          toast('Triage note saved');
+          showReview(it.id);
+        } catch (err) { if (err instanceof AuthError) return logout(err.message); toast(err.message, true); }
+      } }, 'Add Triage Note'));
+    }
+    if (!bar.childNodes.length) return null;
+    return section('Actions', bar, h('div', { class: 'muted small', style: { marginTop: '8px' } }, DESIRED_NOTE));
+  }
+
+  function hostModeControl(netId, host) {
+    if (!can('mode_admin') || !canWrite() || !host.id) return null;
+    const mode = h('select', null, ['observe', 'warn', 'enforce_whitelist'].map(m => h('option', { value: m, selected: m === host.mode }, m)));
+    const prot = h('input', { type: 'checkbox', checked: !!host.protected });
+    const apply = h('button', { class: 'btn btn-sm btn-primary', onclick: async () => {
+      const res = await policyWrite('POST', `/api/v1/hosts/${encodeURIComponent(netId)}/${encodeURIComponent(host.id)}/mode`,
+        { mode: mode.value, protected: prot.checked, reason: 'console host posture change' }, { success: 'Host posture updated' });
+      if (res) { refreshMeta(); render({ silent: true }); closeDrawer(); }
+    } }, 'Apply');
+    return section('Posture', h('div', { class: 'action-bar' }, mode, h('label', { class: 'check' }, prot, ' protected'), apply),
+      h('div', { class: 'muted small', style: { marginTop: '8px' } }, DESIRED_NOTE));
   }
 
   async function showHost(netId, hostId, knownHost) {
@@ -504,6 +714,7 @@
         ['Created', fmtAbs(host.created_at)],
         ['Updated', fmtAbs(host.updated_at)],
       ])),
+      hostModeControl(netId, host),
       h('div', null, tabBar, tabBody));
     openDrawer(title, body);
     select('baselines');
@@ -868,14 +1079,17 @@
         class: 'chip' + (action === v ? ' active' : ''), onclick: () => { action = v; setParams({ action: v }); drawChips(); redraw(); },
       }, l, h('span', { class: 'n' }, v ? all.filter(r => r.action === v).length : all.length))));
     const ruleState = r => r.revoked_at ? badge('revoked', 'b-mute')
+      : r.expired_at ? badge('expired', 'b-mute')
       : !r.enabled ? badge('disabled', 'b-mute')
         : r.expires_at && parseTs(r.expires_at) < Date.now() ? badge('expired', 'b-mute')
           : r.expires_at ? badge('expires ' + fmtRel(r.expires_at), 'b-med') : badge('active', 'b-ok');
+    const isActive = r => !r.revoked_at && !r.expired_at && r.enabled && !(r.expires_at && parseTs(r.expires_at) < Date.now());
+    const canRevoke = () => canWrite() && can('policy_admin');
     const redraw = () => {
       const q = search.value.trim().toLowerCase();
       const rows = all.filter(r => (!action || r.action === action) && (!q || [r.pattern, r.scope_type, r.scope_id, r.reason, r.created_by, r.network_id].join(' ').toLowerCase().includes(q)));
       tableBox.replaceChildren(dataTable({
-        id: 'policies', rows, empty: 'No policy rules. Approval workflows and allowlisting arrive in Phase 2.',
+        id: 'policies', rows, empty: 'No policy rules. Approve or grant from the Review Inbox to create desired-policy rules.',
         columns: [
           { key: 'action', label: 'Action', sort: r => r.action, render: r => actionBadge(r.action) },
           { key: 'pattern', label: 'Match', sort: r => r.pattern, render: r => h('div', null, h('div', { class: 'primary mono trunc' }, r.pattern), h('div', { class: 'secondary' }, r.match_type + (r.dst_port ? ` · ${r.l4_proto || 'any'}/${r.dst_port}` : r.l4_proto ? ` · ${r.l4_proto}` : ''))) },
@@ -883,13 +1097,39 @@
           { key: 'state', label: 'State', render: ruleState },
           { key: 'by', label: 'Created', sort: r => r.created_at, render: r => h('div', null, timeEl(r.created_at), h('div', { class: 'secondary' }, r.created_by)) },
           { key: 'reason', label: 'Reason', render: r => h('div', { class: 'trunc', title: r.reason }, r.reason || '—') },
+          { key: 'ops', label: '', render: r => isActive(r) && canRevoke(r) ? h('button', { class: 'btn btn-sm btn-danger', onclick: async e => {
+            e.stopPropagation();
+            const v = await promptModal({ title: `Revoke ${r.action} rule`, submit: 'Revoke', fields: [{ key: 'reason', label: 'Reason', type: 'textarea' }], note: `${r.pattern} · ${r.scope_type} ${r.scope_id || ''} @ ${r.network_id}. ${DESIRED_NOTE}.` });
+            if (!v) return;
+            const res = await policyWrite('DELETE', `/api/v1/policies/${encodeURIComponent(r.id)}?network_id=${encodeURIComponent(r.network_id)}`, { reason: v.reason }, { success: 'Revoked' });
+            if (res) render({ silent: true });
+          } }, 'Revoke') : null },
         ],
       }));
     };
     search.addEventListener('input', debounce(() => { setParams({ q: search.value.trim() }); redraw(); }, 150));
     drawChips();
     redraw();
-    return h('div', null, h('div', { class: 'toolbar' }, chips, h('span', { class: 'spacer' }), search), h('div', { class: 'card' }, tableBox));
+    const revBox = h('div');
+    const revNet = state.net || (state.me && (state.me.networks || []).length === 1 ? state.me.networks[0] : '') || (all[0] && all[0].network_id) || '';
+    if (revNet && state.me && state.me.features && state.me.features.policy_writes) {
+      try {
+        const rv = await api('/api/v1/revisions/latest', { network_id: revNet }, signal);
+        const rev = rv.revision;
+        revBox.appendChild(h('div', { class: 'card' }, h('div', { class: 'card-body rev-card' },
+          badge(rev ? `Signed Policy Revision #${rev.revision}` : 'No signed revision yet', rev ? 'b-ok' : 'b-mute'),
+          badge(DESIRED_NOTE, 'b-info'),
+          h('span', { class: 'muted small' }, `network ${revNet}`),
+          rev ? h('span', { class: 'muted small' }, `issued ${fmtRel(rev.issued_at)} · valid until ${fmtAbs(rev.valid_until)}`) : null,
+          h('span', { class: 'muted small mono' }, `ed25519 key ${rv.key_id}`),
+          rev ? copyable(rev.content_sha256, 'sha256 ' + String(rev.content_sha256 || '').slice(0, 12) + '…') : null)));
+      } catch (err) {
+        if (err.name === 'AbortError') throw err;
+        if (err instanceof AuthError) throw err;
+      }
+    }
+    return h('div', { style: { display: 'grid', gap: '14px' } }, revBox,
+      h('div', null, h('div', { class: 'toolbar' }, chips, h('span', { class: 'spacer' }), search), h('div', { class: 'card' }, tableBox)));
   }
 
   async function viewAudit({ signal, params }) {
@@ -982,6 +1222,7 @@
     showLogin(msg);
   }
   async function enterApp() {
+    try { await loadWhoAmI(); } catch (err) { return logout(err.message); }
     $('#login').hidden = true;
     $('#shell').hidden = false;
     loadServerInfo();
@@ -1052,6 +1293,7 @@
   $('#menuBtn').addEventListener('click', () => $('#shell').classList.toggle('nav-open'));
   $('#drawerClose').addEventListener('click', closeDrawer);
   $('#drawerBackdrop').addEventListener('click', closeDrawer);
+  $('#modalBackdrop').addEventListener('click', dismissModal);
 
   function applyTheme(t) {
     document.documentElement.dataset.theme = t;
@@ -1062,7 +1304,7 @@
 
   const KEY_ROUTES = { '1': 'overview', '2': 'reviews', '3': 'hosts', '4': 'flows', '5': 'gateways', '6': 'policies', '7': 'audit' };
   document.addEventListener('keydown', e => {
-    if (e.key === 'Escape') { closeDrawer(); return; }
+    if (e.key === 'Escape') { if (!$('#modal').hidden) { dismissModal(); return; } closeDrawer(); return; }
     const typing = e.target.matches('input, select, textarea');
     if (typing || e.metaKey || e.ctrlKey || e.altKey || !state.token) return;
     if (e.key === '/') { const s = $('#viewSearch'); if (s) { e.preventDefault(); s.focus(); s.select?.(); } }

@@ -2,11 +2,14 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -15,9 +18,14 @@ import (
 	"github.com/bearice/exitward/internal/authz"
 	"github.com/bearice/exitward/internal/config"
 	"github.com/bearice/exitward/internal/correlator"
+	"github.com/bearice/exitward/internal/enrich"
+	"github.com/bearice/exitward/internal/export/crowdsec"
 	"github.com/bearice/exitward/internal/mcp"
 	"github.com/bearice/exitward/internal/notify"
+	"github.com/bearice/exitward/internal/policy"
+	"github.com/bearice/exitward/internal/store"
 	"github.com/bearice/exitward/internal/store/factory"
+	"github.com/bearice/exitward/internal/triage"
 )
 
 func main() {
@@ -58,9 +66,49 @@ func main() {
 		os.Exit(1)
 	}
 
+	// Phase 2: Ed25519 signer + transactional policy service.
+	signer, err := policy.LoadOrCreateSigner(cfg.Policy, defaultDataDir(cfg))
+	if err != nil {
+		logger.Error("load policy signing key failed", "err", err)
+		os.Exit(1)
+	}
+	policySvc := policy.NewService(st, signer, cfg.Policy)
+	logger.Info("policy signer ready", "key_id", signer.KeyID(), "note", policy.DesiredOnlyNote)
+
+	var wg sync.WaitGroup
+
+	// Optional SSRF-hardened enrichment (disabled by default).
+	var enricher *enrich.Enricher
+	if cfg.Enrichment.Enabled {
+		enricher = enrich.New(cfg.Enrichment, st, func(ctx context.Context, target string, rec *store.EnrichmentRecord) {
+			if err := cor.ApplyEnrichment(ctx, target, rec); err != nil {
+				logger.Warn("apply enrichment failed", "target", target, "err", err)
+			}
+		})
+		enricher.Start(ctx, &wg)
+		cor.SetEnricher(enricher)
+		logger.Info("enrichment enabled", "workers", cfg.Enrichment.Workers)
+	}
+
+	// Optional loop-proofed CrowdSec JSONL export (disabled by default).
+	csExport, err := crowdsec.Open(cfg.Export.CrowdSec)
+	if err != nil {
+		logger.Error("open crowdsec export failed", "err", err)
+		os.Exit(1)
+	}
+	if csExport != nil {
+		defer csExport.Close()
+		cor.SetExporter(csExport)
+		logger.Info("crowdsec jsonl export enabled", "path", cfg.Export.CrowdSec.Path)
+	}
+
 	dispatcher := notify.NewDispatcher(st, cfg.Notifications)
-	mcpSrv := mcp.NewServer(st, authorizer, cfg.TrustedOrigins)
-	apiSrv := api.NewServer(cfg, st, authorizer, cor, mcpSrv)
+	mcpSrv := mcp.NewServer(st, authorizer, cfg.TrustedOrigins).WithPolicy(policySvc)
+	apiSrv := api.NewServer(cfg, st, authorizer, cor, mcpSrv).WithPolicy(policySvc)
+	if enricher != nil {
+		mcpSrv.WithEnricher(enricher)
+		apiSrv.WithEnricher(enricher)
+	}
 
 	httpSrv := &http.Server{
 		Addr:              cfg.ListenAddr,
@@ -68,7 +116,6 @@ func main() {
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
-	var wg sync.WaitGroup
 	// Isolate pending-DNS reconciliation from external alert I/O.
 	wg.Add(2)
 	go func() {
@@ -104,6 +151,59 @@ func main() {
 		}
 	}()
 
+	// Expiry reaper: transitions elapsed temporary rules and publishes a new
+	// signed revision only when at least one active rule actually expired.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		ticker := time.NewTicker(time.Duration(cfg.Policy.ReaperIntervalSec) * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if n, err := policySvc.ReapExpired(ctx); err != nil {
+					logger.Warn("policy expiry reaper failed", "err", err)
+				} else if n > 0 {
+					logger.Info("published revisions after rule expiry", "count", n)
+				}
+				if n, err := policySvc.RelayOutbox(ctx); err != nil {
+					logger.Warn("policy outbox relay failed", "err", err)
+				} else if n > 0 {
+					logger.Info("relayed signed policy revisions (desired only until Phase 3)", "count", n)
+				}
+			}
+		}
+	}()
+
+	// Recommendation-only LLM triage worker (auto_approve/auto_deny unreachable).
+	if cfg.LLM.Enabled {
+		client := triage.NewClient(cfg.LLM)
+		worker := triage.NewWorker(st, client, cfg.LLM.DailyBudgetRequests, cfg.LLM.WorkerBatchSize)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ticker := time.NewTicker(time.Duration(cfg.LLM.WorkerIntervalSec) * time.Second)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+					n, err := worker.RunOnce(ctx)
+					if err != nil && !errors.Is(err, triage.ErrBudgetExceeded) {
+						logger.Warn("llm triage worker error", "err", err)
+					}
+					if n > 0 {
+						logger.Info("llm triage assessments recorded", "count", n)
+					}
+				}
+			}
+		}()
+		logger.Info("llm triage worker enabled", "model", cfg.LLM.Model, "daily_budget", cfg.LLM.DailyBudgetRequests)
+	}
+
 	shutdownDone := make(chan struct{})
 	go func() {
 		<-ctx.Done()
@@ -123,4 +223,22 @@ func main() {
 	<-shutdownDone
 	wg.Wait()
 	logger.Info("exitward-server stopped")
+}
+
+// defaultDataDir places an auto-generated signing key next to the SQLite DB,
+// or in the working directory for PostgreSQL deployments.
+func defaultDataDir(cfg *config.ServerConfig) string {
+	if cfg.Policy.DataDir != "" {
+		return cfg.Policy.DataDir
+	}
+	if cfg.Database.Driver == "sqlite" {
+		dsn := strings.TrimPrefix(cfg.Database.DSN, "file:")
+		if i := strings.IndexByte(dsn, '?'); i >= 0 {
+			dsn = dsn[:i]
+		}
+		if dsn != "" && dsn != ":memory:" {
+			return filepath.Dir(dsn)
+		}
+	}
+	return "."
 }

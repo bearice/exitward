@@ -58,16 +58,7 @@ func Evaluate(q Query, rules []PolicyRule) Decision {
 		now = time.Now().UTC()
 	}
 
-	target := strings.TrimSpace(q.Target)
-	if q.TargetType == "domain" {
-		if norm, err := domain.Normalize(target); err == nil {
-			target = norm
-		}
-	} else if q.TargetType == "raw_ip" {
-		if addr, ok := domain.CanonicalIP(target); ok {
-			target = addr.String()
-		}
-	}
+	target := canonicalTarget(q.TargetType, q.Target)
 
 	var (
 		overrideMatch *PolicyRule
@@ -77,22 +68,7 @@ func Evaluate(q Query, rules []PolicyRule) Decision {
 
 	for i := range rules {
 		r := &rules[i]
-		if !r.Enabled {
-			continue
-		}
-		if r.NetworkID != "" && r.NetworkID != q.Host.NetworkID {
-			continue
-		}
-		if r.ExpiresAt != nil && !now.Before(*r.ExpiresAt) {
-			continue
-		}
-		if !scopeMatches(r, q.Host) {
-			continue
-		}
-		if !protoPortMatches(r, q.L4Proto, q.DstPort) {
-			continue
-		}
-		if !targetMatches(r, q.TargetType, target) {
+		if !ruleApplies(r, q, target, now) {
 			continue
 		}
 
@@ -152,6 +128,69 @@ func Evaluate(q Query, rules []PolicyRule) Decision {
 		Reason:    "host mode " + q.Host.Mode + " default allow (observability only)",
 		Simulated: true,
 	}
+}
+
+func canonicalTarget(targetType, raw string) string {
+	target := strings.TrimSpace(raw)
+	if targetType == "domain" {
+		if norm, err := domain.Normalize(target); err == nil {
+			target = norm
+		}
+	} else if targetType == "raw_ip" {
+		if addr, ok := domain.CanonicalIP(target); ok {
+			target = addr.String()
+		}
+	}
+	return target
+}
+
+func ruleApplies(r *PolicyRule, q Query, target string, now time.Time) bool {
+	if !r.Enabled {
+		return false
+	}
+	if r.NetworkID != "" && r.NetworkID != q.Host.NetworkID {
+		return false
+	}
+	if r.ExpiresAt != nil && !now.Before(*r.ExpiresAt) {
+		return false
+	}
+	if !scopeMatches(r, q.Host) {
+		return false
+	}
+	if !protoPortMatches(r, q.L4Proto, q.DstPort) {
+		return false
+	}
+	return targetMatches(r, q.TargetType, target)
+}
+
+// MatchingRules returns every enabled, unexpired rule with the given action
+// ("" = any action) that applies to the query, in input order. Used to prove
+// that a temporary grant can never shadow an active mandatory deny.
+func MatchingRules(q Query, rules []PolicyRule, action string) []PolicyRule {
+	now := q.Now
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	target := canonicalTarget(q.TargetType, q.Target)
+	var out []PolicyRule
+	for i := range rules {
+		r := &rules[i]
+		if action != "" && r.Action != action {
+			continue
+		}
+		if ruleApplies(r, q, target, now) {
+			out = append(out, *r)
+		}
+	}
+	return out
+}
+
+// RuleScopeApplies reports whether a rule's scope (global / role / host) covers the host.
+func RuleScopeApplies(r PolicyRule, h HostContext) bool {
+	if r.NetworkID != "" && r.NetworkID != h.NetworkID {
+		return false
+	}
+	return scopeMatches(&r, h)
 }
 
 func scopeMatches(r *PolicyRule, h HostContext) bool {

@@ -112,3 +112,28 @@ func NormalizeLimit(limit, def, max int) int {
 	}
 	return limit
 }
+
+// AccumulateBeacon folds one flow start into the Welford inter-arrival
+// accumulator. Out-of-order starts are ignored; starts closer than
+// minIntervalSec to the previous one are treated as a burst of parallel
+// connections and do not advance the reference point.
+func AccumulateBeacon(st BeaconStats, flowStart time.Time, minIntervalSec int) BeaconStats {
+	fs := flowStart.UTC().Truncate(time.Microsecond)
+	if st.LastStart == nil {
+		st.LastStart = &fs
+		return st
+	}
+	if !fs.After(*st.LastStart) {
+		return st
+	}
+	iv := fs.Sub(*st.LastStart).Seconds()
+	if iv < float64(minIntervalSec) {
+		return st
+	}
+	st.Samples++
+	delta := iv - st.MeanSec
+	st.MeanSec += delta / float64(st.Samples)
+	st.M2 += delta * (iv - st.MeanSec)
+	st.LastStart = &fs
+	return st
+}

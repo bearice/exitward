@@ -13,6 +13,7 @@ import (
 	"github.com/bearice/exitward/internal/authz"
 	"github.com/bearice/exitward/internal/config"
 	"github.com/bearice/exitward/internal/correlator"
+	"github.com/bearice/exitward/internal/policy"
 	"github.com/bearice/exitward/internal/protocol"
 	"github.com/bearice/exitward/internal/store"
 	"github.com/bearice/exitward/internal/web"
@@ -24,7 +25,20 @@ type Server struct {
 	auth       *authz.Authorizer
 	correlator *correlator.Engine
 	mcpHandler http.Handler
+	policy     *policy.Service
+	enricher   Enqueuer
 }
+
+// Enqueuer is the enrichment queue surface used by the triage endpoint.
+type Enqueuer interface {
+	Enqueue(targetType, target string, force bool) bool
+}
+
+// WithPolicy enables the Phase 2 write, preview, and revision endpoints.
+func (s *Server) WithPolicy(svc *policy.Service) *Server { s.policy = svc; return s }
+
+// WithEnricher enables on-demand re-enrichment from the triage endpoint.
+func (s *Server) WithEnricher(e Enqueuer) *Server { s.enricher = e; return s }
 
 func NewServer(cfg *config.ServerConfig, st store.Store, auth *authz.Authorizer, cor *correlator.Engine, mcpHandler http.Handler) *Server {
 	return &Server{
@@ -48,6 +62,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/reviews/{id}", s.handleGetReview)
 	mux.HandleFunc("GET /api/v1/policies", s.handleListPolicies)
 	mux.HandleFunc("GET /api/v1/audit", s.handleListAudit)
+	s.registerPhase2(mux)
 	if s.mcpHandler != nil {
 		mux.Handle("/mcp", s.mcpHandler)
 	}

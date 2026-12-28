@@ -285,9 +285,9 @@ func (s *Store) UpsertHost(ctx context.Context, h store.HostRecord) error {
 			ON CONFLICT(network_id, id) DO UPDATE SET
 				display_name = excluded.display_name,
 				role = excluded.role,
-				mode = excluded.mode,
-				protected = excluded.protected,
-				agent_autonomy = excluded.agent_autonomy,
+				mode = CASE WHEN hosts.mode_locked = 1 THEN hosts.mode ELSE excluded.mode END,
+				protected = CASE WHEN hosts.mode_locked = 1 THEN hosts.protected ELSE excluded.protected END,
+				agent_autonomy = CASE WHEN hosts.mode_locked = 1 THEN hosts.agent_autonomy ELSE excluded.agent_autonomy END,
 				notes = excluded.notes,
 				updated_at = excluded.updated_at
 		`, h.ID, h.NetworkID, h.DisplayName, h.Role, h.Mode, prot, h.AgentAutonomy, h.Notes, store.FormatTime(h.CreatedAt), store.FormatTime(h.UpdatedAt))
@@ -595,6 +595,7 @@ func (s *Store) UpsertFlowSummary(ctx context.Context, f store.FlowSummaryRecord
 				res.ExistingDomain = prevHost
 			}
 		} else if errors.Is(err, sql.ErrNoRows) {
+			res.Inserted = true
 			res.DeltaBytesOut = f.BytesOut
 			res.DeltaBytesIn = f.BytesIn
 		} else {
@@ -974,6 +975,10 @@ func (s *Store) ListReviewItems(ctx context.Context, q store.ReviewQuery) ([]sto
 		where = append(where, "status = ?")
 		args = append(args, q.Status)
 	}
+	if q.Target != "" {
+		where = append(where, "target = ?")
+		args = append(args, q.Target)
+	}
 	if q.MinRisk > 0 {
 		where = append(where, "risk_score >= ?")
 		args = append(args, q.MinRisk)
@@ -984,7 +989,7 @@ func (s *Store) ListReviewItems(ctx context.Context, q store.ReviewQuery) ([]sto
 	}
 	args = append(args, limit, q.Offset)
 	rows, err := s.reader.QueryContext(ctx, `
-		SELECT id, network_id, host_id, target_type, target, l4_proto, dst_port, trigger_reasons_json, status, risk_score, version, evidence_digest, evidence_json, occurrence_count, created_at, updated_at, resolved_at, resolved_by
+		SELECT id, network_id, host_id, target_type, target, l4_proto, dst_port, trigger_reasons_json, status, risk_score, version, evidence_digest, evidence_json, occurrence_count, created_at, updated_at, resolved_at, resolved_by, resolution, resolution_note
 		FROM review_items
 		WHERE `+strings.Join(where, " AND ")+`
 		ORDER BY risk_score DESC, updated_at DESC
@@ -1000,7 +1005,7 @@ func (s *Store) ListReviewItems(ctx context.Context, q store.ReviewQuery) ([]sto
 		var resAt sql.NullString
 		if err := rows.Scan(&r.ID, &r.NetworkID, &r.HostID, &r.TargetType, &r.Target, &r.L4Proto, &r.DstPort,
 			&reasonsRaw, &r.Status, &r.RiskScore, &r.Version, &r.EvidenceDigest, &r.EvidenceJSON,
-			&r.OccurrenceCount, &cAt, &uAt, &resAt, &r.ResolvedBy); err != nil {
+			&r.OccurrenceCount, &cAt, &uAt, &resAt, &r.ResolvedBy, &r.Resolution, &r.ResolutionNote); err != nil {
 			return nil, err
 		}
 		r.TriggerReasons = store.UnmarshalStringSlice(reasonsRaw)
@@ -1025,11 +1030,11 @@ func (s *Store) GetReviewDetail(ctx context.Context, networkIDs []string, review
 	var reasonsRaw, cAt, uAt string
 	var resAt sql.NullString
 	err := s.reader.QueryRowContext(ctx, `
-		SELECT id, network_id, host_id, target_type, target, l4_proto, dst_port, trigger_reasons_json, status, risk_score, version, evidence_digest, evidence_json, occurrence_count, created_at, updated_at, resolved_at, resolved_by
+		SELECT id, network_id, host_id, target_type, target, l4_proto, dst_port, trigger_reasons_json, status, risk_score, version, evidence_digest, evidence_json, occurrence_count, created_at, updated_at, resolved_at, resolved_by, resolution, resolution_note
 		FROM review_items WHERE id = ? AND network_id IN (`+ph+`)`, args...).
 		Scan(&r.ID, &r.NetworkID, &r.HostID, &r.TargetType, &r.Target, &r.L4Proto, &r.DstPort,
 			&reasonsRaw, &r.Status, &r.RiskScore, &r.Version, &r.EvidenceDigest, &r.EvidenceJSON,
-			&r.OccurrenceCount, &cAt, &uAt, &resAt, &r.ResolvedBy)
+			&r.OccurrenceCount, &cAt, &uAt, &resAt, &r.ResolvedBy, &r.Resolution, &r.ResolutionNote)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, store.ErrNotFound
 	}
@@ -1071,6 +1076,7 @@ func (s *Store) GetReviewDetail(ctx context.Context, networkIDs []string, review
 		Host:            host,
 		Assessments:     assessments,
 		ExternalSignals: signals,
+		Enrichment:      s.lookupEnrichmentForTarget(ctx, r.TargetType, r.Target),
 	}, nil
 }
 
@@ -1110,7 +1116,7 @@ func (s *Store) ListPolicyRules(ctx context.Context, networkIDs []string, scopeT
 		args = append(args, scopeID)
 	}
 	rows, err := s.reader.QueryContext(ctx, `
-		SELECT id, network_id, scope_type, scope_id, action, match_type, pattern, l4_proto, dst_port, expires_at, created_by, reason, enabled, created_at, revoked_at
+		SELECT `+sqliteRuleCols+`
 		FROM policy_rules WHERE `+strings.Join(where, " AND ")+` ORDER BY created_at DESC LIMIT 200`, args...)
 	if err != nil {
 		return nil, err
@@ -1121,9 +1127,9 @@ func (s *Store) ListPolicyRules(ctx context.Context, networkIDs []string, scopeT
 
 func (s *Store) ListActivePolicyRules(ctx context.Context, networkID string, now time.Time) ([]store.PolicyRuleRecord, error) {
 	rows, err := s.reader.QueryContext(ctx, `
-		SELECT id, network_id, scope_type, scope_id, action, match_type, pattern, l4_proto, dst_port, expires_at, created_by, reason, enabled, created_at, revoked_at
+		SELECT `+sqliteRuleCols+`
 		FROM policy_rules
-		WHERE network_id = ? AND enabled = 1 AND revoked_at IS NULL
+		WHERE network_id = ? AND enabled = 1 AND revoked_at IS NULL AND expired_at IS NULL
 		  AND (expires_at IS NULL OR expires_at > ?)
 		ORDER BY created_at DESC`, networkID, store.FormatTime(now.UTC()))
 	if err != nil {
@@ -1133,16 +1139,22 @@ func (s *Store) ListActivePolicyRules(ctx context.Context, networkID string, now
 	return scanSQLiteRules(rows)
 }
 
+const sqliteRuleCols = "id, network_id, scope_type, scope_id, action, match_type, pattern, l4_proto, dst_port, expires_at, created_by, reason, enabled, created_at, revoked_at, kind, expired_at, review_item_id"
+
 func scanSQLiteRules(rows *sql.Rows) ([]store.PolicyRuleRecord, error) {
 	out := make([]store.PolicyRuleRecord, 0)
 	for rows.Next() {
 		var r store.PolicyRuleRecord
-		var expAt, revAt sql.NullString
+		var expAt, revAt, expiredAt sql.NullString
 		var en int
 		var cAt string
 		if err := rows.Scan(&r.ID, &r.NetworkID, &r.ScopeType, &r.ScopeID, &r.Action, &r.MatchType, &r.Pattern,
-			&r.L4Proto, &r.DstPort, &expAt, &r.CreatedBy, &r.Reason, &en, &cAt, &revAt); err != nil {
+			&r.L4Proto, &r.DstPort, &expAt, &r.CreatedBy, &r.Reason, &en, &cAt, &revAt, &r.Kind, &expiredAt, &r.ReviewItemID); err != nil {
 			return nil, err
+		}
+		if expiredAt.Valid {
+			t := store.ParseTime(expiredAt.String)
+			r.ExpiredAt = &t
 		}
 		r.Enabled = en == 1
 		r.CreatedAt = store.ParseTime(cAt)
@@ -1167,7 +1179,7 @@ func (s *Store) ListAuditLog(ctx context.Context, networkIDs []string, limit int
 	ph, args := inClause(networkIDs)
 	args = append(args, limit)
 	rows, err := s.reader.QueryContext(ctx, `
-		SELECT id, network_id, revision, actor_type, actor_id, token_id, request_id, idempotency_key, action, target_ref, old_value_json, new_value_json, reason, created_at
+		SELECT id, network_id, revision, actor_type, actor_id, token_id, request_id, idempotency_key, action, target_ref, old_value_json, new_value_json, reason, created_at, assessment_id, proposal_hash
 		FROM policy_audit_log WHERE network_id IN (`+ph+`) ORDER BY created_at DESC LIMIT ?`, args...)
 	if err != nil {
 		return nil, err
@@ -1179,7 +1191,7 @@ func (s *Store) ListAuditLog(ctx context.Context, networkIDs []string, limit int
 		var cAt string
 		if err := rows.Scan(&r.ID, &r.NetworkID, &r.Revision, &r.ActorType, &r.ActorID, &r.TokenID,
 			&r.RequestID, &r.IdempotencyKey, &r.Action, &r.TargetRef, &r.OldValueJSON, &r.NewValueJSON,
-			&r.Reason, &cAt); err != nil {
+			&r.Reason, &cAt, &r.AssessmentID, &r.ProposalHash); err != nil {
 			return nil, err
 		}
 		r.CreatedAt = store.ParseTime(cAt)

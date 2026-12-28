@@ -103,9 +103,26 @@ func (w *Watcher) Drain(maxEvents int) []protocol.TelemetryEvent {
 	return out
 }
 
+// StartupBackdate is how far the agent backdates bindings learned from its
+// initial startup neighbor dump. Kernel neighbor entries already existed before
+// the agent started, so flows that began shortly before startup (for example
+// from rotating IPv6 SLAAC privacy addresses) resolve to the MAC-matched host
+// instead of creating ghost unknown-* hosts.
+const StartupBackdate = 10 * time.Minute
+
 // IngestEntries filters and deduplicates entries, buffering new/changed IP -> MAC
 // mappings into the pending queue for delivery.
 func (w *Watcher) IngestEntries(entries []Entry, now time.Time) int {
+	return w.ingest(entries, now, false)
+}
+
+// IngestInitialDump ingests the startup dump with ObservedAt backdated by
+// StartupBackdate and InitialDump set on every emitted binding.
+func (w *Watcher) IngestInitialDump(entries []Entry, now time.Time) int {
+	return w.ingest(entries, now.Add(-StartupBackdate), true)
+}
+
+func (w *Watcher) ingest(entries []Entry, now time.Time, initial bool) int {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	added := 0
@@ -127,10 +144,11 @@ func (w *Watcher) IngestEntries(entries []Entry, now time.Time) int {
 			CapturePoint:     w.capturePoint,
 			ObservedAt:       now,
 			HostBinding: &protocol.HostBindingObservation{
-				IP:        e.IP,
-				MAC:       e.MAC,
-				Interface: e.Interface,
-				State:     e.State,
+				IP:          e.IP,
+				MAC:         e.MAC,
+				Interface:   e.Interface,
+				State:       e.State,
+				InitialDump: initial,
 			},
 		})
 	}

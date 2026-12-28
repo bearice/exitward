@@ -75,6 +75,9 @@ type HostBindingObservation struct {
 	MAC       string `json:"mac"`
 	Interface string `json:"interface,omitempty"`
 	State     string `json:"state,omitempty"`
+	// InitialDump marks entries from the agent's startup RTM_GETNEIGH dump.
+	// Their ObservedAt is backdated so pre-startup in-flight flows resolve.
+	InitialDump bool `json:"initial_dump,omitempty"`
 }
 
 type DNSObservation struct {

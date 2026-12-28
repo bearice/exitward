@@ -24,7 +24,8 @@ func (w *Watcher) Start(ctx context.Context, wg *sync.WaitGroup) error {
 	}
 
 	// Perform initial full dump AFTER subscribing to multicast so no transition is missed.
-	if err := w.dumpAndIngest(); err != nil {
+	// Startup entries are backdated (StartupBackdate) because they predate the agent.
+	if err := w.dumpAndIngest(true); err != nil {
 		_ = syscall.Close(mcastFD)
 		w.setLastError(err)
 		return fmt.Errorf("initial netlink neighbor dump: %w", err)
@@ -55,7 +56,7 @@ func (w *Watcher) listenLoop(ctx context.Context, fd int) {
 		case <-ctx.Done():
 			return
 		case <-resyncCh:
-			if err := w.dumpAndIngest(); err != nil {
+			if err := w.dumpAndIngest(false); err != nil {
 				w.setLastError(err)
 			} else {
 				w.setLastError(nil)
@@ -70,7 +71,7 @@ func (w *Watcher) listenLoop(ctx context.Context, fd int) {
 			}
 			if errors.Is(err, syscall.ENOBUFS) {
 				// Kernel dropped multicast notifications under burst; perform full resync dump.
-				if derr := w.dumpAndIngest(); derr != nil {
+				if derr := w.dumpAndIngest(false); derr != nil {
 					w.setLastError(derr)
 				} else {
 					w.setLastError(nil)
@@ -96,7 +97,7 @@ func (w *Watcher) listenLoop(ctx context.Context, fd int) {
 	}
 }
 
-func (w *Watcher) dumpAndIngest() error {
+func (w *Watcher) dumpAndIngest(initial bool) error {
 	fd, err := openNetlinkSocket(0, 512*1024, 3*time.Second)
 	if err != nil {
 		return err
@@ -127,7 +128,11 @@ func (w *Watcher) dumpAndIngest() error {
 			break
 		}
 	}
-	w.IngestEntries(all, time.Now().UTC())
+	if initial {
+		w.IngestInitialDump(all, time.Now().UTC())
+	} else {
+		w.IngestEntries(all, time.Now().UTC())
+	}
 	return nil
 }
 

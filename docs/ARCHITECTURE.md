@@ -268,3 +268,36 @@ Exitward is built to coexist cleanly with existing Linux gateway tools via narro
 | **Phase 1 — Passive Observability MVP *(Start Now)*** | Repo scaffold; dual SQLite + PostgreSQL stores & migrations; versioned wire envelopes; Suricata EVE adapter + durable spool + replay-safe ingest; `dnstap` & CrowdSec LAPI read-only state sync (incremental PRs); segment-aware host bindings & multi-valued DNS correlation; deterministic anomaly engine (`raw_ip`, `no_sni`, `first_seen`, `ids_alert`, `ti_hit`); **transactional SMTP/Webhook alerts**; minimal read-only Web UI & scoped `read` MCP server. | **Passive MVP Gate:** Both SQLite & PostgreSQL produce identical review/alert counts under replay, lost ACK, concurrent ingest, log rotation, delayed DNS, overlapping sensor IDs, and IPv6 lease handoff; flood tests prove bounded growth & visible capture drops; cross-network token isolation verified. |
 | **Phase 2 — Enrichment, Approval Workflows & LLM Triage** | SSRF-hardened RDAP/ASN/TI enricher; beacon/long-tunnel detector; transactional policy writes + `policy_audit_log` + Ed25519 signed `policy_revisions` + expiry reaper; full Web UI inbox; recommendation-only OpenAI-compatible LLM triage; `triage` & `grant_temp` MCP tools; optional CrowdSec JSONL export (loop-proofed). | **Policy Write Gate:** Concurrent grants cannot defeat denies or reuse confirmations; changed evidence invalidates stale assessments; matched rules or TI-only hits emit zero spurious policy revisions; outbox recovery reproduces exact committed digest. *(Approvals are explicitly labeled "desired only" until Phase 3.)* |
 | **Phase 3 — Active Data-Plane Enforcement** | Unprivileged dual-stack `TPROXY` L7 TLS-SNI proxy (with `validate_original_dst` default, `OUTPUT` mandatory-deny parity, `proxy_connection_id` linkage, and parser fuzzing); optional HTTP/1.x origin-form proxy; Linux `exitward-nft-helper` (fixed template, Unix IPC peer-cred, independent signature verification, two-phase generation staging, strict UDP/443 deny); optional Suricata dataset & RPZ exporters (unconditional global denies only). | **Active Enforcement & External Action Gates:** Linux netns dual-stack counters prove zero unauthorized upstream dial during cold boot, proxy crash, missing route, flowtable exclusion, mark conflict, denied destination (even on allowed SNI!), TTL expiry, and generation switch; LAPI delta repair, overlapping decision retention, non-amplifying exports, and strict UDP/443 denial all verified. |
+
+### 9.1 Phase 2 Implementation Checklist (v0.2.0)
+
+Status of the Phase 2 slice. Every approval/grant produces **desired policy only**; the console, REST and MCP label it *"Desired policy (enforcement activates in Phase 3)"*.
+
+**Noise reduction (carried into Phase 2)**
+- [x] `observe` hosts baseline new destinations silently; `first_seen` only when `triage.review_first_seen_in_observe: true`. `raw_ip`, `no_sni`, `ids_alert`, `beacon_suspected`, and `cardinality_overflow` stay active in `observe`.
+- [x] DNS observations alone never raise `first_seen`; the follow-up TLS/QUIC/flow sighting does.
+- [x] Empty-SNI TLS/QUIC flows are attributed via recent DNS answers, then via the flow's previously matched domain, before `no_sni`. `triage.suppress_quic_no_sni` (Go default `false`, example `true`) baselines unresolved QUIC.
+- [x] `exempt_flows[].src_port_ranges` / `dst_port_ranges` (validated inclusive `"lo-hi"`); `ipv6-icmp` / `icmp6` normalize to `icmpv6`.
+- [x] Neighbor startup dump is backdated by 10 minutes (`InitialDump`); single-RST rejected TCP (`bytes_in<=80`, `bytes_out<=320`, `duration==0`) is suppressed with `suppress_zero_reply_raw_ip`.
+
+**Policy write path (§8.1)**
+- [x] One transaction per mutation: network row lock + `state_version` CAS, scoped idempotency ledger (replay returns the cached result; a digest mismatch returns `409`), authorization, before/after effective-access impact incl. indirect role/global/mode effects, review `version` + `evidence_digest` CAS, append-only `policy_audit_log`.
+- [x] `grant_temp`: host-scoped exact domain, explicit `tcp`/`udp` + port, `ttl <= policy.max_temp_ttl_sec`, aggregate renewal cap, forbidden on protected hosts, rejected if any deny matches.
+- [x] Protected-host two-step confirmation: HMAC token bound to principal, operation digest, affected protected hosts, `state_version`, expiry, and a single-use nonce consumed at commit.
+- [x] Ed25519-signed `policy_revisions` (`exitward.policy.v1`, `enforcement: desired_only`) written only when effective content changes, plus `policy_outbox`; the relay re-verifies digest + signature before marking an entry published.
+- [x] Expiry reaper: marks elapsed temporary rules expired and publishes a revision only when effective content changed; idle ticks emit nothing.
+- [x] Signing key from `policy.signing_key_env`, `policy.signing_key_path`, or auto-generated `policy_signing_ed25519.pem` (`0600`) in the data directory.
+
+**Enrichment, detection, triage, export**
+- [x] SSRF-hardened RDAP enricher (`enrichment.enabled: false` by default): https only, dial-time address guard (loopback/private/link-local/CGNAT/ULA/documentation/NAT64), no ambient proxy, ≤3 https redirects, byte cap, timeouts, bounded worker pool + queue, single-flight, negative cache, forced-refresh cooldown. Domain age below `nrd_days` raises `newly_registered_domain`.
+- [ ] ASN / threat-intel feed enrichment *(not yet implemented; `ti_matches_json` reserved)*.
+- [x] Beacon / long-tunnel scoring (Welford inter-arrival statistics per baseline) raises `beacon_suspected`.
+- [x] Recommendation-only LLM triage worker: durable aggregate daily budget, field allowlist, assessments bound to the evidence digest they saw (stale results dropped). Never resolves reviews or writes policy.
+- [x] Optional CrowdSec JSONL export (`export.crowdsec.enabled: false`): deterministic `event_id`, `provenance: exitward`; IDS/TI-derived reasons are never re-exported, and signals with exitward provenance are never ingested back.
+
+**Interfaces**
+- [x] REST: `POST /api/v1/policies/preview`, `POST /api/v1/policies`, `DELETE /api/v1/policies/{id}`, `POST /api/v1/reviews/{id}/resolve`, `POST /api/v1/reviews/{id}/triage`, `POST /api/v1/hosts/{network_id}/{host_id}/mode`, `GET /api/v1/revisions/latest`, `GET /api/v1/whoami`.
+- [x] MCP write tools, shown only to tokens with the matching capability and re-checked on every call: `preview_policy_diff`, `trigger_enrichment`, `grant_temporary_allow`, `resolve_review_item`, `upsert_policy_rule`, `revoke_policy_rule`, `set_host_mode`.
+- [x] Web console: Approve / Grant Temp (TTL) / Deny / Dismiss / Trigger Enrichment / Add Triage Note, protected-host confirmation dialog, enrichment and assessment display, revoke on active rules, host posture control, and a Signed Policy Revision badge.
+
+**Release gate evidence:** `internal/phase2_gate_test.go` runs on SQLite, and on PostgreSQL when `EXITWARD_TEST_PG_DSN` is set. It covers concurrent grants against denies, single-use confirmation, `state_version` invalidation, idempotency replay/`409`, stale `evidence_digest` resolution and assessment rejection, Ed25519 revision verification and tamper detection, reaper expiry with zero-revision idle ticks, SSRF blocking and timeouts, the four noise fixes, and MCP capability gating.
