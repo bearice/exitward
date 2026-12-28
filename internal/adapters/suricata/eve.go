@@ -223,7 +223,7 @@ type rawEveRecord struct {
 }
 
 type rawEveDNS struct {
-	Type    string              `json:"type"`    // "query" | "answer"
+	Type    string              `json:"type"`    // "query" | "answer" (v2) | "response" (v3)
 	Version int                 `json:"version"` // 2 or 3 (Suricata 8)
 	RRName  string              `json:"rrname"`
 	RRType  string              `json:"rrtype"`
@@ -321,7 +321,8 @@ func ParseEveLine(line []byte, sensorInstanceID, sensorRunID, capturePoint strin
 
 	switch raw.EventType {
 	case "dns":
-		if raw.DNS == nil || raw.DNS.Type != "answer" {
+		// Suricata DNS v2 uses type="answer"; Suricata 8 DNS v3 uses type="response".
+		if raw.DNS == nil || (raw.DNS.Type != "answer" && raw.DNS.Type != "response") {
 			return protocol.TelemetryEvent{}, false, nil
 		}
 		clientIP, resolverIP := pickClientAndResolver(raw.SrcIP, raw.SrcPort, raw.DestIP, raw.DestPort, localPrefixes)

@@ -531,19 +531,19 @@ func (s *Store) InsertDNSObservation(ctx context.Context, obs store.DNSObservati
 
 func (s *Store) LookupRecentDNS(ctx context.Context, networkID, hostID, resolvedIP string, at time.Time, maxLookback time.Duration) ([]store.DNSObservationRecord, error) {
 	since := store.FormatTime(at.UTC().Add(-maxLookback))
-	// Allow small clock skew (+5s) for out-of-order EVE timestamps, and require valid expiry
-	// (or TTL=0 immediate grace within 10s of observed_at).
+	// Allow small clock skew (+5s) for out-of-order EVE timestamps, and a 30s grace
+	// past expires_at to absorb short-TTL (e.g. TTL=0/1 cached resolver answers) and
+	// client socket-open lag.
 	until := store.FormatTime(at.UTC().Add(5 * time.Second))
-	atStr := store.FormatTime(at.UTC())
-	ttl0Cutoff := store.FormatTime(at.UTC().Add(-10 * time.Second))
+	expiryGrace := store.FormatTime(at.UTC().Add(-30 * time.Second))
 	rows, err := s.reader.QueryContext(ctx, `
 		SELECT id, agent_id, network_id, host_id, client_ip, resolver_ip, sensor_source, qname, rrtype, rcode, resolved_ip, cname_chain_json, dns_ttl_sec, observed_at, expires_at
 		FROM dns_observations
 		WHERE network_id = ? AND host_id = ? AND resolved_ip = ?
 		  AND observed_at >= ? AND observed_at <= ?
-		  AND (expires_at >= ? OR (dns_ttl_sec = 0 AND observed_at >= ?))
+		  AND expires_at >= ?
 		ORDER BY observed_at DESC
-		LIMIT 10`, networkID, hostID, resolvedIP, since, until, atStr, ttl0Cutoff)
+		LIMIT 10`, networkID, hostID, resolvedIP, since, until, expiryGrace)
 	if err != nil {
 		return nil, err
 	}

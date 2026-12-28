@@ -422,12 +422,12 @@ func (s *Store) LookupRecentDNS(ctx context.Context, networkID, hostID, resolved
 		FROM dns_observations
 		WHERE network_id = $1 AND host_id = $2 AND resolved_ip = $3
 		  AND observed_at >= $4 AND observed_at <= $5
-		  AND (expires_at >= $6 OR (dns_ttl_sec = 0 AND observed_at >= $7))
+		  AND expires_at >= $6
 		ORDER BY observed_at DESC
 		LIMIT 10`,
 		networkID, hostID, resolvedIP,
 		atUTC.Add(-maxLookback), atUTC.Add(5*time.Second),
-		atUTC, atUTC.Add(-10*time.Second))
+		atUTC.Add(-30*time.Second))
 	if err != nil {
 		return nil, err
 	}

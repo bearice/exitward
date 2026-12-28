@@ -73,10 +73,11 @@ func TestFollowerHandlesPartialLinesRotationAndCopytruncate(t *testing.T) {
 	}
 	f.CommitCursor(cur3)
 
-	// Simulate rename rotation + Suricata 8 DNS v3 detailed answer with queries[].rrname.
+	// Simulate rename rotation + Suricata 8 DNS v3 detailed response (type="response") with queries[].rrname.
 	_ = os.Rename(evePath, evePath+".1")
-	line4 := `{"timestamp":"2026-12-28T10:00:09.000000+0000","flow_id":99,"event_type":"dns","src_ip":"192.0.2.1","src_port":53,"dest_ip":"192.0.2.10","dest_port":54321,"proto":"UDP","dns":{"version":3,"type":"answer","rcode":"NOERROR","queries":[{"rrname":"v3.example.org","rrtype":"A"}],"answers":[{"rrname":"v3.example.org","rrtype":"A","ttl":120,"rdata":"198.51.100.88"}]}}` + "\n"
-	if err := os.WriteFile(evePath, []byte(line4), 0o640); err != nil {
+	line4 := `{"timestamp":"2026-12-28T10:00:09.000000+0000","flow_id":99,"event_type":"dns","src_ip":"192.0.2.1","src_port":53,"dest_ip":"192.0.2.10","dest_port":54321,"proto":"UDP","dns":{"version":3,"type":"response","rcode":"NOERROR","queries":[{"rrname":"v3.example.org","rrtype":"A"}],"answers":[{"rrname":"v3.example.org","rrtype":"A","ttl":120,"rdata":"198.51.100.88"}]}}` + "\n"
+	line5 := `{"timestamp":"2026-12-28T10:00:10.000000+0000","flow_id":100,"event_type":"dns","src_ip":"192.0.2.1","src_port":53,"dest_ip":"192.0.2.10","dest_port":54322,"proto":"UDP","dns":{"version":2,"type":"answer","rrname":"v2.example.org","rrtype":"A","rcode":"NOERROR","answers":[{"rrname":"v2.example.org","rrtype":"A","ttl":60,"rdata":"198.51.100.89"}]}}` + "\n"
+	if err := os.WriteFile(evePath, []byte(line4+line5), 0o640); err != nil {
 		t.Fatal(err)
 	}
 	evs, cur4, err := f.ReadBatch(10, 1<<20)
@@ -84,8 +85,8 @@ func TestFollowerHandlesPartialLinesRotationAndCopytruncate(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.CommitCursor(cur4)
-	if len(evs) != 1 || evs[0].Kind != protocol.EventKindDNSObservation || evs[0].DNS.QName != "v3.example.org" || evs[0].DNS.ClientIP != "192.0.2.10" || len(evs[0].DNS.Answers) != 1 {
-		t.Fatalf("expected Suricata 8 DNS v3 parse, got %+v", evs)
+	if len(evs) != 2 || evs[0].Kind != protocol.EventKindDNSObservation || evs[0].DNS.QName != "v3.example.org" || evs[0].DNS.ClientIP != "192.0.2.10" || len(evs[0].DNS.Answers) != 1 || evs[1].DNS.QName != "v2.example.org" {
+		t.Fatalf("expected Suricata DNS v3 (response) and v2 (answer) parse, got %+v", evs)
 	}
 }
 
