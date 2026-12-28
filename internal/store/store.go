@@ -25,6 +25,10 @@ type Store interface {
 	BindHostAddress(ctx context.Context, b AddressBinding) error
 	ResolveHostAt(ctx context.Context, networkID, ip string, at time.Time) (*HostRecord, error)
 
+	// WithBatchTx groups an ingest batch into a single atomic write transaction on
+	// engines where per-event commits cause excessive fsync amplification (e.g. SQLite).
+	WithBatchTx(ctx context.Context, fn func(ctx context.Context) error) error
+
 	// Two-phase ingest batch lifecycle: Begin -> process events -> Commit (or Abort on error).
 	BeginIngestBatch(ctx context.Context, agentID, bootEpoch string, batchSeq int64, payloadSHA256 string, recordCount int) (duplicate bool, err error)
 	CommitIngestBatch(ctx context.Context, agentID, bootEpoch string, batchSeq int64) error

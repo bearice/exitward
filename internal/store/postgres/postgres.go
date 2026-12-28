@@ -43,7 +43,11 @@ func Open(ctx context.Context, cfg config.DatabaseConfig) (*Store, error) {
 }
 
 func (s *Store) Driver() string { return "postgres" }
-func (s *Store) Close() error   { s.pool.Close(); return nil }
+
+func (s *Store) WithBatchTx(ctx context.Context, fn func(ctx context.Context) error) error {
+	return fn(ctx)
+}
+func (s *Store) Close() error { s.pool.Close(); return nil }
 
 func (s *Store) Migrate(ctx context.Context) error {
 	entries, err := fs.Glob(store.MigrationsFS, "migrations/postgres/*.sql")

@@ -149,102 +149,119 @@ func (e *Engine) SetExporter(x AnomalyExporter) { e.exporter = x }
 
 func (e *Engine) SeedStaticInventory(ctx context.Context) error {
 	now := time.Now().UTC()
-	for _, sh := range e.cfg.StaticHosts {
-		h := store.HostRecord{
-			ID:            sh.ID,
-			NetworkID:     sh.NetworkID,
-			DisplayName:   sh.DisplayName,
-			Role:          sh.Role,
-			Mode:          sh.Mode,
-			Protected:     sh.Protected,
-			AgentAutonomy: sh.AgentAutonomy,
-			Notes:         sh.Notes,
-			CreatedAt:     now,
-			UpdatedAt:     now,
-		}
-		if err := e.store.UpsertHost(ctx, h); err != nil {
-			return fmt.Errorf("seed host %s: %w", sh.ID, err)
-		}
-		for _, ipRaw := range sh.IPs {
-			addr, ok := domain.CanonicalIP(ipRaw)
-			if !ok {
-				return fmt.Errorf("seed host %s invalid ip %q", sh.ID, ipRaw)
+	return e.store.WithBatchTx(ctx, func(txCtx context.Context) error {
+		for _, sh := range e.cfg.StaticHosts {
+			h := store.HostRecord{
+				ID:            sh.ID,
+				NetworkID:     sh.NetworkID,
+				DisplayName:   sh.DisplayName,
+				Role:          sh.Role,
+				Mode:          sh.Mode,
+				Protected:     sh.Protected,
+				AgentAutonomy: sh.AgentAutonomy,
+				Notes:         sh.Notes,
+				CreatedAt:     now,
+				UpdatedAt:     now,
 			}
-			err := e.store.BindHostAddress(ctx, store.AddressBinding{
-				NetworkID: sh.NetworkID,
-				IP:        addr.String(),
-				HostID:    sh.ID,
-				MAC:       sh.MAC,
-				Source:    "static_inventory",
-				ValidFrom: time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC),
-			})
-			if err != nil && !errors.Is(err, store.ErrOverlapBinding) {
-				return fmt.Errorf("bind host %s ip %s: %w", sh.ID, addr.String(), err)
+			if err := e.store.UpsertHost(txCtx, h); err != nil {
+				return fmt.Errorf("seed host %s: %w", sh.ID, err)
+			}
+			for _, ipRaw := range sh.IPs {
+				addr, ok := domain.CanonicalIP(ipRaw)
+				if !ok {
+					return fmt.Errorf("seed host %s invalid ip %q", sh.ID, ipRaw)
+				}
+				err := e.store.BindHostAddress(txCtx, store.AddressBinding{
+					NetworkID: sh.NetworkID,
+					IP:        addr.String(),
+					HostID:    sh.ID,
+					MAC:       sh.MAC,
+					Source:    "static_inventory",
+					ValidFrom: time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC),
+				})
+				if err != nil && !errors.Is(err, store.ErrOverlapBinding) {
+					return fmt.Errorf("bind host %s ip %s: %w", sh.ID, addr.String(), err)
+				}
 			}
 		}
-	}
-	return nil
+		return nil
+	})
 }
 
-// ProcessBatch uses BeginIngestBatch -> process all events -> CommitIngestBatch.
-// Any transient store error aborts the claim and returns an error so the server replies 5xx
-// and the agent retries safely without losing data.
+// ProcessBatch wraps BeginIngestBatch -> process all events -> CommitIngestBatch inside
+// WithBatchTx so SQLite collapses an entire batch into one atomic commit/fsync instead of
+// hundreds of per-event transactions. Any transient error rolls back (or aborts) cleanly.
 func (e *Engine) ProcessBatch(ctx context.Context, agent *authz.AgentPrincipal, batch *protocol.IngestBatch) (*protocol.IngestResponse, error) {
 	if err := batch.Validate(e.cfg.Limits.MaxEventsPerBatch, e.cfg.Limits.MaxDNSAnswersPerEvent); err != nil {
 		return nil, err
 	}
 
-	dup, err := e.store.BeginIngestBatch(ctx, agent.AgentID, batch.BootEpoch, batch.BatchSeq, batch.PayloadSHA256, len(batch.Events))
+	var resp *protocol.IngestResponse
+	var claimed bool
+	err := e.store.WithBatchTx(ctx, func(txCtx context.Context) error {
+		dup, err := e.store.BeginIngestBatch(txCtx, agent.AgentID, batch.BootEpoch, batch.BatchSeq, batch.PayloadSHA256, len(batch.Events))
+		if err != nil {
+			return err
+		}
+		claimed = !dup
+		if batch.Health != nil {
+			hbJSON, _ := json.Marshal(batch.Health)
+			if err := e.store.UpsertAgentHeartbeat(txCtx, store.AgentRecord{
+				ID:              agent.AgentID,
+				NetworkID:       agent.NetworkID,
+				Name:            agent.Name,
+				Role:            agent.Role,
+				LastHeartbeatAt: time.Now().UTC(),
+				HealthJSON:      string(hbJSON),
+			}); err != nil && !dup {
+				return fmt.Errorf("store heartbeat: %w", err)
+			}
+		}
+		if dup {
+			resp = &protocol.IngestResponse{
+				Accepted:      true,
+				Duplicate:     true,
+				BatchSeq:      batch.BatchSeq,
+				Processed:     0,
+				ServerTimeUTC: time.Now().UTC().Format(time.RFC3339),
+			}
+			return nil
+		}
+
+		processed := 0
+		for _, ev := range batch.Events {
+			if err := e.processEvent(txCtx, agent, ev); err != nil {
+				return fmt.Errorf("process event %s: %w", ev.EventID, err)
+			}
+			processed++
+		}
+
+		if err := e.store.CommitIngestBatch(txCtx, agent.AgentID, batch.BootEpoch, batch.BatchSeq); err != nil {
+			return fmt.Errorf("commit ingest batch: %w", err)
+		}
+
+		resp = &protocol.IngestResponse{
+			Accepted:      true,
+			Duplicate:     false,
+			BatchSeq:      batch.BatchSeq,
+			Processed:     processed,
+			Dropped:       0,
+			ServerTimeUTC: time.Now().UTC().Format(time.RFC3339),
+		}
+		return nil
+	})
 	if err != nil {
+		if claimed {
+			_ = e.store.AbortIngestBatch(ctx, agent.AgentID, batch.BootEpoch, batch.BatchSeq)
+		}
 		return nil, err
 	}
-	if batch.Health != nil {
-		hbJSON, _ := json.Marshal(batch.Health)
-		if err := e.store.UpsertAgentHeartbeat(ctx, store.AgentRecord{
-			ID:              agent.AgentID,
-			NetworkID:       agent.NetworkID,
-			Name:            agent.Name,
-			Role:            agent.Role,
-			LastHeartbeatAt: time.Now().UTC(),
-			HealthJSON:      string(hbJSON),
-		}); err != nil && !dup {
-			_ = e.store.AbortIngestBatch(ctx, agent.AgentID, batch.BootEpoch, batch.BatchSeq)
-			return nil, fmt.Errorf("store heartbeat: %w", err)
-		}
-	}
-	if dup {
-		return &protocol.IngestResponse{
-			Accepted:      true,
-			Duplicate:     true,
-			BatchSeq:      batch.BatchSeq,
-			Processed:     0,
-			ServerTimeUTC: time.Now().UTC().Format(time.RFC3339),
-		}, nil
+
+	if !resp.Duplicate {
+		_ = e.ReconcilePending(ctx, time.Now().UTC())
 	}
 
-	processed := 0
-	for _, ev := range batch.Events {
-		if err := e.processEvent(ctx, agent, ev); err != nil {
-			_ = e.store.AbortIngestBatch(ctx, agent.AgentID, batch.BootEpoch, batch.BatchSeq)
-			return nil, fmt.Errorf("process event %s: %w", ev.EventID, err)
-		}
-		processed++
-	}
-
-	if err := e.store.CommitIngestBatch(ctx, agent.AgentID, batch.BootEpoch, batch.BatchSeq); err != nil {
-		return nil, fmt.Errorf("commit ingest batch: %w", err)
-	}
-
-	_ = e.ReconcilePending(ctx, time.Now().UTC())
-
-	return &protocol.IngestResponse{
-		Accepted:      true,
-		Duplicate:     false,
-		BatchSeq:      batch.BatchSeq,
-		Processed:     processed,
-		Dropped:       0,
-		ServerTimeUTC: time.Now().UTC().Format(time.RFC3339),
-	}, nil
+	return resp, nil
 }
 
 func (e *Engine) processEvent(ctx context.Context, agent *authz.AgentPrincipal, ev protocol.TelemetryEvent) error {
@@ -710,36 +727,43 @@ func (e *Engine) ReconcilePending(ctx context.Context, now time.Time) error {
 	e.pendingRaw = remaining
 	e.mu.Unlock()
 
-	var firstErr error
-	for _, p := range due {
-		dstAddr, ok := domain.CanonicalIP(p.flow.DstIP)
-		if !ok {
-			continue
-		}
-		dnsRecs, err := e.store.LookupRecentDNS(ctx, p.networkID, p.host.ID, dstAddr.String(), p.flowStartAt, 2*time.Hour)
-		if err != nil {
-			if firstErr == nil {
-				firstErr = err
-			}
-			continue
-		}
-		if len(dnsRecs) > 0 {
-			dom := dnsRecs[0].QName
-			if err := e.store.UpdateFlowMatchedDomain(ctx, p.networkID, p.agentID, p.sensorInstanceID, p.sensorRunID, p.sensorFlowID, dom); err != nil && firstErr == nil {
-				firstErr = err
-			}
-			if err := e.recordObservation(ctx, p.host, "domain", dom, p.flow.L4Proto, p.flow.DstPort, "dns,flow", p.deltaBytesOut, p.deltaBytesIn, p.flow.DurationSec, p.flowStartAt, false, false, nil); err != nil && firstErr == nil {
-				firstErr = err
-			}
-			if err := e.scoreBeacon(ctx, p.host, "domain", dom, p.flow.L4Proto, p.flow.DstPort, p.flowStartAt, p.flow.DurationSec, p.inserted); err != nil && firstErr == nil {
-				firstErr = err
-			}
-			continue
-		}
-		if err := e.finalizeRawIPFlow(ctx, p.host, p.flow, p.deltaBytesOut, p.deltaBytesIn, p.flowStartAt, p.inserted); err != nil && firstErr == nil {
-			firstErr = err
-		}
+	if len(due) == 0 {
+		return nil
 	}
+
+	var firstErr error
+	_ = e.store.WithBatchTx(ctx, func(txCtx context.Context) error {
+		for _, p := range due {
+			dstAddr, ok := domain.CanonicalIP(p.flow.DstIP)
+			if !ok {
+				continue
+			}
+			dnsRecs, err := e.store.LookupRecentDNS(txCtx, p.networkID, p.host.ID, dstAddr.String(), p.flowStartAt, 2*time.Hour)
+			if err != nil {
+				if firstErr == nil {
+					firstErr = err
+				}
+				continue
+			}
+			if len(dnsRecs) > 0 {
+				dom := dnsRecs[0].QName
+				if err := e.store.UpdateFlowMatchedDomain(txCtx, p.networkID, p.agentID, p.sensorInstanceID, p.sensorRunID, p.sensorFlowID, dom); err != nil && firstErr == nil {
+					firstErr = err
+				}
+				if err := e.recordObservation(txCtx, p.host, "domain", dom, p.flow.L4Proto, p.flow.DstPort, "dns,flow", p.deltaBytesOut, p.deltaBytesIn, p.flow.DurationSec, p.flowStartAt, false, false, nil); err != nil && firstErr == nil {
+					firstErr = err
+				}
+				if err := e.scoreBeacon(txCtx, p.host, "domain", dom, p.flow.L4Proto, p.flow.DstPort, p.flowStartAt, p.flow.DurationSec, p.inserted); err != nil && firstErr == nil {
+					firstErr = err
+				}
+				continue
+			}
+			if err := e.finalizeRawIPFlow(txCtx, p.host, p.flow, p.deltaBytesOut, p.deltaBytesIn, p.flowStartAt, p.inserted); err != nil && firstErr == nil {
+				firstErr = err
+			}
+		}
+		return nil
+	})
 	return firstErr
 }
 

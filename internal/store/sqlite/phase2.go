@@ -353,7 +353,7 @@ func isUniqueErr(err error) bool {
 
 func (s *Store) GetNetworkStateVersion(ctx context.Context, networkID string) (int64, error) {
 	var v int64
-	err := s.reader.QueryRowContext(ctx, `SELECT state_version FROM network_state WHERE network_id = ?`, networkID).Scan(&v)
+	err := s.readExec(ctx).QueryRowContext(ctx, `SELECT state_version FROM network_state WHERE network_id = ?`, networkID).Scan(&v)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, nil
 	}
@@ -361,7 +361,7 @@ func (s *Store) GetNetworkStateVersion(ctx context.Context, networkID string) (i
 }
 
 func (s *Store) ListNetworksWithElapsedRules(ctx context.Context, now time.Time) ([]string, error) {
-	rows, err := s.reader.QueryContext(ctx, `
+	rows, err := s.readExec(ctx).QueryContext(ctx, `
 		SELECT DISTINCT network_id FROM policy_rules
 		WHERE expires_at IS NOT NULL AND expires_at <= ? AND expired_at IS NULL AND revoked_at IS NULL
 		ORDER BY network_id`, store.FormatTime(now))
@@ -381,16 +381,16 @@ func (s *Store) ListNetworksWithElapsedRules(ctx context.Context, now time.Time)
 }
 
 func (s *Store) GetLatestRevision(ctx context.Context, networkID string) (*store.PolicyRevisionRecord, error) {
-	return scanSQLiteRevision(s.reader.QueryRowContext(ctx, `SELECT `+sqliteRevisionCols+` FROM policy_revisions WHERE network_id = ? ORDER BY revision DESC LIMIT 1`, networkID))
+	return scanSQLiteRevision(s.readExec(ctx).QueryRowContext(ctx, `SELECT `+sqliteRevisionCols+` FROM policy_revisions WHERE network_id = ? ORDER BY revision DESC LIMIT 1`, networkID))
 }
 
 func (s *Store) GetRevision(ctx context.Context, networkID string, revision int64) (*store.PolicyRevisionRecord, error) {
-	return scanSQLiteRevision(s.reader.QueryRowContext(ctx, `SELECT `+sqliteRevisionCols+` FROM policy_revisions WHERE network_id = ? AND revision = ?`, networkID, revision))
+	return scanSQLiteRevision(s.readExec(ctx).QueryRowContext(ctx, `SELECT `+sqliteRevisionCols+` FROM policy_revisions WHERE network_id = ? AND revision = ?`, networkID, revision))
 }
 
 func (s *Store) ListPendingPolicyOutbox(ctx context.Context, limit int) ([]store.PolicyOutboxRecord, error) {
 	limit = store.NormalizeLimit(limit, 50, 200)
-	rows, err := s.reader.QueryContext(ctx, `
+	rows, err := s.readExec(ctx).QueryContext(ctx, `
 		SELECT id, network_id, revision, sha256, status, created_at FROM policy_outbox
 		WHERE status = 'pending' ORDER BY network_id, revision LIMIT ?`, limit)
 	if err != nil {
@@ -481,7 +481,7 @@ func scanSQLiteEnrichment(sc interface{ Scan(...any) error }) (*store.Enrichment
 }
 
 func (s *Store) GetEnrichment(ctx context.Context, targetType, target string) (*store.EnrichmentRecord, error) {
-	return scanSQLiteEnrichment(s.reader.QueryRowContext(ctx, `SELECT `+sqliteEnrichCols+` FROM enrichment_cache WHERE target_type = ? AND target = ?`, targetType, target))
+	return scanSQLiteEnrichment(s.readExec(ctx).QueryRowContext(ctx, `SELECT `+sqliteEnrichCols+` FROM enrichment_cache WHERE target_type = ? AND target = ?`, targetType, target))
 }
 
 func (s *Store) lookupEnrichmentForTarget(ctx context.Context, targetType, target string) *store.EnrichmentRecord {
@@ -539,7 +539,7 @@ func (s *Store) ConsumeLLMBudget(ctx context.Context, day string, limit int) (bo
 
 func (s *Store) ListReviewsPendingTriage(ctx context.Context, limit int) ([]store.ReviewItemRecord, error) {
 	limit = store.NormalizeLimit(limit, 5, 50)
-	rows, err := s.reader.QueryContext(ctx, `
+	rows, err := s.readExec(ctx).QueryContext(ctx, `
 		SELECT id, network_id, host_id, target_type, target, l4_proto, dst_port, trigger_reasons_json, status, risk_score, version, evidence_digest, evidence_json, occurrence_count, created_at, updated_at
 		FROM review_items r
 		WHERE r.status IN ('new', 'needs_human') AND r.target != '__cardinality_overflow__'
