@@ -294,6 +294,7 @@ func (e *Engine) ApplyEnrichment(ctx context.Context, target string, rec *store.
 	}
 	// Reviews raised here must not re-enqueue the target they came from.
 	ctx = context.WithValue(ctx, noEnrichEnqueueKey{}, true)
+	ctx = withBatchTriage(ctx)
 	summary := enrichmentSummary(rec)
 
 	nrdDays := e.cfg.Enrichment.NRDDays
@@ -380,6 +381,13 @@ func (e *Engine) ApplyEnrichment(ctx context.Context, target string, rec *store.
 		if err != nil {
 			continue
 		}
+		exempt, _, err := e.matchExemptFlow(ctx, b.NetworkID, host, b.L4Proto, 0, b.DstPort)
+		if err != nil {
+			return err
+		}
+		if exempt {
+			continue // operator-exempted flows never raise reviews
+		}
 		evidence := map[string]any{
 			"host_id":       host.ID,
 			"signal":        "enrichment",
@@ -403,8 +411,7 @@ func (e *Engine) ApplyEnrichment(ctx context.Context, target string, rec *store.
 const maxEnrichmentBaselines = 1000
 
 // domainBaselines lists baselines whose target is exactly target, skipping
-// DNS-only sightings (lookups without a connection never raise reviews) and
-// operator-exempted flows.
+// DNS-only sightings (lookups without a connection never raise reviews).
 func (e *Engine) domainBaselines(ctx context.Context, target string) ([]store.BaselineRecord, error) {
 	var out []store.BaselineRecord
 	const page = 200
@@ -416,9 +423,6 @@ func (e *Engine) domainBaselines(ctx context.Context, target string) ([]store.Ba
 		for _, b := range bs {
 			if b.Target != target || b.SignalSources == "dns" {
 				continue
-			}
-			if exempt, _ := e.matchExemptFlow(b.NetworkID, b.HostID, b.L4Proto, 0, b.DstPort); exempt {
-				continue // operator-exempted flows never raise reviews
 			}
 			out = append(out, b)
 		}
