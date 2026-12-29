@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -30,6 +31,38 @@ type ServerConfig struct {
 	Policy         PolicyConfig        `yaml:"policy"`
 	Enrichment     EnrichmentConfig    `yaml:"enrichment"`
 	Export         ExportConfig        `yaml:"export"`
+	CrowdSecLAPI   CrowdSecLAPIConfig  `yaml:"crowdsec_lapi"`
+}
+
+// CrowdSecLAPIConfig enables the read-only CrowdSec LAPI decision poller.
+// Decisions only raise ti_hit reviews; they never write egress policy.
+type CrowdSecLAPIConfig struct {
+	Enabled          bool   `yaml:"enabled"`
+	NetworkID        string `yaml:"network_id"`      // network the decisions apply to
+	SourceInstance   string `yaml:"source_instance"` // stable id of this LAPI (default "crowdsec-lapi")
+	URL              string `yaml:"url"`             // LAPI base URL, e.g. http://127.0.0.1:8080
+	APIKey           string `yaml:"api_key"`         // bouncer API key (prefer api_key_env)
+	APIKeyEnv        string `yaml:"api_key_env"`
+	PollIntervalSec  int    `yaml:"poll_interval_sec"`  // default 60
+	TimeoutSec       int    `yaml:"timeout_sec"`        // per-request timeout (default 30)
+	MaxResponseBytes int64  `yaml:"max_response_bytes"` // default 64 MiB
+}
+
+// WithDefaults returns a copy with zero values replaced by poller defaults.
+func (c CrowdSecLAPIConfig) WithDefaults() CrowdSecLAPIConfig {
+	if strings.TrimSpace(c.SourceInstance) == "" {
+		c.SourceInstance = "crowdsec-lapi"
+	}
+	if c.PollIntervalSec <= 0 {
+		c.PollIntervalSec = 60
+	}
+	if c.TimeoutSec <= 0 {
+		c.TimeoutSec = 30
+	}
+	if c.MaxResponseBytes <= 0 {
+		c.MaxResponseBytes = 64 << 20
+	}
+	return c
 }
 
 // PolicyConfig controls transactional policy writes, Ed25519 revision signing,
@@ -339,6 +372,17 @@ type AgentConfig struct {
 	Neighbors        NeighborSyncConfig `yaml:"neighbors"`
 	Leases           LeasesConfig       `yaml:"leases"`
 	AlertControl     AlertControlConfig `yaml:"alert_control"`
+	DNSTap           DNSTapConfig       `yaml:"dnstap"`
+}
+
+// DNSTapConfig enables the pure-Go dnstap (Frame Streams) DNS receiver.
+type DNSTapConfig struct {
+	Enabled bool `yaml:"enabled"`
+	// ListenAddr is unix:///path, a plain socket path, or tcp://host:port.
+	ListenAddr string `yaml:"listen_addr"`
+	// SocketMode is the octal permission string applied to a unix socket (default "0660").
+	SocketMode      string `yaml:"socket_mode"`
+	MaxQueuedEvents int    `yaml:"max_queued_events"` // bounded queue (default 8192); overflow is dropped and counted
 }
 
 // LeasesConfig enables the DHCP lease-file hostname adapter.
@@ -568,6 +612,7 @@ func (c *ServerConfig) ApplyDefaults() {
 	if c.Export.CrowdSec.MaxBytes <= 0 {
 		c.Export.CrowdSec.MaxBytes = 64 << 20
 	}
+	c.CrowdSecLAPI = c.CrowdSecLAPI.WithDefaults()
 }
 
 // WithDefaults returns a copy with zero values replaced by policy defaults.
@@ -719,6 +764,24 @@ func (c *ServerConfig) Validate() error {
 	if c.Export.CrowdSec.Enabled && strings.TrimSpace(c.Export.CrowdSec.Path) == "" {
 		return errors.New("export.crowdsec.path is required when export.crowdsec.enabled is true")
 	}
+	if c.CrowdSecLAPI.Enabled {
+		lapi := c.CrowdSecLAPI
+		if strings.TrimSpace(lapi.NetworkID) == "" {
+			return errors.New("crowdsec_lapi.network_id is required when crowdsec_lapi.enabled is true")
+		}
+		if len(knownNets) > 0 {
+			if _, ok := knownNets[lapi.NetworkID]; !ok {
+				return fmt.Errorf("crowdsec_lapi references unknown network_id %q", lapi.NetworkID)
+			}
+		}
+		u, err := url.Parse(strings.TrimSpace(lapi.URL))
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return errors.New("crowdsec_lapi.url must be an absolute http:// or https:// URL")
+		}
+		if strings.TrimSpace(lapi.APIKey) == "" && strings.TrimSpace(lapi.APIKeyEnv) == "" {
+			return errors.New("crowdsec_lapi requires api_key or api_key_env")
+		}
+	}
 	if c.Enrichment.RDAPBaseURL != "" && !strings.HasPrefix(c.Enrichment.RDAPBaseURL, "https://") {
 		return errors.New("enrichment.rdap_base_url must use https://")
 	}
@@ -787,6 +850,12 @@ func (c *AgentConfig) ApplyDefaults() {
 	if c.Leases.PollIntervalSec <= 0 {
 		c.Leases.PollIntervalSec = 30
 	}
+	if strings.TrimSpace(c.DNSTap.SocketMode) == "" {
+		c.DNSTap.SocketMode = "0660"
+	}
+	if c.DNSTap.MaxQueuedEvents <= 0 {
+		c.DNSTap.MaxQueuedEvents = 8192
+	}
 }
 
 func (c *AgentConfig) Validate() error {
@@ -809,6 +878,14 @@ func (c *AgentConfig) Validate() error {
 		}
 		if strings.TrimSpace(c.Leases.Path) == "" {
 			return errors.New("leases.path is required when leases.enabled is true")
+		}
+	}
+	if c.DNSTap.Enabled {
+		if strings.TrimSpace(c.DNSTap.ListenAddr) == "" {
+			return errors.New("dnstap.listen_addr is required when dnstap.enabled is true")
+		}
+		if _, err := strconv.ParseUint(strings.TrimSpace(c.DNSTap.SocketMode), 8, 32); err != nil {
+			return fmt.Errorf("dnstap.socket_mode must be an octal mode such as \"0660\" (got %q)", c.DNSTap.SocketMode)
 		}
 	}
 	return nil

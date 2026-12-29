@@ -227,3 +227,22 @@ export:
     path: "/var/lib/exitward/crowdsec/exitward.jsonl"
     max_bytes: 67108864
     reasons: ["raw_ip", "beacon_suspected", "no_sni", "sni_is_ip"]
+
+# Optional read-only CrowdSec LAPI decision sync. Polls the bouncer decision
+# stream (GET /v1/decisions/stream: startup=true full sync, then incremental
+# new/deleted deltas; falls back to a full sync after persistent errors) and
+# mirrors active ip / range / domain decisions into external_decisions.
+# L7/flow observations to a matching destination raise a high/critical ti_hit
+# review. Decisions NEVER create or change egress policy or revisions.
+# Loop prevention: decisions with origin "exitward" or scenario "exitward/..."
+# (i.e. derived from export.crowdsec above) are always ignored.
+# Register a bouncer key with: cscli bouncers add exitward
+crowdsec_lapi:
+  enabled: false
+  network_id: "corp-lan"
+  source_instance: "crowdsec-lapi"
+  url: "http://127.0.0.1:8080"
+  api_key_env: "EXITWARD_CROWDSEC_LAPI_KEY" # or api_key: "..." (avoid secrets in YAML)
+  poll_interval_sec: 60
+  timeout_sec: 30
+  max_response_bytes: 67108864 # 64 MiB cap on one stream response

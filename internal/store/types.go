@@ -444,12 +444,14 @@ type RetentionStats struct {
 	AlertsDeleted          int64 `json:"alerts_deleted"`
 	NoncesDeleted          int64 `json:"nonces_deleted"`
 	OrphanHostsDeleted     int64 `json:"orphan_hosts_deleted"`
+	// ExternalDecisionsDeleted counts expired external TI decisions pruned.
+	ExternalDecisionsDeleted int64 `json:"external_decisions_deleted"`
 }
 
 func (r RetentionStats) TotalDeleted() int64 {
 	return r.DNSDeleted + r.FlowsDeleted + r.ExternalSignalsDeleted +
 		r.ResolvedReviewsDeleted + r.IngestBatchesDeleted + r.AlertsDeleted +
-		r.NoncesDeleted + r.OrphanHostsDeleted
+		r.NoncesDeleted + r.OrphanHostsDeleted + r.ExternalDecisionsDeleted
 }
 
 // ErrBindingPrecedence is returned (wrapping ErrOverlapBinding) when a binding
@@ -500,4 +502,28 @@ type MergeHostStats struct {
 // (unknown-<ip> or mac-<hex>) that may be merged, renamed, or garbage-collected.
 func IsObservedHostID(id string) bool {
 	return strings.HasPrefix(id, "unknown-") || strings.HasPrefix(id, "mac-")
+}
+
+// External decision scopes (canonicalized, lowercase).
+const (
+	ExternalScopeIP     = "ip"
+	ExternalScopeRange  = "range"
+	ExternalScopeDomain = "domain"
+)
+
+// ExternalDecisionRecord is one read-only threat-intel decision mirrored from
+// an external engine (CrowdSec LAPI). It only drives ti_hit reviews; it never
+// creates or alters egress policy.
+type ExternalDecisionRecord struct {
+	SourceInstance string    `json:"source_instance"`
+	DecisionID     string    `json:"decision_id"`
+	NetworkID      string    `json:"network_id"`
+	Origin         string    `json:"origin"`
+	Scope          string    `json:"scope"`
+	Value          string    `json:"value"`
+	DecisionType   string    `json:"decision_type"`
+	Scenario       string    `json:"scenario"`
+	ExpiresAt      time.Time `json:"expires_at"`
+	SyncGeneration int64     `json:"sync_generation"`
+	UpdatedAt      time.Time `json:"updated_at"`
 }

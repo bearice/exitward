@@ -72,3 +72,16 @@ leases:
   format: "auto"            # "auto" | "dnsmasq" | "kea" (Kea DHCPv4 memfile CSV)
   path: "/var/lib/misc/dnsmasq.leases"
   poll_interval_sec: 30
+
+# Optional pure-Go dnstap receiver (Frame Streams, bi- or uni-directional).
+# Point Unbound / Knot Resolver / BIND / CoreDNS dnstap output at listen_addr.
+# CLIENT_RESPONSE and RESOLVER_RESPONSE messages whose client IP is inside
+# local_cidrs become dns_observation events (qname, qtype, rcode, A/AAAA
+# answers with TTLs, CNAME chain). Frames are capped at 64 KiB; the bounded
+# queue never blocks the DNS server: overflow is dropped and counted in the
+# "dnstap" adapter status of agent health.
+dnstap:
+  enabled: false
+  listen_addr: "unix:///run/exitward/dnstap.sock" # or "tcp://127.0.0.1:6000"
+  socket_mode: "0660"     # unix socket permissions (grant the resolver's group)
+  max_queued_events: 8192

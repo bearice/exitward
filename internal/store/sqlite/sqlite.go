@@ -1705,6 +1705,11 @@ func (s *Store) PruneRetention(ctx context.Context, cfg config.RetentionConfig, 
 	if stats.NoncesDeleted, err = delChunked("confirmation_nonces", `expires_at < ?`, store.FormatTime(nowUTC.Add(-24*time.Hour))); err != nil {
 		return stats, err
 	}
+	// External TI decisions are inert once expired (matching already filters
+	// expires_at > now); keep a 24h forensic tail, then prune in bounded chunks.
+	if stats.ExternalDecisionsDeleted, err = delChunked("external_decisions", `expires_at < ?`, store.FormatTime(nowUTC.Add(-24*time.Hour))); err != nil {
+		return stats, err
+	}
 	// Note: idempotency_ledger is intentionally NOT pruned so policy write
 	// replay and digest-mismatch guarantees remain durable across time.
 	if stats.TotalDeleted() > 0 && s.writer != nil {

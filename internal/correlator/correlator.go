@@ -83,6 +83,9 @@ type Engine struct {
 	exempt       []compiledExempt
 	beacon       config.BeaconConfig
 	networkIDs   []string
+	// tiNetworks lists networks with a read-only external decision feed
+	// (crowdsec_lapi); ti_hit lookups are skipped entirely elsewhere.
+	tiNetworks map[string]struct{}
 
 	enricher EnrichmentEnqueuer
 	exporter AnomalyExporter
@@ -155,7 +158,12 @@ func New(st store.Store, cfg *config.ServerConfig) *Engine {
 			nets = append(nets, id)
 		}
 	}
+	tiNetworks := map[string]struct{}{}
+	if cfg.CrowdSecLAPI.Enabled && strings.TrimSpace(cfg.CrowdSecLAPI.NetworkID) != "" {
+		tiNetworks[cfg.CrowdSecLAPI.NetworkID] = struct{}{}
+	}
 	return &Engine{
+		tiNetworks:   tiNetworks,
 		store:        st,
 		cfg:          cfg,
 		networkCIDRs: cidrs,
@@ -543,6 +551,14 @@ func (e *Engine) processEvent(ctx context.Context, agent *authz.AgentPrincipal, 
 			}
 		}
 
+		tiDomain := ""
+		if targetType == "domain" {
+			tiDomain = target
+		}
+		if err := e.checkThreatIntel(ctx, host, dstAddr, tiDomain, l4, ev.L7.DstPort, sigSrc, obsAt); err != nil {
+			return err
+		}
+
 		if len(reasons) > 0 {
 			return e.recordObservation(ctx, host, targetType, target, l4, ev.L7.DstPort, sigSrc, 0, 0, 0, obsAt, true, false, &anomalyTrigger{
 				reasons:  reasons,
@@ -616,6 +632,16 @@ func (e *Engine) processEvent(ctx context.Context, agent *authz.AgentPrincipal, 
 			State:            ev.Flow.State,
 		})
 		if err != nil {
+			return err
+		}
+
+		tiDomain := matchedDomain
+		if flowRes.ExistingDomain != "" {
+			if norm, err := domain.Normalize(flowRes.ExistingDomain); err == nil {
+				tiDomain = norm
+			}
+		}
+		if err := e.checkThreatIntel(ctx, host, dstAddr, tiDomain, fl.L4Proto, fl.DstPort, "flow", flowStart); err != nil {
 			return err
 		}
 
@@ -937,6 +963,11 @@ func (e *Engine) ReconcilePending(ctx context.Context, now time.Time) error {
 			}
 			if len(dnsRecs) > 0 {
 				dom := dnsRecs[0].QName
+				// Late DNS may reveal a domain-scoped TI decision the IP-only
+				// check at ingest could not see.
+				if err := e.checkThreatIntel(txCtx, p.host, dstAddr, dom, p.flow.L4Proto, p.flow.DstPort, "dns,flow", p.flowStartAt); err != nil && firstErr == nil {
+					firstErr = err
+				}
 				if err := e.store.UpdateFlowMatchedDomain(txCtx, p.networkID, p.agentID, p.sensorInstanceID, p.sensorRunID, p.sensorFlowID, dom); err != nil && firstErr == nil {
 					firstErr = err
 				}
@@ -1405,4 +1436,68 @@ func severityRank(s string) int {
 	default:
 		return 0
 	}
+}
+
+// checkThreatIntel raises a ti_hit review when dst (or its attributed domain)
+// matches an active read-only external decision (CrowdSec LAPI). It is a
+// no-op for networks without a decision feed. ti_hit reviews never create,
+// alter, or publish policy rules or revisions.
+func (e *Engine) checkThreatIntel(ctx context.Context, host *store.HostRecord, dst netip.Addr, dom, proto string, port int, signal string, obsAt time.Time) error {
+	if host == nil || len(e.tiNetworks) == 0 {
+		return nil
+	}
+	if _, ok := e.tiNetworks[host.NetworkID]; !ok {
+		return nil
+	}
+	decs, err := e.store.MatchExternalDecisions(ctx, host.NetworkID, dst.String(), dom, time.Now().UTC())
+	if err != nil {
+		return err
+	}
+	if len(decs) == 0 {
+		return nil
+	}
+	matched := make([]map[string]any, 0, min(len(decs), 5))
+	domainHit := false
+	for i, d := range decs {
+		if d.Scope == store.ExternalScopeDomain {
+			domainHit = true
+		}
+		if i < 5 {
+			matched = append(matched, map[string]any{
+				"source_instance": d.SourceInstance,
+				"decision_id":     d.DecisionID,
+				"origin":          d.Origin,
+				"scenario":        d.Scenario,
+				"scope":           d.Scope,
+				"value":           d.Value,
+				"type":            d.DecisionType,
+			})
+		}
+	}
+	targetType, target := "raw_ip", dst.String()
+	if dom != "" {
+		targetType, target = "domain", dom
+	}
+	risk, sev := 85, "high"
+	if host.Protected || host.Role == "server" || host.Role == "infra" || host.Role == "iot" {
+		risk, sev = 95, "critical"
+	}
+	evidence := map[string]any{
+		"dst_ip":     dst.String(),
+		"signal":     signal,
+		"decisions":  matched,
+		"match_kind": "ip",
+	}
+	if domainHit {
+		evidence["match_kind"] = "domain"
+	}
+	if proto == "" {
+		proto = "tcp"
+	}
+	return e.raiseReviewAndAlert(ctx, host, targetType, target, proto, port, &anomalyTrigger{
+		reasons:  []string{"ti_hit"},
+		risk:     risk,
+		severity: sev,
+		evidence: evidence,
+	}, obsAt)
 }

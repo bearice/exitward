@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -20,6 +21,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/bearice/exitward/internal/adapters/dnstap"
 	"github.com/bearice/exitward/internal/adapters/leases"
 	"github.com/bearice/exitward/internal/adapters/neigh"
 	"github.com/bearice/exitward/internal/adapters/suricata"
@@ -117,6 +119,27 @@ func main() {
 		}
 	}
 
+	var dnstapRecv *dnstap.Receiver
+	if cfg.DNSTap.Enabled {
+		mode, _ := strconv.ParseUint(strings.TrimSpace(cfg.DNSTap.SocketMode), 8, 32) // validated at load
+		dnstapRecv, err = dnstap.New(dnstap.Options{
+			ListenAddr:       cfg.DNSTap.ListenAddr,
+			SocketMode:       os.FileMode(mode),
+			LocalCIDRs:       cfg.LocalCIDRs,
+			MaxQueuedEvents:  cfg.DNSTap.MaxQueuedEvents,
+			SensorInstanceID: cfg.SensorInstanceID,
+			CapturePoint:     cfg.CapturePoint,
+		})
+		if err != nil {
+			logger.Error("init dnstap receiver failed", "err", err)
+			os.Exit(1)
+		}
+		if err := dnstapRecv.Listen(); err != nil {
+			logger.Error("dnstap listen failed", "err", err)
+			os.Exit(1)
+		}
+	}
+
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
@@ -135,6 +158,13 @@ func main() {
 		} else {
 			logger.Info("netlink neighbor watcher started", "initial_bindings", neighWatcher.EventsRead())
 		}
+	}
+	if dnstapRecv != nil {
+		if err := dnstapRecv.Start(ctx, &wg); err != nil {
+			logger.Error("start dnstap receiver failed", "err", err)
+			os.Exit(1)
+		}
+		logger.Info("dnstap receiver started", "listen_addr", cfg.DNSTap.ListenAddr, "max_queued_events", cfg.DNSTap.MaxQueuedEvents)
 	}
 	if leaseWatcher != nil {
 		leaseWatcher.Start(ctx, &wg)
@@ -170,6 +200,9 @@ func main() {
 		// (incl. a 253-byte hostname) and only sizes Drain requests; staged
 		// bytes are always charged from the actual serialized size.
 		const bindingEventMaxBytes int64 = 768
+		// dnsEventMaxBytes sizes dnstap Drain requests the same way; DNS
+		// events with many answers are larger, actual bytes are charged.
+		const dnsEventMaxBytes int64 = 4096
 		// Keep staged batch bytes comfortably within spool.max_bytes so normal
 		// collection never exceeds a tight spool budget.
 		collectMaxBytes := cfg.Spool.MaxBatchBytes
@@ -194,7 +227,7 @@ func main() {
 			if len(staged) == 0 && !needHB && stagedCur == nil {
 				return
 			}
-			health := buildHealth(sp, follower, lastReadErr, neighWatcher, leaseWatcher, alertCtl)
+			health := buildHealth(sp, follower, lastReadErr, neighWatcher, leaseWatcher, dnstapRecv, alertCtl)
 			remaining, committed, err := flushEventsToSpool(sp, staged, health, stagedCur, logger)
 			if err != nil {
 				logger.Error("append spool failed; retaining staged batch for retry", "events", len(remaining), "err", err)
@@ -254,6 +287,26 @@ func main() {
 							stagedBytes += serializedEventBytes(evs)
 						}
 					}
+					// dnstap shares the same count + byte budget. With an EVE
+					// follower present it takes at most half of what remains so
+					// neither source can starve the other.
+					if dnstapRecv != nil {
+						remEvents := cfg.Spool.MaxBatchEvents - len(staged)
+						remBytes := collectMaxBytes - stagedBytes
+						if follower != nil {
+							remEvents, remBytes = (remEvents+1)/2, (remBytes+1)/2
+						}
+						if remEvents > 0 && remBytes > 0 {
+							maxByBytes := max(int(remBytes/dnsEventMaxBytes), 1)
+							if evs := dnstapRecv.Drain(min(remEvents, maxByBytes)); len(evs) > 0 {
+								staged = append(staged, evs...)
+								stagedBytes += serializedEventBytes(evs)
+								if dnstapRecv.Pending() > 0 {
+									hasMore = true
+								}
+							}
+						}
+					}
 					if follower != nil {
 						remEvents := cfg.Spool.MaxBatchEvents - len(staged)
 						remBytes := collectMaxBytes - stagedBytes
@@ -280,7 +333,7 @@ func main() {
 									c := res.Cursor
 									stagedCur = &c
 								}
-								hasMore = res.HasMore
+								hasMore = hasMore || res.HasMore
 								rotated = res.Rotated
 							}
 						}
@@ -519,7 +572,7 @@ func flushEventsToSpool(
 	}
 }
 
-func buildHealth(sp *spool.Spool, f *suricata.Follower, lastErr string, nw *neigh.Watcher, lw *leases.Watcher, ac *agent.AlertController) *protocol.AgentHealth {
+func buildHealth(sp *spool.Spool, f *suricata.Follower, lastErr string, nw *neigh.Watcher, lw *leases.Watcher, dt *dnstap.Receiver, ac *agent.AlertController) *protocol.AgentHealth {
 	h := &protocol.AgentHealth{
 		AgentVersion:   agentVersion,
 		SpoolBytes:     sp.TotalBytes(),
@@ -576,6 +629,9 @@ func buildHealth(sp *spool.Spool, f *suricata.Follower, lastErr string, nw *neig
 			LastError:  lErr,
 			EventsRead: lw.EventsRead(),
 		})
+	}
+	if dt != nil {
+		h.AdapterStatuses = append(h.AdapterStatuses, dt.Status())
 	}
 	return h
 }

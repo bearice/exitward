@@ -49,7 +49,7 @@ func TestAlertStatsInAgentHealthOnly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	h := buildHealth(sp, nil, "", nil, nil, ac)
+	h := buildHealth(sp, nil, "", nil, nil, nil, ac)
 	if h.DroppedAlerts != 1 || h.CoalescedAlerts != 1 {
 		t.Fatalf("health totals = dropped %d coalesced %d", h.DroppedAlerts, h.CoalescedAlerts)
 	}
@@ -66,7 +66,7 @@ func TestAlertStatsInAgentHealthOnly(t *testing.T) {
 
 	// Disabled controller adds nothing; omitempty keeps the health format unchanged.
 	off, _ := agent.NewAlertController(config.AlertControlConfig{})
-	raw, _ = json.Marshal(buildHealth(sp, nil, "", nil, nil, off))
+	raw, _ = json.Marshal(buildHealth(sp, nil, "", nil, nil, nil, off))
 	if strings.Contains(string(raw), "dropped_alerts") || strings.Contains(string(raw), "coalesced_alerts") {
 		t.Fatalf("disabled controller must not add fields: %s", raw)
 	}
@@ -117,7 +117,7 @@ func TestFullBatchOnHeartbeatPassesValidate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	health := buildHealth(sp, nil, "", nil, nil, ac)
+	health := buildHealth(sp, nil, "", nil, nil, nil, ac)
 	remaining, _, err := flushEventsToSpool(sp, staged, health, nil, nil)
 	if err != nil || len(remaining) != 0 {
 		t.Fatalf("flush: remaining=%d err=%v", len(remaining), err)

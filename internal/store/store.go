@@ -77,6 +77,18 @@ type Store interface {
 	// RecordSignalSuppressionHit atomically increments hit_count and advances last_hit_at.
 	RecordSignalSuppressionHit(ctx context.Context, id string, hitAt time.Time) error
 
+	// ---- External threat-intel decisions (read-only CrowdSec LAPI sync) ----
+
+	// ApplyExternalDecisionDelta atomically upserts decisions (stamped with
+	// generation), deletes deletedIDs, and — when fullSync is set — removes
+	// every decision of (sourceInstance, networkID) whose sync_generation is
+	// older than generation.
+	ApplyExternalDecisionDelta(ctx context.Context, sourceInstance, networkID string, upserts []ExternalDecisionRecord, deletedIDs []string, fullSync bool, generation int64, now time.Time) error
+	// MatchExternalDecisions returns active (expires_at > now) decisions for
+	// networkID matching targetIP exactly (scope ip), any CIDR containing
+	// targetIP (scope range), or targetDomain exactly (scope domain).
+	MatchExternalDecisions(ctx context.Context, networkID, targetIP, targetDomain string, now time.Time) ([]ExternalDecisionRecord, error)
+
 	UpsertBaseline(ctx context.Context, b BaselineRecord) (isNew bool, err error)
 	BaselineExists(ctx context.Context, networkID, hostID, targetType, target, l4Proto string, dstPort int) (bool, error)
 	CountNewBaselinesSince(ctx context.Context, networkID, hostID string, since time.Time) (int, error)

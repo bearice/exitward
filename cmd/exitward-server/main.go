@@ -14,6 +14,7 @@ import (
 	"syscall"
 	"time"
 
+	crowdseclapi "github.com/bearice/exitward/internal/adapters/crowdsec_lapi"
 	"github.com/bearice/exitward/internal/api"
 	"github.com/bearice/exitward/internal/authz"
 	"github.com/bearice/exitward/internal/config"
@@ -100,6 +101,27 @@ func main() {
 		defer csExport.Close()
 		cor.SetExporter(csExport)
 		logger.Info("crowdsec jsonl export enabled", "path", cfg.Export.CrowdSec.Path)
+	}
+
+	// Optional read-only CrowdSec LAPI decision sync (disabled by default).
+	// Isolated goroutine: LAPI outages never block ingest; decisions only
+	// raise ti_hit reviews and never write egress policy.
+	if cfg.CrowdSecLAPI.Enabled {
+		poller, err := crowdseclapi.New(cfg.CrowdSecLAPI, st)
+		if err != nil {
+			logger.Error("init crowdsec lapi poller failed", "err", err)
+			os.Exit(1)
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			poller.Run(ctx, func(err error) {
+				st := poller.Stats()
+				logger.Warn("crowdsec lapi poll failed", "err", err, "consecutive_errors", st.ConsecutiveErrors)
+			})
+		}()
+		logger.Info("crowdsec lapi decision sync enabled", "network_id", cfg.CrowdSecLAPI.NetworkID,
+			"source_instance", cfg.CrowdSecLAPI.SourceInstance, "poll_interval_sec", cfg.CrowdSecLAPI.PollIntervalSec)
 	}
 
 	dispatcher := notify.NewDispatcher(st, cfg.Notifications)
@@ -209,6 +231,7 @@ func main() {
 					"alerts", stats.AlertsDeleted,
 					"nonces", stats.NoncesDeleted,
 					"orphan_hosts", stats.OrphanHostsDeleted,
+					"external_decisions", stats.ExternalDecisionsDeleted,
 				)
 			}
 			// Signal caller to schedule a bounded catch-up pass if any table hit its per-run cap.
