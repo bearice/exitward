@@ -188,6 +188,10 @@ type PolicyTx interface {
 
 	GetReview(ctx context.Context, networkID, id string) (*ReviewItemRecord, error)
 	ResolveReview(ctx context.Context, networkID, id string, expectedVersion int64, expectedDigest, status, resolution, note, by string, at time.Time) error
+	// SelectActiveReviews returns up to f.Limit active reviews in f.NetworkID
+	// matching f (oldest first) plus the total number of matching active
+	// reviews. On PostgreSQL the returned rows are locked FOR UPDATE.
+	SelectActiveReviews(ctx context.Context, f ActiveReviewFilter) (items []ReviewItemRecord, total int, err error)
 
 	InsertAudit(ctx context.Context, a PolicyAuditRecord) error
 	LatestRevision(ctx context.Context, networkID string) (*PolicyRevisionRecord, error)

@@ -3,7 +3,9 @@ package postgres
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -569,4 +571,60 @@ func (s *Store) InsertAssessmentBound(ctx context.Context, a store.AssessmentRec
 		return false, err
 	}
 	return tag.RowsAffected() == 1, nil
+}
+
+func (p *policyTx) SelectActiveReviews(ctx context.Context, f store.ActiveReviewFilter) ([]store.ReviewItemRecord, int, error) {
+	where := []string{"network_id = $1", "status IN ('new', 'enriching', 'agent_triaged', 'needs_human')"}
+	args := []any{f.NetworkID}
+	add := func(cond string, v any) {
+		args = append(args, v)
+		where = append(where, fmt.Sprintf(cond, len(args)))
+	}
+	if len(f.IDs) > 0 {
+		add("id = ANY($%d)", f.IDs)
+	}
+	if f.HostID != "" {
+		add("host_id = $%d", f.HostID)
+	}
+	if f.TargetType != "" {
+		add("target_type = $%d", f.TargetType)
+	}
+	if f.MaxRisk != nil {
+		add("risk_score <= $%d", *f.MaxRisk)
+	}
+	if f.UpdatedBefore != nil {
+		add("updated_at < $%d", f.UpdatedBefore.UTC())
+	}
+	if f.TriggerReason != "" {
+		add("trigger_reasons_json ? $%d", f.TriggerReason)
+	}
+	cond := strings.Join(where, " AND ")
+	var total int
+	if err := p.tx.QueryRow(ctx, `SELECT COUNT(*) FROM review_items WHERE `+cond, args...).Scan(&total); err != nil {
+		return nil, 0, err
+	}
+	if f.Limit <= 0 {
+		return []store.ReviewItemRecord{}, total, nil
+	}
+	args = append(args, f.Limit)
+	rows, err := p.tx.Query(ctx, fmt.Sprintf(`
+		SELECT id, network_id, host_id, target_type, target, l4_proto, dst_port, trigger_reasons_json::text, status, risk_score, version, evidence_digest, evidence_json::text, occurrence_count, created_at, updated_at, resolved_at, resolved_by, resolution, resolution_note
+		FROM review_items WHERE %s ORDER BY updated_at ASC, id ASC LIMIT $%d FOR UPDATE`, cond, len(args)), args...)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+	out := make([]store.ReviewItemRecord, 0)
+	for rows.Next() {
+		var r store.ReviewItemRecord
+		var reasonsRaw string
+		if err := rows.Scan(&r.ID, &r.NetworkID, &r.HostID, &r.TargetType, &r.Target, &r.L4Proto, &r.DstPort,
+			&reasonsRaw, &r.Status, &r.RiskScore, &r.Version, &r.EvidenceDigest, &r.EvidenceJSON,
+			&r.OccurrenceCount, &r.CreatedAt, &r.UpdatedAt, &r.ResolvedAt, &r.ResolvedBy, &r.Resolution, &r.ResolutionNote); err != nil {
+			return nil, 0, err
+		}
+		r.TriggerReasons = store.UnmarshalStringSlice(reasonsRaw)
+		out = append(out, r)
+	}
+	return out, total, rows.Err()
 }

@@ -21,7 +21,7 @@ func TestBuildHealthReportsConntrackAdapter(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	h := buildHealth(sp, nil, "", nil, nil, cw, off)
+	h := buildHealth(sp, nil, "", nil, nil, nil, cw, off)
 	if len(h.AdapterStatuses) != 1 {
 		t.Fatalf("adapters: %+v", h.AdapterStatuses)
 	}
@@ -34,7 +34,7 @@ func TestBuildHealthReportsConntrackAdapter(t *testing.T) {
 		t.Fatalf("health json: %s", raw)
 	}
 	// Disabled conntrack adds no adapter entry.
-	if h := buildHealth(sp, nil, "", nil, nil, nil, off); len(h.AdapterStatuses) != 0 {
+	if h := buildHealth(sp, nil, "", nil, nil, nil, nil, off); len(h.AdapterStatuses) != 0 {
 		t.Fatalf("unexpected adapters: %+v", h.AdapterStatuses)
 	}
 }

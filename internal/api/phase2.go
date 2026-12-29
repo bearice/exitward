@@ -184,6 +184,7 @@ func (s *Server) handleWhoAmI(w http.ResponseWriter, r *http.Request) {
 			"policy_writes":       s.policy != nil,
 			"signal_suppressions": s.policy != nil,
 			"dynamic_triage":      s.policy != nil,
+			"bulk_review_dismiss": s.policy != nil,
 			"enrichment":          s.enricher != nil,
 			"llm_triage":          s.cfg.LLM.Enabled,
 		},
