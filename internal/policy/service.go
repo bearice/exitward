@@ -65,28 +65,32 @@ type PreviewResult struct {
 	// digest of the exact selected review tuples, to echo back as
 	// expected_selection_digest.
 	SelectionDigest string `json:"selection_digest,omitempty"`
+	// DeleteImpact is set for delete_host: the exact rows the deletion
+	// removes (disclosed before the operator confirms).
+	DeleteImpact *store.HostDeleteImpact `json:"delete_impact,omitempty"`
 }
 
 // Result is the committed outcome of a mutation (cached for idempotent replay).
 type Result struct {
-	NetworkID      string                `json:"network_id"`
-	Operation      string                `json:"operation"`
-	Replayed       bool                  `json:"replayed"`
-	PolicyChanged  bool                  `json:"policy_changed"`
-	StateVersion   int64                 `json:"state_version"`
-	Revision       int64                 `json:"revision"`
-	RevisionSHA256 string                `json:"revision_sha256,omitempty"`
-	RuleID         string                `json:"rule_id,omitempty"`
-	RevokedRuleIDs []string              `json:"revoked_rule_ids,omitempty"`
-	ReviewID       string                `json:"review_id,omitempty"`
-	ReviewStatus   string                `json:"review_status,omitempty"`
-	HostID         string                `json:"host_id,omitempty"`
-	Merge          *store.MergeHostStats `json:"merge,omitempty"`
-	MovedRules     int                   `json:"moved_rules,omitempty"`
-	AuditID        string                `json:"audit_id"`
-	Summary        string                `json:"summary"`
-	CommittedAt    time.Time             `json:"committed_at"`
-	Note           string                `json:"note"`
+	NetworkID      string                 `json:"network_id"`
+	Operation      string                 `json:"operation"`
+	Replayed       bool                   `json:"replayed"`
+	PolicyChanged  bool                   `json:"policy_changed"`
+	StateVersion   int64                  `json:"state_version"`
+	Revision       int64                  `json:"revision"`
+	RevisionSHA256 string                 `json:"revision_sha256,omitempty"`
+	RuleID         string                 `json:"rule_id,omitempty"`
+	RevokedRuleIDs []string               `json:"revoked_rule_ids,omitempty"`
+	ReviewID       string                 `json:"review_id,omitempty"`
+	ReviewStatus   string                 `json:"review_status,omitempty"`
+	HostID         string                 `json:"host_id,omitempty"`
+	Merge          *store.MergeHostStats  `json:"merge,omitempty"`
+	MovedRules     int                    `json:"moved_rules,omitempty"`
+	Delete         *store.DeleteHostStats `json:"delete,omitempty"`
+	AuditID        string                 `json:"audit_id"`
+	Summary        string                 `json:"summary"`
+	CommittedAt    time.Time              `json:"committed_at"`
+	Note           string                 `json:"note"`
 }
 
 // RequiredCapabilities returns the capability alternatives (any-of) for req.
@@ -101,7 +105,7 @@ func RequiredCapabilities(req Request) [][]authz.Capability {
 		return [][]authz.Capability{{authz.CapGrantTemp}, {authz.CapPolicyAdmin}}
 	case OpRevokeRule:
 		return [][]authz.Capability{{authz.CapPolicyAdmin}}
-	case OpSetHostMode, OpMergeHost, OpUpdateHost, OpCreateHost, OpSetHostBindings:
+	case OpSetHostMode, OpMergeHost, OpUpdateHost, OpCreateHost, OpSetHostBindings, OpDeleteHost:
 		return [][]authz.Capability{{authz.CapModeAdmin}}
 	case OpResolveReview:
 		action := ""
@@ -181,16 +185,25 @@ type plan struct {
 	// forceProtected always requires two-step confirmation for these hosts
 	// even when the policy diff leaves them unaffected.
 	forceProtected []string
-	review         *store.ReviewItemRecord
-	reviewTo       string
-	resultRule     string
-	probe          *probeTarget
-	hostScoped     string
-	auditAct       string
-	targetRef      string
-	oldValue       any
-	newValue       any
-	summary        string
+	// alwaysConfirm requires two-step confirmation regardless of the
+	// protected-host impact (destructive operations such as delete_host).
+	alwaysConfirm bool
+	// expectStateVersion, when set, must equal the locked state_version.
+	expectStateVersion *int64
+	deleteHost         string
+	deleteImpact       *store.HostDeleteImpact
+	// nullNewValue records the audit new_value as JSON null (deletions).
+	nullNewValue bool
+	review       *store.ReviewItemRecord
+	reviewTo     string
+	resultRule   string
+	probe        *probeTarget
+	hostScoped   string
+	auditAct     string
+	targetRef    string
+	oldValue     any
+	newValue     any
+	summary      string
 }
 
 func (s *Service) loadState(ctx context.Context, tx store.PolicyTx, networkID string, now time.Time) (state, error) {
@@ -380,6 +393,11 @@ func (s *Service) buildPlan(ctx context.Context, tx store.PolicyTx, p *authz.Pri
 
 	case OpSetHostBindings:
 		if err := planSetHostBindings(ctx, tx, req, pl); err != nil {
+			return nil, err
+		}
+
+	case OpDeleteHost:
+		if err := planDeleteHost(ctx, tx, req, pl, now); err != nil {
 			return nil, err
 		}
 
@@ -574,6 +592,9 @@ func (s *Service) parseToken(tok string) (*confirmClaims, error) {
 }
 
 func (s *Service) previewFromPlan(p *authz.Principal, req Request, pl *plan, sv int64, now time.Time) (*PreviewResult, error) {
+	if pl.expectStateVersion != nil && *pl.expectStateVersion != sv {
+		return nil, fmt.Errorf("%w: expected state_version %d, current %d", store.ErrStateConflict, *pl.expectStateVersion, sv)
+	}
 	bd, err := buildContent(pl.before.hosts, pl.before.rules, now).ContentDigest()
 	if err != nil {
 		return nil, err
@@ -600,6 +621,7 @@ func (s *Service) previewFromPlan(p *authz.Principal, req Request, pl *plan, sv 
 		Summary:         pl.summary,
 		Note:            DesiredOnlyNote,
 		MovedRules:      pl.movedRules,
+		DeleteImpact:    pl.deleteImpact,
 	}
 	if pr.AffectedHosts == nil {
 		pr.AffectedHosts = []HostImpact{}
@@ -607,7 +629,7 @@ func (s *Service) previewFromPlan(p *authz.Principal, req Request, pl *plan, sv 
 	if pr.ProtectedHosts == nil {
 		pr.ProtectedHosts = []string{}
 	}
-	if len(imp.protectedHosts) > 0 {
+	if len(imp.protectedHosts) > 0 || pl.alwaysConfirm {
 		pr.RequiresConfirmation = true
 		nb := make([]byte, 16)
 		_, _ = rand.Read(nb)
@@ -765,6 +787,16 @@ func (s *Service) Apply(ctx context.Context, p *authz.Principal, req Request) (*
 			res.HostID, res.Merge = m.TargetHostID, &stats
 			pl.newValue = map[string]any{"target_host_id": m.TargetHostID, "source_host_id": m.SourceHostID, "stats": stats}
 		}
+		if id := pl.deleteHost; id != "" {
+			stats, err := tx.DeleteHost(ctx, req.NetworkID, id)
+			if err != nil {
+				return err
+			}
+			res.HostID, res.Delete = id, &stats
+			if old, ok := pl.oldValue.(map[string]any); ok {
+				old["deleted"] = stats
+			}
+		}
 
 		rev, err := s.publishIfChanged(ctx, tx, req.NetworkID, sv, pv.PolicyChanged, pl.after, now)
 		if err != nil {
@@ -782,6 +814,9 @@ func (s *Service) Apply(ctx context.Context, p *authz.Principal, req Request) (*
 		auditID := store.NewID()
 		oldJSON, _ := json.Marshal(nz(pl.oldValue))
 		newJSON, _ := json.Marshal(nz(pl.newValue))
+		if pl.nullNewValue {
+			newJSON = []byte("null")
+		}
 		if err := tx.InsertAudit(ctx, store.PolicyAuditRecord{
 			ID: auditID, NetworkID: req.NetworkID, Revision: res.Revision, ActorType: actorType(p), ActorID: principalRef(p),
 			TokenID: p.TokenID, RequestID: req.RequestID, IdempotencyKey: req.IdempotencyKey, Action: pl.auditAct,

@@ -31,6 +31,7 @@ func (s *Server) registerPhase2(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/hosts/{network_id}/{host_id}/profile", s.handleUpdateHost)
 	mux.HandleFunc("POST /api/v1/hosts", s.handleCreateHost)
 	mux.HandleFunc("PUT /api/v1/hosts/{network_id}/{host_id}/bindings", s.handleSetHostBindings)
+	mux.HandleFunc("DELETE /api/v1/hosts/{network_id}/{host_id}", s.handleDeleteHost)
 	mux.HandleFunc("PUT /api/v1/hosts/{network_id}/{host_id}/context", s.handlePutHostContext)
 }
 
@@ -78,8 +79,15 @@ func decodeBody(w http.ResponseWriter, r *http.Request, dst any) bool {
 		writeError(w, http.StatusRequestEntityTooLarge, "request body too large")
 		return false
 	}
-	if len(strings.TrimSpace(string(b))) == 0 {
+	trimmed := strings.TrimSpace(string(b))
+	if len(trimmed) == 0 {
 		b = []byte("{}")
+	} else if trimmed[0] != '{' {
+		// Every write body is one JSON object: a top-level null, array,
+		// string, number or boolean would otherwise decode as "no fields"
+		// (null) or fail with a confusing type error.
+		writeError(w, http.StatusBadRequest, "invalid json body: the request body must be a JSON object")
+		return false
 	}
 	dec := json.NewDecoder(strings.NewReader(string(b)))
 	dec.DisallowUnknownFields()
@@ -137,7 +145,7 @@ func writePolicyError(w http.ResponseWriter, err error) {
 	case errors.Is(err, store.ErrIdempotencyConflict), errors.Is(err, store.ErrStaleReview), errors.Is(err, store.ErrStateConflict),
 		errors.Is(err, policy.ErrConfirmationInvalid), errors.Is(err, store.ErrNonceReused), errors.Is(err, policy.ErrDenyShadow),
 		errors.Is(err, policy.ErrHostChanged), errors.Is(err, policy.ErrSelectionChanged),
-		errors.Is(err, store.ErrBindingConflict), errors.Is(err, store.ErrHostExists):
+		errors.Is(err, store.ErrBindingConflict), errors.Is(err, store.ErrHostExists), errors.Is(err, policy.ErrHostInUse):
 		writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error(), "code": errCode(err)})
 	default:
 		writeError(w, http.StatusInternalServerError, err.Error())
@@ -168,6 +176,8 @@ func errCode(err error) string {
 		return "binding_conflict"
 	case errors.Is(err, store.ErrHostExists):
 		return "host_exists"
+	case errors.Is(err, policy.ErrHostInUse):
+		return "host_in_use"
 	case errors.Is(err, authz.ErrForbidden):
 		return "forbidden"
 	}
@@ -608,6 +618,36 @@ func (s *Server) handleSetHostBindings(w http.ResponseWriter, r *http.Request) {
 		NetworkID: r.PathValue("network_id"),
 		Bindings: &policy.HostBindingsSpec{HostID: r.PathValue("host_id"), IPs: body.IPs, MACs: body.MACs, CIDRs: body.CIDRs,
 			ExpectedUpdatedAt: body.ExpectedUpdatedAt},
+	}
+	body.writeMeta.apply(r, &req)
+	s.applyAndRespond(w, r, p, req, http.StatusOK)
+}
+
+type hostDeleteBody struct {
+	ExpectedUpdatedAt    *time.Time `json:"expected_updated_at,omitempty"`
+	ExpectedStateVersion *int64     `json:"expected_state_version,omitempty"`
+	writeMeta
+}
+
+// handleDeleteHost permanently deletes a host and every row it owns
+// (mode_admin). The body is optional (an empty first call returns the 428
+// confirmation preview with exact impact counts); a non-empty body must be
+// exactly one JSON object. Active host-scoped rules / suppressions /
+// exemptions refuse the deletion with 409.
+func (s *Server) handleDeleteHost(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.authenticate(w, r)
+	if !ok || !s.requirePolicy(w) || !s.checkWriteOrigin(w, r) {
+		return
+	}
+	var body hostDeleteBody
+	if !decodeBody(w, r, &body) {
+		return
+	}
+	req := policy.Request{
+		Operation: policy.OpDeleteHost,
+		NetworkID: r.PathValue("network_id"),
+		Delete: &policy.HostDeleteSpec{HostID: r.PathValue("host_id"), ExpectedUpdatedAt: body.ExpectedUpdatedAt,
+			ExpectedStateVersion: body.ExpectedStateVersion},
 	}
 	body.writeMeta.apply(r, &req)
 	s.applyAndRespond(w, r, p, req, http.StatusOK)

@@ -465,3 +465,20 @@ func runConsoleE2E(t *testing.T, st store.Store) {
 		}
 	}
 }
+
+// TestConsoleHostDeleteUI runs the headless Delete Host Console regression
+// (impact preview, typed confirmation, DELETE with token, 409 handling) and
+// the review-drawer blank l4_proto round-trip (Issue #15).
+func TestConsoleHostDeleteUI(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not installed; skipping console delete-host test")
+	}
+	out, err := exec.Command(node, filepath.Join("web", "host_delete_ui_test.mjs")).CombinedOutput()
+	if err != nil {
+		t.Fatalf("node internal/web/host_delete_ui_test.mjs: %v\n%s", err, out)
+	}
+	if !strings.Contains(string(out), "host delete ui: ok") {
+		t.Fatalf("unexpected delete-host UI test output: %s", out)
+	}
+}

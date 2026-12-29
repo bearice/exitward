@@ -357,12 +357,18 @@ func (s *Store) BindHostAddress(ctx context.Context, b store.AddressBinding) err
 	if b.HostID, err = lockWriteHost(ctx, tx, b.NetworkID, b.HostID); err != nil {
 		return err
 	}
-	var sameID string
+	var sameID, sameSource, sameMAC string
+	var sameFrom time.Time
 	err = tx.QueryRow(ctx, `
-		SELECT id FROM host_address_bindings
+		SELECT id, valid_from, source, COALESCE(mac, '') FROM host_address_bindings
 		WHERE network_id = $1 AND ip = $2 AND host_id = $3 AND valid_to IS NULL`,
-		b.NetworkID, b.IP, b.HostID).Scan(&sameID)
+		b.NetworkID, b.IP, b.HostID).Scan(&sameID, &sameFrom, &sameSource, &sameMAC)
 	if err == nil && b.ValidTo == nil {
+		if store.CanExtendOpenBackward(b, sameSource, sameMAC, sameFrom) {
+			if err := pgExtendOpenBinding(ctx, tx, b, sameID, sameFrom); err != nil {
+				return err
+			}
+		}
 		return tx.Commit(ctx)
 	}
 
@@ -450,6 +456,45 @@ func (s *Store) BindHostAddress(ctx context.Context, b store.AddressBinding) err
 		return err
 	}
 	return tx.Commit(ctx)
+}
+
+// pgExtendOpenBinding mirrors sqlite extendOpenBindingTx (under the
+// per-address advisory lock held by BindHostAddress).
+func pgExtendOpenBinding(ctx context.Context, tx pgx.Tx, b store.AddressBinding, sameID string, sameFrom time.Time) error {
+	newFrom := b.ValidFrom.UTC()
+	provisional := ""
+	if b.SupersedeProvisional {
+		provisional = ` AND host_id NOT LIKE 'unknown-%'`
+	}
+	var blocking int
+	if err := tx.QueryRow(ctx, `
+		SELECT COUNT(*) FROM host_address_bindings
+		WHERE network_id = $1 AND ip = $2 AND id <> $3
+		  AND valid_from < $4 AND (valid_to IS NULL OR valid_to > $5)`+provisional,
+		b.NetworkID, b.IP, sameID, sameFrom, newFrom).Scan(&blocking); err != nil {
+		return err
+	}
+	if blocking > 0 {
+		return nil
+	}
+	if b.SupersedeProvisional {
+		if _, err := tx.Exec(ctx, `
+			DELETE FROM host_address_bindings
+			WHERE network_id = $1 AND ip = $2 AND id <> $3 AND host_id LIKE 'unknown-%'
+			  AND valid_from >= $4 AND valid_from < $5`,
+			b.NetworkID, b.IP, sameID, newFrom, sameFrom); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `
+			UPDATE host_address_bindings SET valid_to = $4
+			WHERE network_id = $1 AND ip = $2 AND id <> $3 AND host_id LIKE 'unknown-%'
+			  AND valid_from < $4 AND valid_to IS NOT NULL AND valid_to > $4`,
+			b.NetworkID, b.IP, sameID, newFrom); err != nil {
+			return err
+		}
+	}
+	_, err := tx.Exec(ctx, `UPDATE host_address_bindings SET valid_from = $1 WHERE id = $2`, newFrom, sameID)
+	return err
 }
 
 func (s *Store) ResolveHostAt(ctx context.Context, networkID, ip string, at time.Time) (*store.HostRecord, error) {

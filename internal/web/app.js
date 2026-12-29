@@ -740,6 +740,64 @@
           h('button', { class: 'btn btn-primary', onclick: () => done(true) }, 'Merge')));
     });
   }
+  // delete_host disclosure: exact impact counts + typed confirmation of the id.
+  const DELETE_IMPACT_ROWS = [
+    ['total_bindings', 'Address bindings'], ['open_bindings', '…of which open'], ['mac_aliases', 'MAC aliases'],
+    ['cidr_bindings', 'CIDR bindings'], ['baselines', 'Baselines'], ['total_reviews', 'Reviews'], ['open_reviews', '…of which open'],
+    ['flows', 'Flows'], ['dns_observations', 'DNS observations'], ['external_signals', 'External signals'], ['merge_tombstones', 'Merge tombstones'],
+  ];
+  function confirmDeleteHost(pv, host) {
+    return new Promise(resolve => {
+      const done = v => { closeModal(); resolve(v); };
+      state.modalDone = done;
+      const im = pv.delete_impact || {};
+      const typed = h('input', { type: 'text', placeholder: host.id, 'aria-label': 'Type the host id to confirm' });
+      const go = h('button', { class: 'btn btn-danger', disabled: true, onclick: () => done(true) }, 'Delete host permanently');
+      typed.addEventListener('input', () => { go.disabled = typed.value.trim() !== host.id; });
+      openModal(
+        h('h3', null, `Delete host ${host.id}?`),
+        h('div', { class: 'warn' }, 'This permanently deletes the host and every row it owns. It cannot be undone.'),
+        host.protected ? h('div', { class: 'warn' }, 'This host is protected.') : null,
+        h('div', { class: 'impact delete-impact' }, DELETE_IMPACT_ROWS.map(([k, label]) =>
+          h('div', { class: 'impact-row', dataset: { k } }, h('b', null, fmtNum(im[k] || 0)), ' ' + label))),
+        h('div', { class: 'muted small' }, `State version ${pv.state_version}. The confirmation is single-use and expires ${pv.confirmation_expires_at ? fmtRel(pv.confirmation_expires_at) : 'soon'}. A host still listed in server.yaml static_hosts is re-seeded on the next server start; a device that is still active reappears as a new observed host.`),
+        h('label', { class: 'field' }, h('span', null, `Type ${host.id} to confirm`), typed),
+        h('div', { class: 'actions' }, h('button', { class: 'btn', onclick: () => done(false) }, 'Cancel'), go));
+    });
+  }
+  // Delete Host: preview exact impact (409 when active host-scoped rules /
+  // suppressions / exemptions remain), typed confirmation, then DELETE with
+  // the single-use token and refresh Inventory.
+  async function deleteHostFlow(netId, hostId, ctrl) {
+    const cur = await freshHost(netId, hostId, ctrl);
+    if (!cur) return null;
+    const reason = 'console host delete';
+    const spec = { host_id: cur.id, expected_updated_at: cur.updated_at };
+    const conflictHint = err => err.code === 'host_in_use' ? ' — revoke or disable them first'
+      : err.code === 'stale_host' || err.code === 'state_conflict' || err.code === 'confirmation_invalid' ? ' — reload and retry' : '';
+    let pv;
+    try {
+      pv = await apiWrite('POST', '/api/v1/policies/preview', { operation: 'delete_host', network_id: netId, delete: spec, reason });
+    } catch (err) {
+      if (err instanceof AuthError) { logout(err.message); return null; }
+      toast(err.message + conflictHint(err), true);
+      return null;
+    }
+    if (ctrl.signal.aborted || !(await confirmDeleteHost(pv, cur))) return null;
+    try {
+      const res = await apiWrite('DELETE', hostPath(netId, cur.id),
+        { expected_updated_at: cur.updated_at, reason, confirmation_token: pv.confirmation_token }, newKey());
+      toast(res && res.summary ? `Host deleted: ${res.summary}` : 'Host deleted');
+      refreshMeta();
+      closeDrawer();
+      render({ silent: true });
+      return res;
+    } catch (err) {
+      if (err instanceof AuthError) { logout(err.message); return null; }
+      toast(err.message + conflictHint(err), true);
+      return null;
+    }
+  }
   // Bindings are edited as whitespace / comma separated lists.
   const splitList = v => String(v || '').split(/[\s,]+/).map(x => x.trim()).filter(Boolean);
   const sameList = (a, b) => a.length === b.length && a.every((x, i) => x === b[i]);
@@ -792,7 +850,8 @@
       const res = await policyWrite('PUT', base + '/bindings', body, { success: 'Bindings updated' });
       if (res) { render({ silent: true }); closeDrawer(); }
     } }, 'Manage bindings…');
-    if (!isObservedHost(host.id)) return section('Inventory', h('div', { class: 'action-bar' }, rename, bindings));
+    const del = h('button', { class: 'btn btn-sm btn-danger', onclick: () => deleteHostFlow(netId, host.id, ctrl) }, 'Delete host…');
+    if (!isObservedHost(host.id)) return section('Inventory', h('div', { class: 'action-bar' }, rename, bindings, del));
     const merge = h('button', { class: 'btn btn-sm', onclick: async () => {
       const cur = await freshHost(netId, host.id, ctrl);
       if (!cur) return;
@@ -826,7 +885,7 @@
       const res = await policyWrite('POST', base + '/merge', v, { success: 'Host merged' });
       if (res) { refreshMeta(); render({ silent: true }); closeDrawer(); }
     } }, 'Merge into…');
-    return section('Inventory', h('div', { class: 'action-bar' }, rename, bindings, merge));
+    return section('Inventory', h('div', { class: 'action-bar' }, rename, bindings, merge, del));
   }
 
   // New Host: create a DB-managed host (optionally CIDR-mapped, e.g. a pod network).
@@ -2411,6 +2470,7 @@
   if (globalThis.__exitwardConsoleTest && typeof globalThis.__exitwardConsoleTest === 'object') {
     Object.assign(globalThis.__exitwardConsoleTest, {
       hostContextModal, hostContextView, viewReviews, viewHosts, reviewBaseQuery, groupDrillQuery, groupFilterParams, bulkFilterRequest, state, onNetworkChange,
+      setParams, buildHash, showReview, closeDrawer, hostInventoryControl, deleteHostFlow, confirmDeleteHost,
     });
   }
 

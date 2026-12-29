@@ -541,12 +541,15 @@ func bindAddressTx(ctx context.Context, tx *sql.Tx, b store.AddressBinding) erro
 		newTo = store.FormatTime(*b.ValidTo)
 	}
 
-	var sameID string
+	var sameID, sameFrom, sameSource, sameMAC string
 	err = tx.QueryRowContext(ctx, `
-		SELECT id FROM host_address_bindings
+		SELECT id, valid_from, source, COALESCE(mac, '') FROM host_address_bindings
 		WHERE network_id = ? AND ip = ? AND host_id = ? AND valid_to IS NULL`,
-		b.NetworkID, b.IP, b.HostID).Scan(&sameID)
+		b.NetworkID, b.IP, b.HostID).Scan(&sameID, &sameFrom, &sameSource, &sameMAC)
 	if err == nil && b.ValidTo == nil {
+		if store.CanExtendOpenBackward(b, sameSource, sameMAC, store.ParseTime(sameFrom)) {
+			return extendOpenBindingTx(ctx, tx, b, sameID, sameFrom, newFrom)
+		}
 		return nil
 	}
 
@@ -632,6 +635,47 @@ func bindAddressTx(ctx context.Context, tx *sql.Tx, b store.AddressBinding) erro
 		INSERT INTO host_address_bindings (id, network_id, ip, host_id, mac, source, valid_from, valid_to)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
 		b.ID, b.NetworkID, b.IP, b.HostID, b.MAC, b.Source, newFrom, newTo)
+	return err
+}
+
+// extendOpenBindingTx moves the owner's open binding (sameID, starting at
+// sameFrom) back to newFrom when no other non-provisional binding of the IP
+// overlaps [newFrom, sameFrom); otherwise it is a no-op. Provisional
+// unknown-* bindings in the gap are dropped / truncated when
+// SupersedeProvisional is set (else they block the extension too).
+func extendOpenBindingTx(ctx context.Context, tx *sql.Tx, b store.AddressBinding, sameID, sameFrom, newFrom string) error {
+	provisional := ""
+	if b.SupersedeProvisional {
+		provisional = ` AND host_id NOT LIKE 'unknown-%'`
+	}
+	var blocking int
+	if err := tx.QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM host_address_bindings
+		WHERE network_id = ? AND ip = ? AND id <> ?
+		  AND valid_from < ? AND (valid_to IS NULL OR valid_to > ?)`+provisional,
+		b.NetworkID, b.IP, sameID, sameFrom, newFrom).Scan(&blocking); err != nil {
+		return err
+	}
+	if blocking > 0 {
+		return nil
+	}
+	if b.SupersedeProvisional {
+		if _, err := tx.ExecContext(ctx, `
+			DELETE FROM host_address_bindings
+			WHERE network_id = ? AND ip = ? AND id <> ? AND host_id LIKE 'unknown-%'
+			  AND valid_from >= ? AND valid_from < ?`,
+			b.NetworkID, b.IP, sameID, newFrom, sameFrom); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE host_address_bindings SET valid_to = ?
+			WHERE network_id = ? AND ip = ? AND id <> ? AND host_id LIKE 'unknown-%'
+			  AND valid_from < ? AND valid_to IS NOT NULL AND valid_to > ?`,
+			newFrom, b.NetworkID, b.IP, sameID, newFrom, newFrom); err != nil {
+			return err
+		}
+	}
+	_, err := tx.ExecContext(ctx, `UPDATE host_address_bindings SET valid_from = ? WHERE id = ?`, newFrom, sameID)
 	return err
 }
 

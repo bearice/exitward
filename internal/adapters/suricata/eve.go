@@ -55,6 +55,7 @@ type Follower struct {
 	headSig []byte
 
 	cursor       Cursor
+	ether        *etherBinder
 	parseErrors  int64
 	captureDrops int64
 	eventsRead   int64
@@ -83,12 +84,17 @@ func NewFollower(path, sensorInstanceID, sensorRunID, capturePoint string, local
 	}, nil
 }
 
-func (f *Follower) SetStartAtEnd(v bool)  { f.startAtEnd = v }
-func (f *Follower) Cursor() Cursor        { return f.cursor }
-func (f *Follower) CommitCursor(c Cursor) { f.cursor = c }
-func (f *Follower) ParseErrors() int64    { return f.parseErrors }
-func (f *Follower) CaptureDrops() int64   { return f.captureDrops }
-func (f *Follower) EventsRead() int64     { return f.eventsRead }
+func (f *Follower) SetStartAtEnd(v bool) { f.startAtEnd = v }
+func (f *Follower) Cursor() Cursor       { return f.cursor }
+func (f *Follower) CommitCursor(c Cursor) {
+	f.cursor = c
+	if f.ether != nil {
+		f.ether.commit(c)
+	}
+}
+func (f *Follower) ParseErrors() int64  { return f.parseErrors }
+func (f *Follower) CaptureDrops() int64 { return f.captureDrops }
+func (f *Follower) EventsRead() int64   { return f.eventsRead }
 
 // Close releases any retained EVE file descriptor.
 func (f *Follower) Close() error {
@@ -153,6 +159,14 @@ func (f *Follower) ReadBatchLimited(start Cursor, lim ReadLimits) (BatchResult, 
 	}
 	if maxBatchBytes <= 0 {
 		maxBatchBytes = 2 << 20
+	}
+
+	// Ethernet MAC bindings staged by earlier (still uncommitted) reads stay
+	// valid only for lines before start; a read from the committed cursor
+	// (a retry) or from an earlier offset re-emits them.
+	var overlay map[etherKey]time.Time
+	if f.ether != nil {
+		overlay = f.ether.beginRead(start, start == f.cursor)
 	}
 
 	// Allow at most one switch to a rotated file per call.
@@ -249,7 +263,7 @@ func (f *Follower) ReadBatchLimited(start Cursor, lim ReadLimits) (BatchResult, 
 			if len(trimmed) == 0 {
 				continue
 			}
-			ev, ok, perr := ParseEveLine(trimmed, f.sensorInstanceID, f.sensorRunID, f.capturePoint, f.localPrefixes)
+			ev, ok, raw, perr := parseEveRecord(trimmed, f.sensorInstanceID, f.sensorRunID, f.capturePoint, f.localPrefixes)
 			if perr != nil {
 				f.parseErrors++
 				continue
@@ -257,9 +271,45 @@ func (f *Follower) ReadBatchLimited(start Cursor, lim ReadLimits) (BatchResult, 
 			if !ok {
 				continue
 			}
+			// Optional synthetic L2 binding, emitted immediately before its
+			// triggering event. The [binding, event] pair is budgeted
+			// atomically: neither is split across batches.
+			var bind *protocol.TelemetryEvent
+			var bindKey etherKey
+			if f.ether != nil {
+				if b, k, found := f.ether.bindingFor(raw, &ev, overlay); found {
+					bind, bindKey = &b, k
+				}
+			}
+			pairEvents := 1
+			if bind != nil {
+				pairEvents = 2
+				if len(events)+pairEvents > maxEvents && (len(events) > 0 || (!lim.AllowOversizeFirst && lim.EventSize != nil)) {
+					// The pair does not fit the event budget: leave the
+					// line unconsumed (an empty batch with
+					// AllowOversizeFirst always takes it, so a tiny
+					// MaxEvents can never wedge the follower).
+					cur.Offset -= int64(len(line))
+					hitLimit = true
+					refused = true
+					break
+				}
+			}
 			if lim.EventSize != nil {
+				var pairSize int64
+				charged := false
 				if size, encOK := lim.EventSize(&ev); encOK {
-					if encBytes+size > maxBatchBytes && (len(events) > 0 || !lim.AllowOversizeFirst) {
+					pairSize += size
+					charged = true
+				}
+				if bind != nil {
+					if size, encOK := lim.EventSize(bind); encOK {
+						pairSize += size
+						charged = true
+					}
+				}
+				if charged {
+					if encBytes+pairSize > maxBatchBytes && (len(events) > 0 || !lim.AllowOversizeFirst) {
 						// Does not fit: leave the line unconsumed for the
 						// next batch instead of overshooting the budget.
 						cur.Offset -= int64(len(line))
@@ -267,12 +317,17 @@ func (f *Follower) ReadBatchLimited(start Cursor, lim ReadLimits) (BatchResult, 
 						refused = true
 						break
 					}
-					encBytes += size
+					encBytes += pairSize
 				}
 			}
 			f.eventsRead++
 			if ev.Kind == protocol.EventKindSensorStats && ev.Stats != nil {
 				f.captureDrops = ev.Stats.CaptureDrops
+			}
+			if bind != nil {
+				events = append(events, *bind)
+				approxBytes += etherBindingApproxBytes
+				f.ether.stage(bindKey, bind.ObservedAt, cur, overlay)
 			}
 			events = append(events, ev)
 			approxBytes += int64(len(trimmed)) + 128
@@ -397,6 +452,17 @@ type rawEveRecord struct {
 	Flow      *rawEveFlow  `json:"flow"`
 	Alert     *rawEveAlert `json:"alert"`
 	Stats     *rawEveStats `json:"stats"`
+	Ether     *rawEveEther `json:"ether"`
+}
+
+// rawEveEther is Suricata's `eve-log.ethernet: true` L2 header object:
+// packet-derived records carry src_mac/dest_mac, flow records carry the
+// src_macs/dest_macs seen over the flow's lifetime.
+type rawEveEther struct {
+	SrcMAC   string   `json:"src_mac"`
+	DestMAC  string   `json:"dest_mac"`
+	SrcMACs  []string `json:"src_macs"`
+	DestMACs []string `json:"dest_macs"`
 }
 
 type rawEveDNS struct {
@@ -469,12 +535,28 @@ type rawEveStats struct {
 // ParseEveLine parses one Suricata EVE JSON line (including Suricata 8 DNS v2 & v3)
 // into a normalized TelemetryEvent.
 func ParseEveLine(line []byte, sensorInstanceID, sensorRunID, capturePoint string, localPrefixes []netip.Prefix) (protocol.TelemetryEvent, bool, error) {
+	ev, ok, _, err := parseEveRecord(line, sensorInstanceID, sensorRunID, capturePoint, localPrefixes)
+	return ev, ok, err
+}
+
+// parseEveRecord is ParseEveLine that also returns the decoded raw record
+// (for the optional ethernet MAC binding).
+func parseEveRecord(line []byte, sensorInstanceID, sensorRunID, capturePoint string, localPrefixes []netip.Prefix) (protocol.TelemetryEvent, bool, *rawEveRecord, error) {
 	dec := json.NewDecoder(bytes.NewReader(line))
 	dec.UseNumber()
 	var raw rawEveRecord
 	if err := dec.Decode(&raw); err != nil {
-		return protocol.TelemetryEvent{}, false, err
+		return protocol.TelemetryEvent{}, false, nil, err
 	}
+	ev, ok := buildEveEvent(line, &raw, sensorInstanceID, sensorRunID, capturePoint, localPrefixes)
+	if !ok {
+		return protocol.TelemetryEvent{}, false, nil, nil
+	}
+	return ev, true, &raw, nil
+}
+
+func buildEveEvent(line []byte, rawp *rawEveRecord, sensorInstanceID, sensorRunID, capturePoint string, localPrefixes []netip.Prefix) (protocol.TelemetryEvent, bool) {
+	raw := *rawp
 
 	ts := parseSuricataTime(raw.Timestamp)
 	if ts.IsZero() {
@@ -501,11 +583,11 @@ func ParseEveLine(line []byte, sensorInstanceID, sensorRunID, capturePoint strin
 	case "dns":
 		// Suricata DNS v2 uses type="answer"; Suricata 8 DNS v3 uses type="response".
 		if raw.DNS == nil || (raw.DNS.Type != "answer" && raw.DNS.Type != "response") {
-			return protocol.TelemetryEvent{}, false, nil
+			return protocol.TelemetryEvent{}, false
 		}
 		clientIP, resolverIP := pickClientAndResolver(raw.SrcIP, raw.SrcPort, raw.DestIP, raw.DestPort, localPrefixes)
 		if clientIP == "" {
-			return protocol.TelemetryEvent{}, false, nil
+			return protocol.TelemetryEvent{}, false
 		}
 		// Extract question name from v2 top-level rrname, v3 queries[0].rrname, or first answer owner.
 		rawQName := strings.TrimSpace(raw.DNS.RRName)
@@ -521,7 +603,7 @@ func ParseEveLine(line []byte, sensorInstanceID, sensorRunID, capturePoint strin
 		}
 		qname, err := domain.Normalize(rawQName)
 		if err != nil {
-			return protocol.TelemetryEvent{}, false, nil
+			return protocol.TelemetryEvent{}, false
 		}
 
 		var answers []protocol.DNSRR
@@ -584,15 +666,15 @@ func ParseEveLine(line []byte, sensorInstanceID, sensorRunID, capturePoint strin
 			Answers:    answers,
 			CNAMEChain: cnames,
 		}
-		return base, true, nil
+		return base, true
 
 	case "tls":
 		if raw.TLS == nil {
-			return protocol.TelemetryEvent{}, false, nil
+			return protocol.TelemetryEvent{}, false
 		}
 		src, dst, ok := outboundEndpoints(raw.SrcIP, raw.DestIP, localPrefixes)
 		if !ok {
-			return protocol.TelemetryEvent{}, false, nil
+			return protocol.TelemetryEvent{}, false
 		}
 		hasSNI := strings.TrimSpace(raw.TLS.SNI) != ""
 		base.Kind = protocol.EventKindL7Observation
@@ -608,15 +690,15 @@ func ParseEveLine(line []byte, sensorInstanceID, sensorRunID, capturePoint strin
 			JA4:        raw.TLS.JA4,
 			HasSNI:     &hasSNI,
 		}
-		return base, true, nil
+		return base, true
 
 	case "quic":
 		if raw.QUIC == nil {
-			return protocol.TelemetryEvent{}, false, nil
+			return protocol.TelemetryEvent{}, false
 		}
 		src, dst, ok := outboundEndpoints(raw.SrcIP, raw.DestIP, localPrefixes)
 		if !ok {
-			return protocol.TelemetryEvent{}, false, nil
+			return protocol.TelemetryEvent{}, false
 		}
 		hasSNI := strings.TrimSpace(raw.QUIC.SNI) != ""
 		base.Kind = protocol.EventKindL7Observation
@@ -632,15 +714,15 @@ func ParseEveLine(line []byte, sensorInstanceID, sensorRunID, capturePoint strin
 			JA4:        raw.QUIC.JA4,
 			HasSNI:     &hasSNI,
 		}
-		return base, true, nil
+		return base, true
 
 	case "http":
 		if raw.HTTP == nil {
-			return protocol.TelemetryEvent{}, false, nil
+			return protocol.TelemetryEvent{}, false
 		}
 		src, dst, ok := outboundEndpoints(raw.SrcIP, raw.DestIP, localPrefixes)
 		if !ok {
-			return protocol.TelemetryEvent{}, false, nil
+			return protocol.TelemetryEvent{}, false
 		}
 		base.Kind = protocol.EventKindL7Observation
 		base.L7 = &protocol.L7Observation{
@@ -655,15 +737,15 @@ func ParseEveLine(line []byte, sensorInstanceID, sensorRunID, capturePoint strin
 			HTTPStatus: raw.HTTP.Status,
 			TxID:       raw.TxID,
 		}
-		return base, true, nil
+		return base, true
 
 	case "flow":
 		if raw.Flow == nil {
-			return protocol.TelemetryEvent{}, false, nil
+			return protocol.TelemetryEvent{}, false
 		}
 		src, dst, ok := outboundEndpoints(raw.SrcIP, raw.DestIP, localPrefixes)
 		if !ok {
-			return protocol.TelemetryEvent{}, false, nil
+			return protocol.TelemetryEvent{}, false
 		}
 		startAt := parseSuricataTime(raw.Flow.Start)
 		if startAt.IsZero() {
@@ -696,23 +778,23 @@ func ParseEveLine(line []byte, sensorInstanceID, sensorRunID, capturePoint strin
 			EndedAt:     endAt,
 			State:       state,
 		}
-		return base, true, nil
+		return base, true
 
 	case "alert":
 		if raw.Alert == nil {
-			return protocol.TelemetryEvent{}, false, nil
+			return protocol.TelemetryEvent{}, false
 		}
 		srcAddr, srcOK := domain.CanonicalIP(raw.SrcIP)
 		dstAddr, dstOK := domain.CanonicalIP(raw.DestIP)
 		if !srcOK || !dstOK {
-			return protocol.TelemetryEvent{}, false, nil
+			return protocol.TelemetryEvent{}, false
 		}
 		// Only emit egress/external alerts: skip purely internal east-west traffic
 		// and non-public/multicast/link-local targets.
 		srcLocal := len(localPrefixes) > 0 && domain.InAnyPrefix(srcAddr, localPrefixes)
 		dstLocal := len(localPrefixes) > 0 && domain.InAnyPrefix(dstAddr, localPrefixes)
 		if len(localPrefixes) > 0 && srcLocal && dstLocal {
-			return protocol.TelemetryEvent{}, false, nil
+			return protocol.TelemetryEvent{}, false
 		}
 		indicatorAddr := dstAddr
 		if len(localPrefixes) > 0 {
@@ -723,7 +805,7 @@ func ParseEveLine(line []byte, sensorInstanceID, sensorRunID, capturePoint strin
 			indicatorAddr = srcAddr
 		}
 		if !domain.IsPublicIP(indicatorAddr) {
-			return protocol.TelemetryEvent{}, false, nil
+			return protocol.TelemetryEvent{}, false
 		}
 		sev := "medium"
 		switch raw.Alert.Severity {
@@ -761,21 +843,21 @@ func ParseEveLine(line []byte, sensorInstanceID, sensorRunID, capturePoint strin
 			Action:              raw.Alert.Action,
 			Metadata:            meta,
 		}
-		return base, true, nil
+		return base, true
 
 	case "stats":
 		if raw.Stats == nil {
-			return protocol.TelemetryEvent{}, false, nil
+			return protocol.TelemetryEvent{}, false
 		}
 		base.Kind = protocol.EventKindSensorStats
 		base.Stats = &protocol.SensorStats{
 			CaptureDrops:   raw.Stats.Capture.KernelDrops,
 			CapturePackets: raw.Stats.Capture.KernelPackets,
 		}
-		return base, true, nil
+		return base, true
 
 	default:
-		return protocol.TelemetryEvent{}, false, nil
+		return protocol.TelemetryEvent{}, false
 	}
 }
 

@@ -31,6 +31,10 @@ const (
 	OpCreateHost = "create_host"
 	// OpSetHostBindings replaces a host's operator-managed IPs / MACs / CIDRs.
 	OpSetHostBindings = "set_host_bindings"
+	// OpDeleteHost permanently deletes a host and every row it owns. It is
+	// destructive and irreversible, so it always requires two-step
+	// confirmation and is refused while active host-scoped references exist.
+	OpDeleteHost = "delete_host"
 )
 
 // Review resolution actions.
@@ -52,6 +56,9 @@ var (
 	ErrRenewalCap           = errors.New("temporary grant exceeds the aggregate renewal window")
 	ErrConfirmationRequired = errors.New("change affects protected hosts and requires two-step confirmation")
 	ErrConfirmationInvalid  = errors.New("confirmation token is invalid, expired, or bound to a different principal/operation/state")
+	// ErrHostInUse refuses delete_host while active host-scoped policy rules,
+	// signal suppressions or flow exemptions still reference the host.
+	ErrHostInUse = errors.New("host is still referenced by active host-scoped policy")
 )
 
 func invalidf(format string, args ...any) error {
@@ -62,7 +69,12 @@ func invalidf(format string, args ...any) error {
 // so clients can complete the two-step flow without a separate preview call.
 type ConfirmationRequiredError struct{ Preview *PreviewResult }
 
-func (e *ConfirmationRequiredError) Error() string { return ErrConfirmationRequired.Error() }
+func (e *ConfirmationRequiredError) Error() string {
+	if e.Preview != nil && e.Preview.Operation == OpDeleteHost {
+		return "delete_host is destructive and irreversible and requires two-step confirmation"
+	}
+	return ErrConfirmationRequired.Error()
+}
 func (e *ConfirmationRequiredError) Unwrap() error { return ErrConfirmationRequired }
 
 // Request is a single policy mutation. Fields tagged json:"-" are transport
@@ -78,6 +90,7 @@ type Request struct {
 	Profile      *HostProfileSpec      `json:"profile,omitempty"`
 	Create       *HostCreateSpec       `json:"create,omitempty"`
 	Bindings     *HostBindingsSpec     `json:"bindings,omitempty"`
+	Delete       *HostDeleteSpec       `json:"delete,omitempty"`
 	Reason       string                `json:"reason,omitempty"`
 	AssessmentID string                `json:"assessment_id,omitempty"`
 
@@ -147,6 +160,16 @@ type HostBindingsSpec struct {
 	CIDRs  *[]string `json:"cidrs,omitempty"`
 	// ExpectedUpdatedAt, when set, must equal the host's current updated_at.
 	ExpectedUpdatedAt *time.Time `json:"expected_updated_at,omitempty"`
+}
+
+// HostDeleteSpec permanently deletes a host (delete_host).
+type HostDeleteSpec struct {
+	HostID string `json:"host_id"`
+	// ExpectedUpdatedAt, when set, must equal the host's current updated_at.
+	ExpectedUpdatedAt *time.Time `json:"expected_updated_at,omitempty"`
+	// ExpectedStateVersion, when set, must equal the network's current
+	// state_version (else ErrStateConflict).
+	ExpectedStateVersion *int64 `json:"expected_state_version,omitempty"`
 }
 
 type ReviewResolutionSpec struct {

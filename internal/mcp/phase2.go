@@ -32,7 +32,7 @@ func toolError(err error) *rpcError {
 	case errors.Is(err, store.ErrIdempotencyConflict), errors.Is(err, store.ErrStaleReview), errors.Is(err, store.ErrStateConflict),
 		errors.Is(err, policy.ErrConfirmationInvalid), errors.Is(err, store.ErrNonceReused), errors.Is(err, policy.ErrDenyShadow),
 		errors.Is(err, policy.ErrHostChanged), errors.Is(err, policy.ErrSelectionChanged),
-		errors.Is(err, store.ErrBindingConflict), errors.Is(err, store.ErrHostExists):
+		errors.Is(err, store.ErrBindingConflict), errors.Is(err, store.ErrHostExists), errors.Is(err, policy.ErrHostInUse):
 		return &rpcError{Code: -32009, Message: err.Error()}
 	case errors.Is(err, policy.ErrInvalid), errors.Is(err, policy.ErrRenewalCap), errors.Is(err, errInvalidArgs), errors.Is(err, hostctx.ErrInvalid),
 		errors.Is(err, store.ErrInvalidReviewQuery):
@@ -51,6 +51,9 @@ func confirmationMessage(err error, pv *policy.PreviewResult) string {
 	}
 	var b strings.Builder
 	b.WriteString("confirmation required")
+	if pv.Operation == policy.OpDeleteHost {
+		b.WriteString(" for destructive, irreversible delete_host")
+	}
 	if len(pv.ProtectedHosts) > 0 {
 		b.WriteString(" for protected host(s) " + strings.Join(pv.ProtectedHosts, ","))
 	}
@@ -64,6 +67,11 @@ func confirmationMessage(err error, pv *policy.PreviewResult) string {
 	}
 	if pv.MovedRules > 0 {
 		fmt.Fprintf(&b, " moved_rules=%d", pv.MovedRules)
+	}
+	if im := pv.DeleteImpact; im != nil {
+		fmt.Fprintf(&b, " delete_impact=open_bindings:%d,total_bindings:%d,mac_aliases:%d,cidr_bindings:%d,baselines:%d,open_reviews:%d,total_reviews:%d,flows:%d,dns_observations:%d,external_signals:%d,merge_tombstones:%d",
+			im.OpenBindings, im.TotalBindings, im.MACAliases, im.CIDRBindings, im.Baselines, im.OpenReviews, im.TotalReviews,
+			im.Flows, im.DNSObservations, im.ExternalSignals, im.MergeTombstones)
 	}
 	if pv.Summary != "" {
 		b.WriteString(" summary=" + strconv.Quote(pv.Summary))
@@ -130,11 +138,12 @@ func (s *Server) phase2Tools(p *authz.Principal) []map[string]any {
 			"Pure dry-run: compute before/after effective-policy impact of a mutation (incl. indirect role/global/mode effects on protected hosts, moved_rules for merge_host). "+
 				"When requires_confirmation is true the result itself carries confirmation_token, confirmation_expires_at and operation_digest: then call the matching tool with the SAME arguments (incl. reason) plus confirmation_token. "+
 				"Host operations: merge_host uses merge{source_host_id,target_host_id}; update_host uses profile{host_id,display_name,role,protected,notes,expected_updated_at}; "+
-				"create_host uses create{host_id,display_name,role,mode,protected,agent_autonomy,ips,macs,cidrs,notes,context}; set_host_bindings uses bindings{host_id,ips,macs,cidrs,expected_updated_at}. "+
+				"create_host uses create{host_id,display_name,role,mode,protected,agent_autonomy,ips,macs,cidrs,notes,context}; set_host_bindings uses bindings{host_id,ips,macs,cidrs,expected_updated_at}; "+
+				"delete_host uses delete{host_id,expected_updated_at,expected_state_version} and always requires confirmation (delete_impact lists the exact rows removed). "+
 				"Desired policy only; enforcement activates in Phase 3.",
 			map[string]any{
 				"operation": map[string]any{"type": "string", "enum": []string{policy.OpUpsertRule, policy.OpGrantTemp, policy.OpRevokeRule, policy.OpSetHostMode, policy.OpResolveReview,
-					policy.OpMergeHost, policy.OpUpdateHost, policy.OpCreateHost, policy.OpSetHostBindings}},
+					policy.OpMergeHost, policy.OpUpdateHost, policy.OpCreateHost, policy.OpSetHostBindings, policy.OpDeleteHost}},
 				"network_id": map[string]any{"type": "string"},
 				"rule":       map[string]any{"type": "object", "properties": ruleProps()},
 				"rule_id":    map[string]any{"type": "string"},
@@ -144,6 +153,7 @@ func (s *Server) phase2Tools(p *authz.Principal) []map[string]any {
 				"profile":    map[string]any{"type": "object", "properties": profileProps()},
 				"create":     map[string]any{"type": "object", "properties": createHostProps()},
 				"bindings":   map[string]any{"type": "object", "properties": bindingsProps()},
+				"delete":     map[string]any{"type": "object", "properties": deleteHostProps()},
 				"reason":     map[string]any{"type": "string", "maxLength": 1000, "description": "Must equal the reason later passed to the write tool (part of the operation digest)."},
 			}, []string{"operation", "network_id"}))
 	}
@@ -211,6 +221,10 @@ func (s *Server) phase2Tools(p *authz.Principal) []map[string]any {
 			withWriteProps(createProps), []string{"network_id", "host_id"}))
 		bindProps := bindingsProps()
 		bindProps["network_id"] = map[string]any{"type": "string"}
+		delProps := deleteHostProps()
+		delProps["network_id"] = map[string]any{"type": "string"}
+		tools = append(tools, toolDef("delete_host", "Permanently delete a host and every row it owns (address bindings, MAC aliases, CIDR bindings, baselines, reviews + assessments, flows, DNS observations, external signals, merge tombstones). Irreversible: ALWAYS requires two-step confirmation (-32010 carries confirmation_token, expires_at, operation_digest and delete_impact in the message; or call preview_policy_diff with operation=delete_host). Refused with -32009 while active host-scoped policy rules, signal suppressions or flow exemptions exist (revoke them first). A host still declared in server.yaml static_hosts is re-seeded on the next server start.",
+			withWriteProps(delProps), []string{"network_id", "host_id"}))
 		tools = append(tools, toolDef("set_host_bindings", "Replace a host's operator-managed static ips, macs and/or cidrs. Omit a list to leave it untouched; pass [] to clear it. Takes effect on the next ingest batch (no restart). Never changes egress policy; protected hosts require two-step confirmation.",
 			withWriteProps(bindProps), []string{"network_id", "host_id"}))
 	}
@@ -264,6 +278,16 @@ func bindingsProps() map[string]any {
 	return props
 }
 
+func deleteHostProps() map[string]any {
+	return map[string]any{
+		"host_id": map[string]any{"type": "string"},
+		"expected_updated_at": map[string]any{"type": "string", "format": "date-time",
+			"description": "optimistic precondition: the host's updated_at as last read"},
+		"expected_state_version": map[string]any{"type": "integer", "minimum": 0,
+			"description": "optimistic precondition: the network state_version as last read"},
+	}
+}
+
 func strictUnmarshal(raw json.RawMessage, dst any) error {
 	dec := json.NewDecoder(strings.NewReader(string(raw)))
 	dec.DisallowUnknownFields()
@@ -289,7 +313,7 @@ func requireAnyCap(p *authz.Principal, caps ...authz.Capability) error {
 func (s *Server) executePhase2Tool(ctx context.Context, p *authz.Principal, name string, raw json.RawMessage) (any, bool, error) {
 	switch name {
 	case "preview_policy_diff", "grant_temporary_allow", "resolve_review_item", "upsert_policy_rule", "revoke_policy_rule", "set_host_mode", "merge_host", "update_host",
-		"create_host", "set_host_bindings":
+		"create_host", "set_host_bindings", "delete_host":
 		if s.policy == nil {
 			return nil, true, fmt.Errorf("unknown or disabled tool %q", name)
 		}
@@ -520,6 +544,27 @@ func (s *Server) executePhase2Tool(ctx context.Context, p *authz.Principal, name
 		}
 		req := policy.Request{Operation: policy.OpSetHostBindings, NetworkID: a.NetworkID, Bindings: &policy.HostBindingsSpec{
 			HostID: a.HostID, IPs: a.IPs, MACs: a.MACs, CIDRs: a.CIDRs, ExpectedUpdatedAt: a.ExpectedUpdatedAt,
+		}}
+		a.writeArgs.apply(&req)
+		res, err := s.policy.Apply(ctx, p, req)
+		return res, true, err
+
+	case "delete_host":
+		if err := authz.RequireCap(p, authz.CapModeAdmin); err != nil {
+			return nil, true, err
+		}
+		var a struct {
+			NetworkID            string     `json:"network_id"`
+			HostID               string     `json:"host_id"`
+			ExpectedUpdatedAt    *time.Time `json:"expected_updated_at"`
+			ExpectedStateVersion *int64     `json:"expected_state_version"`
+			writeArgs
+		}
+		if err := decodeStrictArgs(raw, &a); err != nil {
+			return nil, true, err
+		}
+		req := policy.Request{Operation: policy.OpDeleteHost, NetworkID: a.NetworkID, Delete: &policy.HostDeleteSpec{
+			HostID: a.HostID, ExpectedUpdatedAt: a.ExpectedUpdatedAt, ExpectedStateVersion: a.ExpectedStateVersion,
 		}}
 		a.writeArgs.apply(&req)
 		res, err := s.policy.Apply(ctx, p, req)

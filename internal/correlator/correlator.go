@@ -387,7 +387,16 @@ func (e *Engine) processEvent(ctx context.Context, agent *authz.AgentPrincipal, 
 			return err
 		}
 		if hostID == "" {
-			hostID = e.macToHost[agent.NetworkID][mac]
+			if seeded := e.macToHost[agent.NetworkID][mac]; seeded != "" {
+				// The static_hosts YAML map is only a fallback: a seeded host
+				// an operator deleted at runtime (delete_host) must not be
+				// bound to (it would violate the bindings' host FK).
+				if cur, err := e.store.CurrentHost(ctx, agent.NetworkID, seeded); err == nil {
+					hostID = cur.ID
+				} else if !errors.Is(err, store.ErrNotFound) {
+					return err
+				}
+			}
 		}
 		if ev.HostBinding.Withdrawn {
 			// Close only the lease owner's open binding; never create hosts.
@@ -398,16 +407,16 @@ func (e *Engine) processEvent(ctx context.Context, agent *authz.AgentPrincipal, 
 			_, err := e.store.CloseHostAddress(ctx, agent.NetworkID, addr.String(), owner, obsAt)
 			return err
 		}
+		// Operator-declared cidr_map / host_cidr_bindings ranges (pod / VPN
+		// pools) own their addresses: never fan them out into per-IP
+		// bindings, not even for a MAC that is already a known host (e.g. a
+		// K3s node or router forwarding pool traffic with its own MAC).
+		if _, mapped, err := e.matchCIDRHost(ctx, agent.NetworkID, addr); err != nil {
+			return err
+		} else if mapped {
+			return nil
+		}
 		if hostID == "" {
-			// Operator-declared cidr_map ranges (pod / VPN pools) own their
-			// addresses; never fan them out into per-MAC hosts.
-			_, mapped, err := e.matchCIDRHost(ctx, agent.NetworkID, addr)
-			if err != nil {
-				return err
-			}
-			if mapped {
-				return nil
-			}
 			if hostID, err = e.ensureMACHost(ctx, agent.NetworkID, mac, ev.HostBinding.Hostname, obsAt); err != nil || hostID == "" {
 				return err
 			}
@@ -420,6 +429,11 @@ func (e *Engine) processEvent(ctx context.Context, agent *authz.AgentPrincipal, 
 			Source:               "observed",
 			ValidFrom:            obsAt,
 			SupersedeProvisional: true,
+			// Suricata L2 bindings may arrive out of order (a flow record
+			// backdated to flow.start after a packet record of the same
+			// flow): an earlier sighting extends the owner's open binding
+			// backwards instead of being ignored.
+			ExtendOpenBackward: ev.HostBinding.State == suricataEtherState,
 		})
 		if err != nil && !errors.Is(err, store.ErrOverlapBinding) {
 			return err
@@ -1123,9 +1137,17 @@ func (e *Engine) reconcileOne(txCtx context.Context, p pendingRawFlow) error {
 	}
 	// The buffered owner may have been merged away while the flow
 	// waited for late DNS: re-resolve to the surviving host.
-	if cur, err := e.store.CurrentHost(txCtx, p.networkID, p.host.ID); err == nil {
-		p.host = cur
+	cur, err := e.store.CurrentHost(txCtx, p.networkID, p.host.ID)
+	if errors.Is(err, store.ErrNotFound) {
+		// The owner was deleted (delete_host) while the flow waited for
+		// late DNS: drop the buffered flow instead of resurrecting
+		// baselines / reviews for a host that no longer exists.
+		return nil
 	}
+	if err != nil {
+		return err
+	}
+	p.host = cur
 	dnsRecs, err := e.store.LookupRecentDNS(txCtx, p.networkID, p.host.ID, dstAddr.String(), p.flowStartAt, 2*time.Hour)
 	if err != nil {
 		return err
@@ -1356,6 +1378,10 @@ func (e *Engine) resolveCIDRHost(ctx context.Context, networkID string, addr net
 	}
 	return h, err
 }
+
+// suricataEtherState is the host_binding State of the agent's synthetic
+// Suricata eve-log.ethernet bindings (suricata.EtherBindingState).
+const suricataEtherState = "suricata_ether"
 
 // MACHostID is the stable inventory host ID for an unconfigured LAN MAC.
 func MACHostID(mac string) string {
