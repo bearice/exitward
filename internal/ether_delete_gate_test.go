@@ -514,6 +514,15 @@ func runDeleteHostGate(t *testing.T, sr storeWithRaw) {
 	if code, out := doRaw(t, e.srv.URL+base+victim, "DELETE", "admin-secret", []byte(`{"bogus":1}`)); code != http.StatusBadRequest {
 		t.Fatalf("unknown field must be rejected: %d %v", code, out)
 	}
+	for _, nonObject := range []string{`null`, ` null `, `[]`, `"x"`, `1`, `true`} {
+		if code, out := doRaw(t, e.srv.URL+base+victim, "DELETE", "admin-secret", []byte(nonObject)); code != http.StatusBadRequest {
+			t.Fatalf("non-object body %q must be rejected: %d %v", nonObject, code, out)
+		}
+	}
+	// A whitespace-only body is an empty body: the normal 428 probe.
+	if code, out := doRaw(t, e.srv.URL+base+victim, "DELETE", "admin-secret", []byte(" \n")); code != http.StatusPreconditionRequired {
+		t.Fatalf("whitespace-only body must behave like an empty body (428): %d %v", code, out)
+	}
 	expectInUse := func(what, frag string) {
 		t.Helper()
 		code, out := doRaw(t, e.srv.URL+base+victim, "DELETE", "admin-secret", nil)

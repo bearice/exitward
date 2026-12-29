@@ -357,14 +357,14 @@ func (s *Store) BindHostAddress(ctx context.Context, b store.AddressBinding) err
 	if b.HostID, err = lockWriteHost(ctx, tx, b.NetworkID, b.HostID); err != nil {
 		return err
 	}
-	var sameID string
+	var sameID, sameSource, sameMAC string
 	var sameFrom time.Time
 	err = tx.QueryRow(ctx, `
-		SELECT id, valid_from FROM host_address_bindings
+		SELECT id, valid_from, source, COALESCE(mac, '') FROM host_address_bindings
 		WHERE network_id = $1 AND ip = $2 AND host_id = $3 AND valid_to IS NULL`,
-		b.NetworkID, b.IP, b.HostID).Scan(&sameID, &sameFrom)
+		b.NetworkID, b.IP, b.HostID).Scan(&sameID, &sameFrom, &sameSource, &sameMAC)
 	if err == nil && b.ValidTo == nil {
-		if b.ExtendOpenBackward && sameFrom.After(b.ValidFrom) {
+		if store.CanExtendOpenBackward(b, sameSource, sameMAC, sameFrom) {
 			if err := pgExtendOpenBinding(ctx, tx, b, sameID, sameFrom); err != nil {
 				return err
 			}

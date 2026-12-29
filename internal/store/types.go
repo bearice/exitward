@@ -101,8 +101,24 @@ type AddressBinding struct {
 	// back to ValidFrom (instead of being a no-op), provided no other
 	// non-provisional binding of the IP overlaps the gap. Provisional
 	// unknown-* bindings in the gap are superseded when SupersedeProvisional
-	// is also set.
+	// is also set. Only an existing "observed" binding with a compatible MAC
+	// (blank, or equal to MAC) is ever extended; see CanExtendOpenBackward.
 	ExtendOpenBackward bool `json:"-"`
+}
+
+// CanExtendOpenBackward reports whether b may move the same host's existing
+// open binding (existingSource, existingMAC, existingFrom) back to
+// b.ValidFrom. Static-inventory / operator / merge bindings are never
+// rewritten (their valid_from is the operator's effective assignment time),
+// and an observation of a different MAC never extends another MAC's sighting.
+func CanExtendOpenBackward(b AddressBinding, existingSource, existingMAC string, existingFrom time.Time) bool {
+	if !b.ExtendOpenBackward || b.ValidTo != nil || !existingFrom.After(b.ValidFrom) {
+		return false
+	}
+	if existingSource != "observed" {
+		return false
+	}
+	return existingMAC == "" || existingMAC == b.MAC
 }
 
 type DNSObservationRecord struct {

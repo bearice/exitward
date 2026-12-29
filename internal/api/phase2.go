@@ -79,8 +79,15 @@ func decodeBody(w http.ResponseWriter, r *http.Request, dst any) bool {
 		writeError(w, http.StatusRequestEntityTooLarge, "request body too large")
 		return false
 	}
-	if len(strings.TrimSpace(string(b))) == 0 {
+	trimmed := strings.TrimSpace(string(b))
+	if len(trimmed) == 0 {
 		b = []byte("{}")
+	} else if trimmed[0] != '{' {
+		// Every write body is one JSON object: a top-level null, array,
+		// string, number or boolean would otherwise decode as "no fields"
+		// (null) or fail with a confusing type error.
+		writeError(w, http.StatusBadRequest, "invalid json body: the request body must be a JSON object")
+		return false
 	}
 	dec := json.NewDecoder(strings.NewReader(string(b)))
 	dec.DisallowUnknownFields()

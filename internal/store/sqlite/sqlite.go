@@ -541,13 +541,13 @@ func bindAddressTx(ctx context.Context, tx *sql.Tx, b store.AddressBinding) erro
 		newTo = store.FormatTime(*b.ValidTo)
 	}
 
-	var sameID, sameFrom string
+	var sameID, sameFrom, sameSource, sameMAC string
 	err = tx.QueryRowContext(ctx, `
-		SELECT id, valid_from FROM host_address_bindings
+		SELECT id, valid_from, source, COALESCE(mac, '') FROM host_address_bindings
 		WHERE network_id = ? AND ip = ? AND host_id = ? AND valid_to IS NULL`,
-		b.NetworkID, b.IP, b.HostID).Scan(&sameID, &sameFrom)
+		b.NetworkID, b.IP, b.HostID).Scan(&sameID, &sameFrom, &sameSource, &sameMAC)
 	if err == nil && b.ValidTo == nil {
-		if b.ExtendOpenBackward && store.ParseTime(sameFrom).After(b.ValidFrom) {
+		if store.CanExtendOpenBackward(b, sameSource, sameMAC, store.ParseTime(sameFrom)) {
 			return extendOpenBindingTx(ctx, tx, b, sameID, sameFrom, newFrom)
 		}
 		return nil
