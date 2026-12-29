@@ -5,7 +5,9 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net"
 	"net/netip"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -30,6 +32,45 @@ type ServerConfig struct {
 	Policy         PolicyConfig        `yaml:"policy"`
 	Enrichment     EnrichmentConfig    `yaml:"enrichment"`
 	Export         ExportConfig        `yaml:"export"`
+	CrowdSecLAPI   CrowdSecLAPIConfig  `yaml:"crowdsec_lapi"`
+}
+
+// CrowdSecLAPIConfig enables the read-only CrowdSec LAPI decision poller.
+// Decisions only raise ti_hit reviews; they never write egress policy.
+type CrowdSecLAPIConfig struct {
+	Enabled          bool   `yaml:"enabled"`
+	NetworkID        string `yaml:"network_id"`      // network the decisions apply to
+	SourceInstance   string `yaml:"source_instance"` // stable id of this LAPI (default "crowdsec-lapi")
+	URL              string `yaml:"url"`             // LAPI base URL, e.g. http://127.0.0.1:8080
+	APIKey           string `yaml:"api_key"`         // bouncer API key (prefer api_key_env)
+	APIKeyEnv        string `yaml:"api_key_env"`
+	PollIntervalSec  int    `yaml:"poll_interval_sec"`  // default 60
+	TimeoutSec       int    `yaml:"timeout_sec"`        // per-request timeout (default 30)
+	MaxResponseBytes int64  `yaml:"max_response_bytes"` // default 64 MiB
+	// ResyncIntervalSec forces a periodic startup=true full reconciliation
+	// to bound silent drift of the incremental stream (default 3600; the
+	// next poll after any failed/ambiguous poll is always a full resync).
+	ResyncIntervalSec int `yaml:"resync_interval_sec"`
+}
+
+// WithDefaults returns a copy with zero values replaced by poller defaults.
+func (c CrowdSecLAPIConfig) WithDefaults() CrowdSecLAPIConfig {
+	if strings.TrimSpace(c.SourceInstance) == "" {
+		c.SourceInstance = "crowdsec-lapi"
+	}
+	if c.PollIntervalSec <= 0 {
+		c.PollIntervalSec = 60
+	}
+	if c.TimeoutSec <= 0 {
+		c.TimeoutSec = 30
+	}
+	if c.MaxResponseBytes <= 0 {
+		c.MaxResponseBytes = 64 << 20
+	}
+	if c.ResyncIntervalSec <= 0 {
+		c.ResyncIntervalSec = 3600
+	}
+	return c
 }
 
 // PolicyConfig controls transactional policy writes, Ed25519 revision signing,
@@ -58,6 +99,17 @@ type EnrichmentConfig struct {
 	NegativeTTLSec   int    `yaml:"negative_ttl_sec"`
 	ForceCooldownSec int    `yaml:"force_cooldown_sec"`
 	NRDDays          int    `yaml:"nrd_days"` // domains younger than this raise newly_registered_domain
+
+	// IP RDAP (ASN / org) lookups for raw_ip targets.
+	RDAPIPv4BootstrapURL string `yaml:"rdap_ipv4_bootstrap_url"` // IANA RDAP IPv4 bootstrap registry
+	RDAPIPv6BootstrapURL string `yaml:"rdap_ipv6_bootstrap_url"` // IANA RDAP IPv6 bootstrap registry
+	RDAPIPBaseURL        string `yaml:"rdap_ip_base_url"`        // optional fixed RDAP base for IP lookups (skips bootstrap)
+
+	// Optional read-only threat-intel indicator files (one domain, IP or CIDR
+	// per line, '#' comments). Disabled when empty.
+	TIFeeds        []string `yaml:"ti_feeds"`
+	TIMaxFileBytes int64    `yaml:"ti_max_file_bytes"` // per-file cap (default 16 MiB)
+	TIReloadSec    int      `yaml:"ti_reload_sec"`     // stat-poll interval (default 60s)
 
 	// UnsafeAllowPrivateTargets disables the SSRF private-address dial guard.
 	// It is intentionally not settable from YAML and exists only for tests that
@@ -338,7 +390,34 @@ type AgentConfig struct {
 	Suricata         SuricataConfig     `yaml:"suricata"`
 	Neighbors        NeighborSyncConfig `yaml:"neighbors"`
 	Leases           LeasesConfig       `yaml:"leases"`
+	Conntrack        ConntrackConfig    `yaml:"conntrack"`
 	AlertControl     AlertControlConfig `yaml:"alert_control"`
+	DNSTap           DNSTapConfig       `yaml:"dnstap"`
+}
+
+// DNSTapConfig enables the pure-Go dnstap (Frame Streams) DNS receiver.
+type DNSTapConfig struct {
+	Enabled bool `yaml:"enabled"`
+	// ListenAddr is unix:///path, a plain socket path, or tcp://host:port.
+	ListenAddr string `yaml:"listen_addr"`
+	// SocketMode is the octal permission string applied to a unix socket (default "0660").
+	SocketMode      string `yaml:"socket_mode"`
+	MaxQueuedEvents int    `yaml:"max_queued_events"` // bounded queue (default 8192); overflow is dropped and counted
+	// AllowRemoteTCP permits a non-loopback tcp:// listen_addr and
+	// non-loopback producers. dnstap has no producer authentication, so TCP
+	// is loopback-only by default; prefer a unix socket with socket_mode.
+	AllowRemoteTCP bool `yaml:"allow_remote_tcp"`
+}
+
+// ConntrackConfig enables the Linux netfilter conntrack (ctnetlink) flow
+// adapter. Subscribing to conntrack multicast events requires CAP_NET_ADMIN.
+type ConntrackConfig struct {
+	Enabled bool `yaml:"enabled"`
+	// EmitNew also emits state "active" summaries on NEW events; by default
+	// only DESTROY ("closed") summaries with final counters are emitted.
+	EmitNew            bool `yaml:"emit_new"`
+	ReceiveBufferBytes int  `yaml:"receive_buffer_bytes"` // netlink SO_RCVBUF(FORCE), default 4 MiB
+	MaxQueuedEvents    int  `yaml:"max_queued_events"`    // bounded in-memory queue, default 4096
 }
 
 // LeasesConfig enables the DHCP lease-file hostname adapter.
@@ -362,7 +441,16 @@ type AlertControlConfig struct {
 	MaxCoalesceKeys int `yaml:"max_coalesce_keys"`
 	// Filters are evaluated in order; the first matching rule wins.
 	Filters []AlertFilterRule `yaml:"filters"`
+	// SyncFromServer polls GET /api/v1/agent/alert-control (agent bearer
+	// token) and hot-swaps the server-managed agent_alert_filters in after the
+	// static Filters, without restarting. Default false: no extra network calls.
+	SyncFromServer bool `yaml:"sync_from_server"`
+	// SyncIntervalSec is the poll period when SyncFromServer is set (default 60).
+	SyncIntervalSec int `yaml:"sync_interval_sec"`
 }
+
+// DefaultAlertSyncIntervalSec is the default alert-control poll period.
+const DefaultAlertSyncIntervalSec = 60
 
 // Alert filter actions.
 const (
@@ -390,6 +478,7 @@ type AlertFilterRule struct {
 	DomainSuffix   string   `yaml:"domain_suffix"` // strict DNS label boundary
 	SrcCIDRs       []string `yaml:"src_cidrs"`
 	DstPorts       []int    `yaml:"dst_ports"`
+	L4Proto        string   `yaml:"l4_proto"`   // optional: "tcp" | "udp" | "icmp" | "icmpv6" (empty = any)
 	WindowSec      int      `yaml:"window_sec"` // coalesce window override (action=coalesce only)
 }
 
@@ -440,7 +529,7 @@ func (c AlertControlConfig) Validate() error {
 			}
 		}
 		for _, cidr := range r.SrcCIDRs {
-			if _, err := netip.ParsePrefix(strings.TrimSpace(cidr)); err != nil {
+			if _, err := domain.CanonicalPrefix(cidr); err != nil {
 				return fmt.Errorf("%s: invalid src_cidr %q: %w", where, cidr, err)
 			}
 		}
@@ -449,6 +538,14 @@ func (c AlertControlConfig) Validate() error {
 				return fmt.Errorf("%s: invalid dst_port %d (want 1..65535)", where, p)
 			}
 		}
+		switch NormalizeL4Proto(r.L4Proto) {
+		case "", "any", "tcp", "udp", "icmp", "icmpv6":
+		default:
+			return fmt.Errorf("%s: invalid l4_proto %q (want tcp, udp, icmp, or icmpv6)", where, r.L4Proto)
+		}
+	}
+	if c.SyncIntervalSec < 0 {
+		return errors.New("alert_control.sync_interval_sec must be >= 0")
 	}
 	return nil
 }
@@ -568,6 +665,7 @@ func (c *ServerConfig) ApplyDefaults() {
 	if c.Export.CrowdSec.MaxBytes <= 0 {
 		c.Export.CrowdSec.MaxBytes = 64 << 20
 	}
+	c.CrowdSecLAPI = c.CrowdSecLAPI.WithDefaults()
 }
 
 // WithDefaults returns a copy with zero values replaced by policy defaults.
@@ -621,6 +719,18 @@ func (e EnrichmentConfig) WithDefaults() EnrichmentConfig {
 	}
 	if e.NRDDays <= 0 {
 		e.NRDDays = 30
+	}
+	if e.RDAPIPv4BootstrapURL == "" {
+		e.RDAPIPv4BootstrapURL = "https://data.iana.org/rdap/ipv4.json"
+	}
+	if e.RDAPIPv6BootstrapURL == "" {
+		e.RDAPIPv6BootstrapURL = "https://data.iana.org/rdap/ipv6.json"
+	}
+	if e.TIMaxFileBytes <= 0 {
+		e.TIMaxFileBytes = 16 << 20
+	}
+	if e.TIReloadSec <= 0 {
+		e.TIReloadSec = 60
 	}
 	return e
 }
@@ -719,11 +829,41 @@ func (c *ServerConfig) Validate() error {
 	if c.Export.CrowdSec.Enabled && strings.TrimSpace(c.Export.CrowdSec.Path) == "" {
 		return errors.New("export.crowdsec.path is required when export.crowdsec.enabled is true")
 	}
+	if c.CrowdSecLAPI.Enabled {
+		lapi := c.CrowdSecLAPI
+		if strings.TrimSpace(lapi.NetworkID) == "" {
+			return errors.New("crowdsec_lapi.network_id is required when crowdsec_lapi.enabled is true")
+		}
+		if len(knownNets) > 0 {
+			if _, ok := knownNets[lapi.NetworkID]; !ok {
+				return fmt.Errorf("crowdsec_lapi references unknown network_id %q", lapi.NetworkID)
+			}
+		}
+		u, err := url.Parse(strings.TrimSpace(lapi.URL))
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return errors.New("crowdsec_lapi.url must be an absolute http:// or https:// URL")
+		}
+		if strings.TrimSpace(lapi.APIKey) == "" && strings.TrimSpace(lapi.APIKeyEnv) == "" {
+			return errors.New("crowdsec_lapi requires api_key or api_key_env")
+		}
+	}
 	if c.Enrichment.RDAPBaseURL != "" && !strings.HasPrefix(c.Enrichment.RDAPBaseURL, "https://") {
 		return errors.New("enrichment.rdap_base_url must use https://")
 	}
-	if !strings.HasPrefix(c.Enrichment.RDAPBootstrapURL, "https://") && c.Enrichment.RDAPBootstrapURL != "" {
-		return errors.New("enrichment.rdap_bootstrap_url must use https://")
+	for name, u := range map[string]string{
+		"rdap_bootstrap_url":      c.Enrichment.RDAPBootstrapURL,
+		"rdap_ipv4_bootstrap_url": c.Enrichment.RDAPIPv4BootstrapURL,
+		"rdap_ipv6_bootstrap_url": c.Enrichment.RDAPIPv6BootstrapURL,
+		"rdap_ip_base_url":        c.Enrichment.RDAPIPBaseURL,
+	} {
+		if u != "" && !strings.HasPrefix(u, "https://") {
+			return fmt.Errorf("enrichment.%s must use https://", name)
+		}
+	}
+	for _, f := range c.Enrichment.TIFeeds {
+		if strings.TrimSpace(f) == "" {
+			return errors.New("enrichment.ti_feeds entries must be non-empty file paths")
+		}
 	}
 	return nil
 }
@@ -781,11 +921,26 @@ func (c *AgentConfig) ApplyDefaults() {
 	if c.AlertControl.MaxCoalesceKeys == 0 {
 		c.AlertControl.MaxCoalesceKeys = DefaultMaxCoalesceKeys
 	}
+	if c.AlertControl.SyncIntervalSec <= 0 {
+		c.AlertControl.SyncIntervalSec = DefaultAlertSyncIntervalSec
+	}
+	if c.Conntrack.ReceiveBufferBytes <= 0 {
+		c.Conntrack.ReceiveBufferBytes = 4 << 20
+	}
+	if c.Conntrack.MaxQueuedEvents <= 0 {
+		c.Conntrack.MaxQueuedEvents = 4096
+	}
 	if strings.TrimSpace(c.Leases.Format) == "" {
 		c.Leases.Format = "auto"
 	}
 	if c.Leases.PollIntervalSec <= 0 {
 		c.Leases.PollIntervalSec = 30
+	}
+	if strings.TrimSpace(c.DNSTap.SocketMode) == "" {
+		c.DNSTap.SocketMode = "0660"
+	}
+	if c.DNSTap.MaxQueuedEvents <= 0 {
+		c.DNSTap.MaxQueuedEvents = 8192
 	}
 }
 
@@ -809,6 +964,23 @@ func (c *AgentConfig) Validate() error {
 		}
 		if strings.TrimSpace(c.Leases.Path) == "" {
 			return errors.New("leases.path is required when leases.enabled is true")
+		}
+	}
+	if c.DNSTap.Enabled {
+		if strings.TrimSpace(c.DNSTap.ListenAddr) == "" {
+			return errors.New("dnstap.listen_addr is required when dnstap.enabled is true")
+		}
+		if _, err := strconv.ParseUint(strings.TrimSpace(c.DNSTap.SocketMode), 8, 32); err != nil {
+			return fmt.Errorf("dnstap.socket_mode must be an octal mode such as \"0660\" (got %q)", c.DNSTap.SocketMode)
+		}
+		if la := strings.TrimSpace(c.DNSTap.ListenAddr); strings.HasPrefix(la, "tcp://") && !c.DNSTap.AllowRemoteTCP {
+			host, _, err := net.SplitHostPort(strings.TrimPrefix(la, "tcp://"))
+			if err != nil {
+				return fmt.Errorf("dnstap.listen_addr: %w", err)
+			}
+			if a, perr := netip.ParseAddr(strings.Trim(host, "[]")); !strings.EqualFold(host, "localhost") && (perr != nil || !a.Unmap().IsLoopback()) {
+				return fmt.Errorf("dnstap.listen_addr %q must be loopback (dnstap is unauthenticated); use a unix socket or set dnstap.allow_remote_tcp", la)
+			}
 		}
 	}
 	return nil

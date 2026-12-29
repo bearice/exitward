@@ -16,6 +16,7 @@ import (
 func (s *Server) registerSuppressions(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/suppressions", s.handleListSuppressions)
 	mux.HandleFunc("POST /api/v1/suppressions", s.handleCreateSuppression)
+	mux.HandleFunc("POST /api/v1/reviews/bulk-dismiss", s.handleBulkDismissReviews)
 	mux.HandleFunc("DELETE /api/v1/suppressions/{id}", s.handleRevokeSuppression)
 	mux.HandleFunc("POST /api/v1/suppressions/{id}/revoke", s.handleRevokeSuppression)
 	mux.HandleFunc("GET /api/v1/hosts/{network_id}/{host_id}/signals", s.handleHostSignals)
@@ -182,4 +183,53 @@ func (s *Server) handleHostSignals(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"signals": items})
+}
+
+type bulkDismissBody struct {
+	NetworkID           string                    `json:"network_id"`
+	ReviewIDs           []string                  `json:"review_ids,omitempty"`
+	Filter              *policy.BulkDismissFilter `json:"filter,omitempty"`
+	ConfirmAllInNetwork bool                      `json:"confirm_all_in_network,omitempty"`
+	Limit               int                       `json:"limit,omitempty"`
+	ExpectedCount       int                       `json:"expected_count,omitempty"`
+	DryRun              bool                      `json:"dry_run,omitempty"`
+	Reason              string                    `json:"reason"`
+	ConfirmationToken   string                    `json:"confirmation_token,omitempty"`
+	IdempotencyKey      string                    `json:"idempotency_key,omitempty"`
+	// ExpectedSelectionDigest is the dry run's selection_digest; execution
+	// returns 409 selection_changed if the exact rows drifted.
+	ExpectedSelectionDigest string `json:"expected_selection_digest,omitempty"`
+}
+
+// handleBulkDismissReviews: POST /api/v1/reviews/bulk-dismiss. Dismiss-only;
+// dry_run returns the exact selection with zero writes.
+func (s *Server) handleBulkDismissReviews(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.authenticate(w, r)
+	if !ok || !s.requirePolicy(w) || !s.checkWriteOrigin(w, r) {
+		return
+	}
+	var body bulkDismissBody
+	if !decodeBody(w, r, &body) {
+		return
+	}
+	netID := strings.TrimSpace(body.NetworkID)
+	if netID == "" {
+		if nets := p.AllowedNetworks(); len(nets) == 1 {
+			netID = nets[0]
+		}
+	}
+	req := policy.BulkDismissRequest{NetworkID: netID, ReviewIDs: body.ReviewIDs, Filter: body.Filter,
+		ConfirmAllInNetwork: body.ConfirmAllInNetwork, Limit: body.Limit, ExpectedCount: body.ExpectedCount,
+		Reason: body.Reason, DryRun: body.DryRun, ConfirmationToken: body.ConfirmationToken,
+		ExpectedSelectionDigest: body.ExpectedSelectionDigest}
+	req.IdempotencyKey, req.RequestID = requestMeta(r, body.IdempotencyKey)
+	res, err := s.policy.BulkDismissReviews(r.Context(), p, req)
+	if err != nil {
+		writePolicyError(w, err)
+		return
+	}
+	if res.Replayed {
+		w.Header().Set("Idempotent-Replayed", "true")
+	}
+	writeJSON(w, http.StatusOK, res)
 }

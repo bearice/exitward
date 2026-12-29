@@ -47,5 +47,6 @@ func OrphanHostRefsClause(netExpr, idExpr string) string {
 		AND NOT EXISTS (SELECT 1 FROM external_signals x WHERE x.network_id = %[1]s AND x.host_id = %[2]s)
 		AND NOT EXISTS (SELECT 1 FROM dns_observations x WHERE x.network_id = %[1]s AND x.host_id = %[2]s)
 		AND NOT EXISTS (SELECT 1 FROM policy_rules x WHERE x.network_id = %[1]s AND x.scope_type = 'host' AND x.scope_id = %[2]s)
-		AND NOT EXISTS (SELECT 1 FROM signal_suppressions x WHERE x.network_id = %[1]s AND x.scope_type = 'host' AND x.scope_id = %[2]s)`, netExpr, idExpr)
+		AND NOT EXISTS (SELECT 1 FROM signal_suppressions x WHERE x.network_id = %[1]s AND x.scope_type = 'host' AND x.scope_id = %[2]s)
+		AND NOT EXISTS (SELECT 1 FROM flow_exemptions x WHERE x.network_id = %[1]s AND x.scope_type = 'host' AND x.scope_id = %[2]s)`, netExpr, idExpr)
 }

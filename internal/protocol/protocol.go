@@ -57,6 +57,9 @@ type Adapter struct {
 	Status     string `json:"status"` // "ok" | "degraded" | "error"
 	LastError  string `json:"last_error,omitempty"`
 	EventsRead int64  `json:"events_read"`
+	// Drops counts notifications the adapter lost (e.g. conntrack ENOBUFS
+	// overruns and queue overflow). Optional; AgentHealth is outside the payload hash.
+	Drops int64 `json:"drops,omitempty"`
 }
 
 type TelemetryEvent struct {
@@ -165,6 +168,13 @@ type FlowSummary struct {
 	StartedAt   time.Time `json:"started_at"`
 	EndedAt     time.Time `json:"ended_at"`
 	State       string    `json:"state"` // "active" | "closed"
+	// Optional conntrack enrichment. All fields are omitempty so flows that
+	// do not set them (e.g. Suricata EVE) keep a byte-identical JSON encoding
+	// and therefore an unchanged payload_sha256.
+	PacketsOut    int64  `json:"packets_out,omitempty"`
+	PacketsIn     int64  `json:"packets_in,omitempty"`
+	TCPState      string `json:"tcp_state,omitempty"`      // Linux TCP_CONNTRACK_* name, e.g. "ESTABLISHED"
+	NATTranslated bool   `json:"nat_translated,omitempty"` // reply tuple != inverse(original tuple)
 }
 
 type ExternalSignal struct {
@@ -236,7 +246,7 @@ func (b *IngestBatch) Validate(maxEvents, maxDNSAnswers int) error {
 				return fmt.Errorf("event[%d] invalid l7 dst_port %d", i, ev.L7.DstPort)
 			}
 		case EventKindFlowSummary:
-			if ev.Flow != nil && (ev.Flow.DstPort < 0 || ev.Flow.DstPort > 65535 || ev.Flow.BytesOut < 0 || ev.Flow.BytesIn < 0) {
+			if ev.Flow != nil && (ev.Flow.DstPort < 0 || ev.Flow.DstPort > 65535 || ev.Flow.BytesOut < 0 || ev.Flow.BytesIn < 0 || ev.Flow.PacketsOut < 0 || ev.Flow.PacketsIn < 0) {
 				return fmt.Errorf("event[%d] invalid flow fields", i)
 			}
 		case EventKindExternalSignal, EventKindSensorStats:

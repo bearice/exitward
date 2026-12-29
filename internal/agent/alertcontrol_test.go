@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/bearice/exitward/internal/config"
+	"github.com/bearice/exitward/internal/domain"
 	"github.com/bearice/exitward/internal/protocol"
 )
 
@@ -544,11 +545,17 @@ func TestIPv4MappedSrcCIDRs(t *testing.T) {
 			t.Errorf("src=%s dropped=%v want %v", tc.src, len(out) == 0, tc.drop)
 		}
 	}
-	if got := canonicalPrefix(netip.MustParsePrefix("::ffff:198.51.100.0/120")); got != netip.MustParsePrefix("198.51.100.0/24") {
-		t.Fatalf("canonicalPrefix = %v", got)
+	if got, err := domain.CanonicalPrefix("::ffff:198.51.100.0/120"); err != nil || got != netip.MustParsePrefix("198.51.100.0/24") {
+		t.Fatalf("CanonicalPrefix = %v %v", got, err)
 	}
-	if got := canonicalPrefix(netip.MustParsePrefix("2001:db8::1/32")); got != netip.MustParsePrefix("2001:db8::/32") {
-		t.Fatalf("canonicalPrefix v6 = %v", got)
+	if got, err := domain.CanonicalPrefix("2001:db8::1/32"); err != nil || got != netip.MustParsePrefix("2001:db8::/32") {
+		t.Fatalf("CanonicalPrefix v6 = %v %v", got, err)
+	}
+	// H2: an ambiguous mapped prefix (< /96) is rejected at compile time.
+	if _, err := NewAlertController(config.AlertControlConfig{Filters: []config.AlertFilterRule{
+		{Reason: "r", Action: config.AlertActionDrop, SID: 5, SrcCIDRs: []string{"::ffff:0:0/80"}},
+	}}); err == nil {
+		t.Fatal("ambiguous mapped prefix must be rejected")
 	}
 }
 

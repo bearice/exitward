@@ -178,9 +178,10 @@ func (p *policyTx) MergeHost(ctx context.Context, networkID, sourceID, targetID 
 				bytes_out_total = bytes_out_total + (SELECT bytes_out_total FROM egress_baselines WHERE id = ?),
 				bytes_in_total = bytes_in_total + (SELECT bytes_in_total FROM egress_baselines WHERE id = ?),
 				max_flow_duration_sec = MAX(max_flow_duration_sec, (SELECT max_flow_duration_sec FROM egress_baselines WHERE id = ?)),
-				beacon_score = MAX(beacon_score, (SELECT beacon_score FROM egress_baselines WHERE id = ?))
+				beacon_score = MAX(beacon_score, (SELECT beacon_score FROM egress_baselines WHERE id = ?)),
+				exempt_only = exempt_only AND (SELECT exempt_only FROM egress_baselines WHERE id = ?)
 			WHERE id = ?`,
-			store.MergeCSV(pr.tSrc, pr.sSrc), pr.sid, pr.sid, pr.sid, pr.sid, pr.sid, pr.sid, pr.sid, pr.tid); err != nil {
+			store.MergeCSV(pr.tSrc, pr.sSrc), pr.sid, pr.sid, pr.sid, pr.sid, pr.sid, pr.sid, pr.sid, pr.sid, pr.tid); err != nil {
 			return st, err
 		}
 		// Keep whichever beacon interval model has more samples.
@@ -305,6 +306,9 @@ func (p *policyTx) MergeHost(ctx context.Context, networkID, sourceID, targetID 
 		return st, err
 	}
 	if err := exec(nil, `UPDATE signal_suppressions SET scope_id = ? WHERE network_id = ? AND scope_type = 'host' AND scope_id = ?`, targetID, networkID, sourceID); err != nil {
+		return st, err
+	}
+	if err := exec(&st.ExemptionsMoved, `UPDATE flow_exemptions SET scope_id = ? WHERE network_id = ? AND scope_type = 'host' AND scope_id = ?`, targetID, networkID, sourceID); err != nil {
 		return st, err
 	}
 

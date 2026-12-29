@@ -20,6 +20,11 @@ import (
 
 var ErrBatchTooLarge = errors.New("single batch size exceeds spool max_bytes")
 
+// ErrUnencodable reports a permanent serialization failure (an event or the
+// health record cannot be JSON-encoded). Retrying the same input can never
+// succeed; callers must isolate the offending record instead of retrying.
+var ErrUnencodable = errors.New("spool: batch cannot be serialized")
+
 type State struct {
 	BootEpoch   string          `json:"boot_epoch"`
 	NextSeq     int64           `json:"next_seq"`
@@ -179,7 +184,7 @@ func (s *Spool) Append(events []protocol.TelemetryEvent, health *protocol.AgentH
 
 	hash, err := protocol.ComputeEventsHash(events)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %v", ErrUnencodable, err)
 	}
 
 	if s.pending != nil {
@@ -211,7 +216,7 @@ func (s *Spool) Append(events []protocol.TelemetryEvent, health *protocol.AgentH
 	}
 	data, err := json.Marshal(batch)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %v", ErrUnencodable, err)
 	}
 	if int64(len(data)) > s.maxBytes {
 		return nil, fmt.Errorf("%w (%d > %d)", ErrBatchTooLarge, len(data), s.maxBytes)

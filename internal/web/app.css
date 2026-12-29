@@ -343,3 +343,11 @@ kbd { font: 11px var(--mono); border: 1px solid var(--border-2); border-bottom-w
 .rev-card { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
 .impact { display: grid; gap: 6px; }
 .impact-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; font-size: 12px; }
+
+/* Review inbox bulk triage */
+.filter-bar select, .filter-bar input { min-width: 0; }
+.bulk-bar { position: sticky; top: 0; z-index: 5; background: var(--bg); padding: 6px 0; border-bottom: 1px solid var(--border); }
+td.sel-cell, th:first-child input[type=checkbox] { width: 28px; }
+td.sel-cell input, th input[type=checkbox] { accent-color: var(--accent); cursor: pointer; }
+.bulk-count { margin: 10px 0; font-size: 15px; }
+.bulk-sample { max-height: 160px; overflow: auto; }

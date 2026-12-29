@@ -340,13 +340,13 @@ func (s *Store) UpsertHost(ctx context.Context, h store.HostRecord) error {
 			INSERT INTO hosts (id, network_id, display_name, role, mode, protected, agent_autonomy, notes, created_at, updated_at)
 			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT(network_id, id) DO UPDATE SET
-				display_name = excluded.display_name,
-				role = excluded.role,
-				mode = CASE WHEN hosts.mode_locked = 1 THEN hosts.mode ELSE excluded.mode END,
-				protected = CASE WHEN hosts.mode_locked = 1 THEN hosts.protected ELSE excluded.protected END,
-				agent_autonomy = CASE WHEN hosts.mode_locked = 1 THEN hosts.agent_autonomy ELSE excluded.agent_autonomy END,
-				notes = excluded.notes,
-				updated_at = excluded.updated_at
+				display_name = CASE WHEN hosts.mode_locked = 1 OR hosts.name_source = 'operator' THEN hosts.display_name ELSE excluded.display_name END,
+				role = CASE WHEN hosts.mode_locked = 1 OR hosts.name_source = 'operator' THEN hosts.role ELSE excluded.role END,
+				mode = CASE WHEN hosts.mode_locked = 1 OR hosts.name_source = 'operator' THEN hosts.mode ELSE excluded.mode END,
+				protected = CASE WHEN hosts.mode_locked = 1 OR hosts.name_source = 'operator' THEN hosts.protected ELSE excluded.protected END,
+				agent_autonomy = CASE WHEN hosts.mode_locked = 1 OR hosts.name_source = 'operator' THEN hosts.agent_autonomy ELSE excluded.agent_autonomy END,
+				notes = CASE WHEN hosts.mode_locked = 1 OR hosts.name_source = 'operator' THEN hosts.notes ELSE excluded.notes END,
+				updated_at = CASE WHEN hosts.mode_locked = 1 OR hosts.name_source = 'operator' THEN hosts.updated_at ELSE excluded.updated_at END
 		`, h.ID, h.NetworkID, h.DisplayName, h.Role, h.Mode, prot, h.AgentAutonomy, h.Notes, store.FormatTime(h.CreatedAt), store.FormatTime(h.UpdatedAt))
 		return err
 	})
@@ -721,11 +721,11 @@ func (s *Store) UpsertFlowSummary(ctx context.Context, f store.FlowSummaryRecord
 			return err
 		}
 		err = tx.QueryRowContext(ctx, `
-			SELECT bytes_out, bytes_in, sni, http_host, matched_domain
+			SELECT bytes_out, bytes_in, sni, http_host, matched_domain, duration_sec
 			FROM flow_summaries
 			WHERE network_id = ? AND agent_id = ? AND sensor_instance_id = ? AND sensor_run_id = ? AND sensor_flow_id = ?`,
 			f.NetworkID, f.AgentID, f.SensorInstanceID, f.SensorRunID, f.SensorFlowID).
-			Scan(&prevOut, &prevIn, &prevSNI, &prevHost, &prevMatched)
+			Scan(&prevOut, &prevIn, &prevSNI, &prevHost, &prevMatched, &res.PrevDurationSec)
 		if err == nil {
 			if f.BytesOut > prevOut {
 				res.DeltaBytesOut = f.BytesOut - prevOut
@@ -930,30 +930,34 @@ func (s *Store) UpsertBaseline(ctx context.Context, b store.BaselineRecord) (boo
 	var isNew bool
 	err := s.withWriteTx(ctx, func(tx *sql.Tx) error {
 		var existingID, existingSources string
+		var existingExempt bool
 		var err error
 		if b.HostID, err = resolveWriteHost(ctx, tx, b.NetworkID, b.HostID); err != nil {
 			return err
 		}
 		err = tx.QueryRowContext(ctx, `
-			SELECT id, signal_sources FROM egress_baselines
+			SELECT id, signal_sources, exempt_only FROM egress_baselines
 			WHERE network_id = ? AND host_id = ? AND target_type = ? AND target = ? AND l4_proto = ? AND dst_port = ?`,
-			b.NetworkID, b.HostID, b.TargetType, b.Target, b.L4Proto, b.DstPort).Scan(&existingID, &existingSources)
+			b.NetworkID, b.HostID, b.TargetType, b.Target, b.L4Proto, b.DstPort).Scan(&existingID, &existingSources, &existingExempt)
 		if errors.Is(err, sql.ErrNoRows) {
 			isNew = true
 			if b.HitCount <= 0 {
 				b.HitCount = 1
 			}
 			_, err = tx.ExecContext(ctx, `
-				INSERT INTO egress_baselines (id, network_id, host_id, target_type, target, etld_plus_one, l4_proto, dst_port, signal_sources, first_seen, last_seen, hit_count, bytes_out_total, bytes_in_total, max_flow_duration_sec, beacon_score)
-				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				INSERT INTO egress_baselines (id, network_id, host_id, target_type, target, etld_plus_one, l4_proto, dst_port, signal_sources, first_seen, last_seen, hit_count, bytes_out_total, bytes_in_total, max_flow_duration_sec, beacon_score, exempt_only)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 				b.ID, b.NetworkID, b.HostID, b.TargetType, b.Target, b.ETLDPlusOne, b.L4Proto, b.DstPort,
 				store.MergeCSV("", b.SignalSources), store.FormatTime(b.FirstSeen), store.FormatTime(b.LastSeen),
-				b.HitCount, b.BytesOutTotal, b.BytesInTotal, b.MaxFlowDurationSec, b.BeaconScore)
+				b.HitCount, b.BytesOutTotal, b.BytesInTotal, b.MaxFlowDurationSec, b.BeaconScore, b.ExemptOnly)
 			return err
 		}
 		if err != nil {
 			return err
 		}
+		// The first eligible sighting of an exempt-only key is its first
+		// reviewable sighting: report it as new.
+		isNew = existingExempt && !b.ExemptOnly
 		inc := b.HitCount
 		if inc <= 0 {
 			inc = 1
@@ -967,10 +971,11 @@ func (s *Store) UpsertBaseline(ctx context.Context, b store.BaselineRecord) (boo
 				bytes_out_total = bytes_out_total + ?,
 				bytes_in_total = bytes_in_total + ?,
 				max_flow_duration_sec = MAX(max_flow_duration_sec, ?),
-				beacon_score = MAX(beacon_score, ?)
+				beacon_score = MAX(beacon_score, ?),
+				exempt_only = exempt_only AND ?
 			WHERE id = ?`,
 			merged, store.FormatTime(b.LastSeen), inc, b.BytesOutTotal, b.BytesInTotal,
-			b.MaxFlowDurationSec, b.BeaconScore, existingID)
+			b.MaxFlowDurationSec, b.BeaconScore, b.ExemptOnly, existingID)
 		return err
 	})
 	return isNew, err
@@ -1005,12 +1010,27 @@ func (s *Store) ListBaselines(ctx context.Context, q store.BaselineQuery) ([]sto
 		pat := "%" + q.Search + "%"
 		args = append(args, pat, pat)
 	}
-	args = append(args, limit, q.Offset)
+	if q.ExactTarget != "" {
+		where = append(where, "target = ?")
+		args = append(args, q.ExactTarget)
+	}
+	if q.FanoutOnly {
+		where = append(where, "signal_sources <> 'dns' AND exempt_only = 0")
+	}
+	order, offset := "last_seen DESC", q.Offset
+	if q.ByID {
+		order, offset = "id ASC", 0
+		if q.AfterID != "" {
+			where = append(where, "id > ?")
+			args = append(args, q.AfterID)
+		}
+	}
+	args = append(args, limit, offset)
 	rows, err := s.readExec(ctx).QueryContext(ctx, `
-		SELECT id, network_id, host_id, target_type, target, etld_plus_one, l4_proto, dst_port, signal_sources, first_seen, last_seen, hit_count, bytes_out_total, bytes_in_total, max_flow_duration_sec, beacon_score
+		SELECT id, network_id, host_id, target_type, target, etld_plus_one, l4_proto, dst_port, signal_sources, first_seen, last_seen, hit_count, bytes_out_total, bytes_in_total, max_flow_duration_sec, beacon_score, exempt_only
 		FROM egress_baselines
 		WHERE `+strings.Join(where, " AND ")+`
-		ORDER BY last_seen DESC
+		ORDER BY `+order+`
 		LIMIT ? OFFSET ?`, args...)
 	if err != nil {
 		return nil, err
@@ -1022,7 +1042,7 @@ func (s *Store) ListBaselines(ctx context.Context, q store.BaselineQuery) ([]sto
 		var fAt, lAt string
 		if err := rows.Scan(&r.ID, &r.NetworkID, &r.HostID, &r.TargetType, &r.Target, &r.ETLDPlusOne,
 			&r.L4Proto, &r.DstPort, &r.SignalSources, &fAt, &lAt, &r.HitCount,
-			&r.BytesOutTotal, &r.BytesInTotal, &r.MaxFlowDurationSec, &r.BeaconScore); err != nil {
+			&r.BytesOutTotal, &r.BytesInTotal, &r.MaxFlowDurationSec, &r.BeaconScore, &r.ExemptOnly); err != nil {
 			return nil, err
 		}
 		r.FirstSeen = store.ParseTime(fAt)
@@ -1161,6 +1181,18 @@ func (s *Store) ListReviewItems(ctx context.Context, q store.ReviewQuery) ([]sto
 		where = append(where, "target = ?")
 		args = append(args, q.Target)
 	}
+	if q.TargetType != "" {
+		where = append(where, "target_type = ?")
+		args = append(args, q.TargetType)
+	}
+	if q.L4Proto != "" {
+		where = append(where, "l4_proto = ?")
+		args = append(args, q.L4Proto)
+	}
+	if q.DstPort != nil {
+		where = append(where, "dst_port = ?")
+		args = append(args, *q.DstPort)
+	}
 	if q.MinRisk > 0 {
 		where = append(where, "risk_score >= ?")
 		args = append(args, q.MinRisk)
@@ -1169,12 +1201,23 @@ func (s *Store) ListReviewItems(ctx context.Context, q store.ReviewQuery) ([]sto
 		where = append(where, "EXISTS (SELECT 1 FROM json_each(review_items.trigger_reasons_json) WHERE value = ?)")
 		args = append(args, q.TriggerReason)
 	}
-	args = append(args, limit, q.Offset)
+	if q.ActiveOnly {
+		where = append(where, "status IN ('new', 'enriching', 'agent_triaged', 'needs_human')")
+	}
+	order, offset := "risk_score DESC, updated_at DESC", q.Offset
+	if q.ByID {
+		order, offset = "id ASC", 0
+		if q.AfterID != "" {
+			where = append(where, "id > ?")
+			args = append(args, q.AfterID)
+		}
+	}
+	args = append(args, limit, offset)
 	rows, err := s.readExec(ctx).QueryContext(ctx, `
 		SELECT id, network_id, host_id, target_type, target, l4_proto, dst_port, trigger_reasons_json, status, risk_score, version, evidence_digest, evidence_json, occurrence_count, created_at, updated_at, resolved_at, resolved_by, resolution, resolution_note
 		FROM review_items
 		WHERE `+strings.Join(where, " AND ")+`
-		ORDER BY risk_score DESC, updated_at DESC
+		ORDER BY `+order+`
 		LIMIT ? OFFSET ?`, args...)
 	if err != nil {
 		return nil, err
@@ -1703,6 +1746,11 @@ func (s *Store) PruneRetention(ctx context.Context, cfg config.RetentionConfig, 
 	}
 	stats.AlertsDeleted = sentDeleted + failedDeleted
 	if stats.NoncesDeleted, err = delChunked("confirmation_nonces", `expires_at < ?`, store.FormatTime(nowUTC.Add(-24*time.Hour))); err != nil {
+		return stats, err
+	}
+	// External TI decisions are inert once expired (matching already filters
+	// expires_at > now); keep a 24h forensic tail, then prune in bounded chunks.
+	if stats.ExternalDecisionsDeleted, err = delChunked("external_decisions", `expires_at < ?`, store.FormatTime(nowUTC.Add(-24*time.Hour))); err != nil {
 		return stats, err
 	}
 	// Note: idempotency_ledger is intentionally NOT pruned so policy write

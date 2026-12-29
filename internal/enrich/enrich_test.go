@@ -56,6 +56,6 @@ func TestEnqueueRateLimitsForcedRefresh(t *testing.T) {
 		t.Fatal("forced re-enrichment of the same registrable domain must be rate limited")
 	}
 	if e.Enqueue("raw_ip", "203.0.113.1", false) {
-		t.Fatal("raw-IP targets are not RDAP-enriched")
+		t.Fatal("documentation-range (non-public) raw IPs must never be enriched")
 	}
 }

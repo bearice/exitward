@@ -37,7 +37,13 @@ const evictScanLimit = 64
 // All methods are safe for concurrent use. Evaluate/Commit pairs issued
 // concurrently are each applied atomically (last commit wins per key).
 type AlertController struct {
-	rules        []compiledRule
+	// rules is the active rule set (static YAML filters followed by any
+	// server-pushed filters). It is replaced wholesale by SetServerFilters and
+	// read under mu; a txn keeps the slice it evaluated against so hit counts
+	// never index into a swapped set.
+	rules        []*compiledRule
+	static       []config.AlertFilterRule
+	serverCount  int
 	globalWindow time.Duration
 	maxKeys      int
 	now          func() time.Time
@@ -82,6 +88,7 @@ type compiledRule struct {
 	domSuffix string
 	prefixes  []netip.Prefix
 	ports     []int
+	l4proto   string
 	window    time.Duration
 	hits      atomic.Int64
 }
@@ -120,10 +127,22 @@ func NewAlertController(cfg config.AlertControlConfig) (*AlertController, error)
 	if c.maxKeys <= 0 {
 		c.maxKeys = config.DefaultMaxCoalesceKeys
 	}
-	c.rules = make([]compiledRule, len(cfg.Filters))
-	for i, r := range cfg.Filters {
-		cr := &c.rules[i]
-		cr.label = r.Label(i)
+	c.static = append([]config.AlertFilterRule(nil), cfg.Filters...)
+	rules, err := c.compile(cfg.Filters, 0, "")
+	if err != nil {
+		return nil, err
+	}
+	c.rules = rules
+	return c, nil
+}
+
+// compile turns validated rules into match-ready form. idxBase offsets the
+// fallback "filters[i]" label; labelPrefix tags server-pushed rules.
+func (c *AlertController) compile(filters []config.AlertFilterRule, idxBase int, labelPrefix string) ([]*compiledRule, error) {
+	out := make([]*compiledRule, 0, len(filters))
+	for i, r := range filters {
+		cr := &compiledRule{}
+		cr.label = labelPrefix + r.Label(idxBase+i)
 		cr.reason = r.Reason
 		cr.action = r.Action
 		cr.sid = r.SID
@@ -143,31 +162,89 @@ func NewAlertController(cfg config.AlertControlConfig) (*AlertController, error)
 			cr.domSuffix = d
 		}
 		for _, s := range r.SrcCIDRs {
-			p, err := netip.ParsePrefix(strings.TrimSpace(s))
+			p, err := domain.CanonicalPrefix(s)
 			if err != nil {
 				return nil, fmt.Errorf("rule %s: src_cidr: %w", cr.label, err)
 			}
-			cr.prefixes = append(cr.prefixes, canonicalPrefix(p))
+			cr.prefixes = append(cr.prefixes, p)
 		}
 		cr.ports = append([]int(nil), r.DstPorts...)
+		if p := config.NormalizeL4Proto(r.L4Proto); p != "any" {
+			cr.l4proto = p
+		}
 		if r.Action == config.AlertActionCoalesce {
 			switch {
 			case r.WindowSec > 0:
 				cr.window = time.Duration(r.WindowSec) * time.Second
-			case cfg.CoalesceWindowSec > 0:
+			case c.globalWindow > 0:
 				cr.window = c.globalWindow
 			default:
 				cr.window = config.DefaultAlertCoalesceWindowSec * time.Second
 			}
 		}
+		out = append(out, cr)
 	}
-	return c, nil
+	return out, nil
 }
 
-// Enabled reports whether the controller can ever drop or coalesce anything.
-func (c *AlertController) Enabled() bool {
-	return c != nil && (len(c.rules) > 0 || c.globalWindow > 0)
+// SetServerFilters atomically replaces the server-pushed rule set (merged
+// after the static YAML filters, which keep precedence). The merged set is
+// validated first; on error the previous rules stay active. Coalesce windows
+// already open are kept. Rule hit counters restart for the new set.
+func (c *AlertController) SetServerFilters(filters []config.AlertFilterRule) error {
+	if c == nil {
+		return fmt.Errorf("alert controller is nil")
+	}
+	c.mu.Lock()
+	static := c.static
+	c.mu.Unlock()
+	merged := append(append([]config.AlertFilterRule(nil), static...), filters...)
+	if err := (config.AlertControlConfig{Filters: merged}).Validate(); err != nil {
+		return err
+	}
+	staticRules, err := c.compile(static, 0, "")
+	if err != nil {
+		return err
+	}
+	serverRules, err := c.compile(filters, 0, "server:")
+	if err != nil {
+		return err
+	}
+	c.mu.Lock()
+	// Keep the live static rule objects (and their hit counters).
+	if len(c.rules) >= len(static) {
+		staticRules = c.rules[:len(static):len(static)]
+	}
+	next := make([]*compiledRule, 0, len(staticRules)+len(serverRules))
+	next = append(next, staticRules...)
+	next = append(next, serverRules...)
+	c.rules = next
+	c.serverCount = len(serverRules)
+	c.mu.Unlock()
+	return nil
 }
+
+// ServerFilterCount returns how many server-pushed rules are active.
+func (c *AlertController) ServerFilterCount() int {
+	if c == nil {
+		return 0
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.serverCount
+}
+
+// Enabled reports whether the controller can currently drop or coalesce anything.
+func (c *AlertController) Enabled() bool {
+	if c == nil {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.enabledLocked()
+}
+
+func (c *AlertController) enabledLocked() bool { return len(c.rules) > 0 || c.globalWindow > 0 }
 
 // SetClock overrides the wall clock used when an event has no timestamp (tests).
 func (c *AlertController) SetClock(now func() time.Time) {
@@ -187,6 +264,7 @@ func (c *AlertController) Filter(events []protocol.TelemetryEvent) []protocol.Te
 // AlertTxn is the staged effect of one Evaluate call.
 type AlertTxn struct {
 	c         *AlertController
+	rules     []*compiledRule
 	staged    map[coalesceKey]*stagedEntry
 	order     []coalesceKey
 	dropped   int64
@@ -224,11 +302,15 @@ func (t *AlertTxn) Coalesced() int64 {
 // Metadata map.
 func (c *AlertController) Evaluate(events []protocol.TelemetryEvent) ([]protocol.TelemetryEvent, *AlertTxn) {
 	txn := &AlertTxn{c: c}
-	if !c.Enabled() {
+	if c == nil {
 		return events, txn
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if !c.enabledLocked() {
+		return events, txn
+	}
+	txn.rules = c.rules
 
 	out := make([]protocol.TelemetryEvent, 0, len(events))
 	for _, ev := range events {
@@ -241,15 +323,15 @@ func (c *AlertController) Evaluate(events []protocol.TelemetryEvent) ([]protocol
 		sid, hasSID := signalSID(sig)
 
 		ruleIdx := -1
-		for i := range c.rules {
-			if c.rules[i].matches(sig, sid, hasSID, normDomain) {
+		for i := range txn.rules {
+			if txn.rules[i].matches(sig, sid, hasSID, normDomain) {
 				ruleIdx = i
 				break
 			}
 		}
 		var window time.Duration
 		if ruleIdx >= 0 {
-			r := &c.rules[ruleIdx]
+			r := txn.rules[ruleIdx]
 			if r.action == config.AlertActionDrop {
 				txn.dropped++
 				txn.hit(ruleIdx)
@@ -364,7 +446,7 @@ func (t *AlertTxn) Commit() {
 		c.pendCoalesced.Add(t.coalesced)
 	}
 	for idx, n := range t.ruleHits {
-		c.rules[idx].hits.Add(n)
+		t.rules[idx].hits.Add(n)
 	}
 }
 
@@ -399,9 +481,9 @@ func (c *AlertController) Snapshot() AlertStats {
 	}
 	c.mu.Lock()
 	s.ActiveKeys = len(c.entries)
+	rules := c.rules
 	c.mu.Unlock()
-	for i := range c.rules {
-		r := &c.rules[i]
+	for _, r := range rules {
 		s.Rules = append(s.Rules, RuleStats{Label: r.label, Action: r.action, Reason: r.reason, Hits: r.hits.Load()})
 	}
 	return s
@@ -444,6 +526,9 @@ func (r *compiledRule) matches(sig *protocol.ExternalSignal, sid int64, hasSID b
 		if !ok {
 			return false
 		}
+	}
+	if r.l4proto != "" && config.NormalizeL4Proto(sig.L4Proto) != r.l4proto {
+		return false
 	}
 	if len(r.ports) > 0 {
 		ok := false
@@ -551,16 +636,6 @@ func canonicalIPString(raw string) string {
 		return addr.String()
 	}
 	return strings.TrimSpace(raw)
-}
-
-// canonicalPrefix masks p and rewrites an IPv4-mapped IPv6 prefix
-// (::ffff:a.b.c.d/96+n) to the equivalent IPv4 prefix (a.b.c.d/n), because
-// signal addresses are unmapped before matching.
-func canonicalPrefix(p netip.Prefix) netip.Prefix {
-	if p.Addr().Is4In6() && p.Bits() >= 96 {
-		return netip.PrefixFrom(p.Addr().Unmap(), p.Bits()-96).Masked()
-	}
-	return p.Masked()
 }
 
 func withMetadata(ev protocol.TelemetryEvent, k, v string) protocol.TelemetryEvent {

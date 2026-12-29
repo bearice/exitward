@@ -15,6 +15,7 @@ import (
 	"github.com/bearice/exitward/internal/authz"
 	"github.com/bearice/exitward/internal/config"
 	"github.com/bearice/exitward/internal/domain"
+	"github.com/bearice/exitward/internal/dyntriage"
 	"github.com/bearice/exitward/internal/protocol"
 	"github.com/bearice/exitward/internal/store"
 	"github.com/bearice/exitward/internal/suppression"
@@ -33,7 +34,29 @@ type pendingRawFlow struct {
 	flowStartAt      time.Time
 	reconcileAt      time.Time
 	inserted         bool
+	prevDurSec       int
+
+	// claimed marks an entry a ReconcilePending pass is currently finalizing;
+	// it stays in Engine.pendingRaw until its transaction commits. failures
+	// counts this entry's own failed reconcile transactions (bounded by
+	// maxPendingRawFailures; a deliberate drop is returned as an error).
+	claimed  bool
+	failures int
 }
+
+// maxPendingRaw bounds the DNS-grace buffer; past it flows finalize inline.
+const maxPendingRaw = 4096
+
+// maxPendingRawFailures drops a buffered flow after this many rolled-back
+// reconcile attempts so one poisoned entry cannot wedge the buffer forever.
+const maxPendingRawFailures = 5
+
+// stagedRawKey carries the per-transaction DNS-grace staging buffer. Entries
+// join Engine.pendingRaw only after the batch transaction commits, so a
+// rolled-back (or retried) batch never leaves a buffered flow behind.
+type stagedRawKey struct{}
+
+type stagedRaw struct{ items []pendingRawFlow }
 
 // EnrichmentEnqueuer is the optional asynchronous enricher hook.
 type EnrichmentEnqueuer interface {
@@ -61,12 +84,6 @@ type ExportedAnomaly struct {
 	Evidence   map[string]any
 }
 
-type compiledExempt struct {
-	rule      config.FlowExemptRule
-	srcRanges []config.PortRange
-	dstRanges []config.PortRange
-}
-
 // cidrHost maps a configured static_hosts[].cidrs prefix onto its logical host.
 type cidrHost struct {
 	prefix netip.Prefix
@@ -80,15 +97,19 @@ type Engine struct {
 	macToHost    map[string]map[string]string // network_id -> lowercase MAC -> host_id
 	cidrHosts    map[string][]cidrHost        // network_id -> cidr_map, most-specific first
 	ignoreSIDs   map[int]struct{}
-	exempt       []compiledExempt
-	beacon       config.BeaconConfig
+	exempt       []dyntriage.CompiledExemption // static YAML triage.exempt_flows (read-only fallback)
+	triageYAML   dyntriage.Effective           // static YAML triage defaults
 	networkIDs   []string
+	// tiNetworks lists networks with a read-only external decision feed
+	// (crowdsec_lapi); ti_hit lookups are skipped entirely elsewhere.
+	tiNetworks map[string]struct{}
 
 	enricher EnrichmentEnqueuer
 	exporter AnomalyExporter
 
-	mu         sync.Mutex
-	pendingRaw []pendingRawFlow
+	mu             sync.Mutex
+	pendingRaw     []*pendingRawFlow
+	pendingDropped int64 // buffered flows dropped after repeated reconcile failures
 }
 
 func New(st store.Store, cfg *config.ServerConfig) *Engine {
@@ -131,14 +152,7 @@ func New(st store.Store, cfg *config.ServerConfig) *Engine {
 	for _, sid := range cfg.Triage.IgnoreAlertSIDs {
 		ignoreSIDs[sid] = struct{}{}
 	}
-	exempt := make([]compiledExempt, 0, len(cfg.Triage.ExemptFlows))
-	for _, r := range cfg.Triage.ExemptFlows {
-		ce := compiledExempt{rule: r}
-		// Config validation rejects malformed ranges at load; ignore here defensively.
-		ce.srcRanges, _ = config.ParsePortRanges(r.SrcPortRanges)
-		ce.dstRanges, _ = config.ParsePortRanges(r.DstPortRanges)
-		exempt = append(exempt, ce)
-	}
+	exempt := dyntriage.CompileStatic(cfg.Triage.ExemptFlows)
 	netSet := map[string]struct{}{}
 	for _, n := range cfg.Networks {
 		netSet[n.ID] = struct{}{}
@@ -155,7 +169,12 @@ func New(st store.Store, cfg *config.ServerConfig) *Engine {
 			nets = append(nets, id)
 		}
 	}
+	tiNetworks := map[string]struct{}{}
+	if cfg.CrowdSecLAPI.Enabled && strings.TrimSpace(cfg.CrowdSecLAPI.NetworkID) != "" {
+		tiNetworks[cfg.CrowdSecLAPI.NetworkID] = struct{}{}
+	}
 	return &Engine{
+		tiNetworks:   tiNetworks,
 		store:        st,
 		cfg:          cfg,
 		networkCIDRs: cidrs,
@@ -163,7 +182,7 @@ func New(st store.Store, cfg *config.ServerConfig) *Engine {
 		cidrHosts:    cidrHosts,
 		ignoreSIDs:   ignoreSIDs,
 		exempt:       exempt,
-		beacon:       cfg.Triage.Beacon.WithDefaults(),
+		triageYAML:   dyntriage.Defaults(cfg.Triage),
 		networkIDs:   nets,
 	}
 }
@@ -225,10 +244,22 @@ func (e *Engine) ProcessBatch(ctx context.Context, agent *authz.AgentPrincipal, 
 
 	var resp *protocol.IngestResponse
 	var claimed bool
+	pend := &pendingEnrichments{}
+	staged := &stagedRaw{}
 	err := e.store.WithBatchTx(ctx, func(txCtx context.Context) error {
+		// DNS-grace buffering is staged per attempt and published on commit.
+		staged.items = nil
+		txCtx = context.WithValue(txCtx, stagedRawKey{}, staged)
 		// Active suppressions are loaded lazily at most once per batch (fresh
 		// for every batch, so there is no cross-batch staleness).
 		txCtx = context.WithValue(txCtx, batchSuppressionsKey{}, &batchSuppressions{})
+		// DB flow exemptions and per-network triage settings follow the same
+		// lazy once-per-batch discipline (no per-event queries).
+		txCtx = withBatchTriage(txCtx)
+		// Enrichment lookups are queued only after the batch commits so the
+		// enricher never observes (or races) uncommitted baselines/reviews.
+		pend.reset()
+		txCtx = context.WithValue(txCtx, pendingEnrichKey{}, pend)
 		dup, err := e.store.BeginIngestBatch(txCtx, agent.AgentID, batch.BootEpoch, batch.BatchSeq, batch.PayloadSHA256, len(batch.Events))
 		if err != nil {
 			return err
@@ -288,6 +319,8 @@ func (e *Engine) ProcessBatch(ctx context.Context, agent *authz.AgentPrincipal, 
 	}
 
 	if !resp.Duplicate {
+		e.publishPendingRaw(staged.items)
+		e.flushEnrichments(ctx, pend)
 		_ = e.ReconcilePending(ctx, time.Now().UTC())
 	}
 
@@ -373,6 +406,16 @@ func (e *Engine) processEvent(ctx context.Context, agent *authz.AgentPrincipal, 
 			return nil
 		}
 		cnameJSON, _ := json.Marshal(ev.DNS.CNAMEChain)
+		// Answer attribution: an address is linked to qname only when its
+		// owner is qname or a name in the reported CNAME chain. Records with
+		// unrelated owners (injected RRs) are ignored; an empty owner (older
+		// sensors) is attributed to qname.
+		related := map[string]bool{qname: true}
+		for _, cn := range ev.DNS.CNAMEChain {
+			if n, err := domain.Normalize(cn); err == nil {
+				related[n] = true
+			}
+		}
 		if len(ev.DNS.Answers) == 0 {
 			return e.store.InsertDNSObservation(ctx, store.DNSObservationRecord{
 				AgentID:      agent.AgentID,
@@ -391,6 +434,11 @@ func (e *Engine) processEvent(ctx context.Context, agent *authz.AgentPrincipal, 
 			})
 		}
 		for _, ans := range ev.DNS.Answers {
+			if ans.Owner != "" {
+				if o, err := domain.Normalize(ans.Owner); err != nil || !related[o] {
+					continue
+				}
+			}
 			resAddr, ok := domain.CanonicalIP(ans.RData)
 			if !ok {
 				continue
@@ -437,7 +485,11 @@ func (e *Engine) processEvent(ctx context.Context, agent *authz.AgentPrincipal, 
 			return err
 		}
 		l4 := config.NormalizeL4Proto(ev.L7.L4Proto)
-		if exempt, skipBase := e.matchExemptFlow(agent.NetworkID, host.ID, l4, ev.L7.SrcPort, ev.L7.DstPort); exempt {
+		exempt, skipBase, err := e.matchExemptFlow(ctx, agent.NetworkID, host, l4, ev.L7.SrcPort, ev.L7.DstPort)
+		if err != nil {
+			return err
+		}
+		if exempt {
 			if skipBase {
 				return nil
 			}
@@ -449,7 +501,7 @@ func (e *Engine) processEvent(ctx context.Context, agent *authz.AgentPrincipal, 
 				sigSrc = "http_host"
 			}
 			if norm, err := domain.Normalize(rawName); err == nil {
-				return e.recordObservation(ctx, host, "domain", norm, l4, ev.L7.DstPort, sigSrc, 0, 0, 0, obsAt, false, true, nil)
+				return e.recordObservation(withExemptSighting(ctx), host, "domain", norm, l4, ev.L7.DstPort, sigSrc, 0, 0, 0, obsAt, false, true, nil)
 			}
 			return nil
 		}
@@ -534,13 +586,25 @@ func (e *Engine) processEvent(ctx context.Context, agent *authz.AgentPrincipal, 
 		}
 
 		if missingSNI {
-			if ev.L7.AppProto == "quic" && e.cfg.Triage.SuppressQUICNoSNI {
+			ts, err := e.triageSettings(ctx, agent.NetworkID)
+			if err != nil {
+				return err
+			}
+			if ev.L7.AppProto == "quic" && ts.SuppressQUICNoSNI {
 				suppress = true
 				sigSrc = "quic_no_sni"
 			} else {
 				reasons = append(reasons, "no_sni")
 				risk = 75
 			}
+		}
+
+		tiDomain := ""
+		if targetType == "domain" {
+			tiDomain = target
+		}
+		if err := e.checkThreatIntel(ctx, host, dstAddr, tiDomain, l4, ev.L7.DstPort, sigSrc, obsAt); err != nil {
+			return err
 		}
 
 		if len(reasons) > 0 {
@@ -573,11 +637,15 @@ func (e *Engine) processEvent(ctx context.Context, agent *authz.AgentPrincipal, 
 
 		fl := *ev.Flow
 		fl.L4Proto = config.NormalizeL4Proto(fl.L4Proto)
-		if exempt, skipBase := e.matchExemptFlow(agent.NetworkID, host.ID, fl.L4Proto, fl.SrcPort, fl.DstPort); exempt {
+		exempt, skipBase, err := e.matchExemptFlow(ctx, agent.NetworkID, host, fl.L4Proto, fl.SrcPort, fl.DstPort)
+		if err != nil {
+			return err
+		}
+		if exempt {
 			if skipBase {
 				return nil
 			}
-			return e.recordObservation(ctx, host, "raw_ip", dstAddr.String(), fl.L4Proto, fl.DstPort, "exempt_flow", fl.BytesOut, fl.BytesIn, fl.DurationSec, flowStart, false, true, nil)
+			return e.recordObservation(withExemptSighting(ctx), host, "raw_ip", dstAddr.String(), fl.L4Proto, fl.DstPort, "exempt_flow", fl.BytesOut, fl.BytesIn, fl.DurationSec, flowStart, false, true, nil)
 		}
 
 		dnsRecs, err := e.store.LookupRecentDNS(ctx, agent.NetworkID, host.ID, dstAddr.String(), flowStart, 2*time.Hour)
@@ -619,47 +687,55 @@ func (e *Engine) processEvent(ctx context.Context, agent *authz.AgentPrincipal, 
 			return err
 		}
 
+		tiDomain := matchedDomain
+		if flowRes.ExistingDomain != "" {
+			if norm, err := domain.Normalize(flowRes.ExistingDomain); err == nil {
+				tiDomain = norm
+			}
+		}
+		if err := e.checkThreatIntel(ctx, host, dstAddr, tiDomain, fl.L4Proto, fl.DstPort, "flow", flowStart); err != nil {
+			return err
+		}
+
 		// Rank direct L7 evidence (existing SNI/HTTP Host on the flow) ahead of DNS.
 		if flowRes.ExistingDomain != "" {
 			if norm, err := domain.Normalize(flowRes.ExistingDomain); err == nil {
 				if err := e.recordObservation(ctx, host, "domain", norm, fl.L4Proto, fl.DstPort, "l7,flow", flowRes.DeltaBytesOut, flowRes.DeltaBytesIn, fl.DurationSec, flowStart, false, false, nil); err != nil {
 					return err
 				}
-				return e.scoreBeacon(ctx, host, "domain", norm, fl.L4Proto, fl.DstPort, flowStart, fl.DurationSec, flowRes.Inserted)
+				return e.scoreBeacon(ctx, host, "domain", norm, fl.L4Proto, fl.DstPort, flowStart, fl.DurationSec, flowRes.Inserted, flowRes.PrevDurationSec)
 			}
 		}
 		if matchedDomain != "" {
 			if err := e.recordObservation(ctx, host, "domain", matchedDomain, fl.L4Proto, fl.DstPort, "dns,flow", flowRes.DeltaBytesOut, flowRes.DeltaBytesIn, fl.DurationSec, flowStart, false, false, nil); err != nil {
 				return err
 			}
-			return e.scoreBeacon(ctx, host, "domain", matchedDomain, fl.L4Proto, fl.DstPort, flowStart, fl.DurationSec, flowRes.Inserted)
+			return e.scoreBeacon(ctx, host, "domain", matchedDomain, fl.L4Proto, fl.DstPort, flowStart, fl.DurationSec, flowRes.Inserted, flowRes.PrevDurationSec)
 		}
 
 		grace := time.Duration(e.cfg.Limits.DNSReconcileGraceSec) * time.Second
 		now := time.Now().UTC()
 		if grace > 0 && now.Sub(flowStart) < grace {
-			e.mu.Lock()
-			if len(e.pendingRaw) < 4096 {
-				e.pendingRaw = append(e.pendingRaw, pendingRawFlow{
-					networkID:        agent.NetworkID,
-					agentID:          agent.AgentID,
-					sensorInstanceID: ev.SensorInstanceID,
-					sensorRunID:      ev.SensorRunID,
-					sensorFlowID:     flowID,
-					host:             host,
-					flow:             fl,
-					deltaBytesOut:    flowRes.DeltaBytesOut,
-					deltaBytesIn:     flowRes.DeltaBytesIn,
-					flowStartAt:      flowStart,
-					reconcileAt:      now.Add(grace),
-					inserted:         flowRes.Inserted,
-				})
-				e.mu.Unlock()
+			p := pendingRawFlow{
+				networkID:        agent.NetworkID,
+				agentID:          agent.AgentID,
+				sensorInstanceID: ev.SensorInstanceID,
+				sensorRunID:      ev.SensorRunID,
+				sensorFlowID:     flowID,
+				host:             host,
+				flow:             fl,
+				deltaBytesOut:    flowRes.DeltaBytesOut,
+				deltaBytesIn:     flowRes.DeltaBytesIn,
+				flowStartAt:      flowStart,
+				reconcileAt:      now.Add(grace),
+				inserted:         flowRes.Inserted,
+				prevDurSec:       flowRes.PrevDurationSec,
+			}
+			if e.bufferPendingRaw(ctx, p) {
 				return nil
 			}
-			e.mu.Unlock()
 		}
-		return e.finalizeRawIPFlow(ctx, host, fl, flowRes.DeltaBytesOut, flowRes.DeltaBytesIn, flowStart, flowRes.Inserted)
+		return e.finalizeRawIPFlow(ctx, host, fl, flowRes.DeltaBytesOut, flowRes.DeltaBytesIn, flowStart, flowRes.Inserted, flowRes.PrevDurationSec)
 
 	case protocol.EventKindExternalSignal:
 		if ev.Signal == nil {
@@ -899,62 +975,171 @@ func (e *Engine) resolveSignalHost(ctx context.Context, networkID, srcRaw, dstRa
 // ReconcilePending finalizes buffered flows whose bounded DNS-lateness window has elapsed,
 // backfilling flow_summaries.matched_domain when delayed DNS resolves cleanly.
 func (e *Engine) ReconcilePending(ctx context.Context, now time.Time) error {
+	// Claim due entries without removing them: they leave the buffer only
+	// once the reconcile transaction commits, and a rolled-back pass
+	// releases them for the next attempt.
 	e.mu.Lock()
-	var due []pendingRawFlow
-	var remaining []pendingRawFlow
+	var due []*pendingRawFlow
 	for _, p := range e.pendingRaw {
-		if !now.Before(p.reconcileAt) {
+		if !p.claimed && !now.Before(p.reconcileAt) {
+			p.claimed = true
 			due = append(due, p)
-		} else {
-			remaining = append(remaining, p)
 		}
 	}
-	e.pendingRaw = remaining
 	e.mu.Unlock()
 
 	if len(due) == 0 {
 		return nil
 	}
 
-	var firstErr error
-	_ = e.store.WithBatchTx(ctx, func(txCtx context.Context) error {
-		for _, p := range due {
-			dstAddr, ok := domain.CanonicalIP(p.flow.DstIP)
-			if !ok {
-				continue
-			}
-			// The buffered owner may have been merged away while the flow
-			// waited for late DNS: re-resolve to the surviving host.
-			if cur, err := e.store.CurrentHost(txCtx, p.networkID, p.host.ID); err == nil {
-				p.host = cur
-			}
-			dnsRecs, err := e.store.LookupRecentDNS(txCtx, p.networkID, p.host.ID, dstAddr.String(), p.flowStartAt, 2*time.Hour)
-			if err != nil {
-				if firstErr == nil {
-					firstErr = err
+	// Fast path: all due entries in one transaction. If it fails, fall back
+	// to one transaction per entry so only an entry that actually fails is
+	// charged a failure; healthy peers commit independently.
+	var done, dropped []*pendingRawFlow
+	var errs []error
+	if err := e.reconcileTx(ctx, due); err == nil {
+		done = due
+	} else {
+		for _, entry := range due {
+			if err := e.reconcileTx(ctx, []*pendingRawFlow{entry}); err != nil {
+				entry.failures++
+				if entry.failures >= maxPendingRawFailures {
+					dropped = append(dropped, entry)
+					errs = append(errs, fmt.Errorf("reconcile: dropped buffered flow %s after %d failed attempts: %w", entry.sensorFlowID, entry.failures, err))
+				} else {
+					errs = append(errs, err)
 				}
 				continue
 			}
-			if len(dnsRecs) > 0 {
-				dom := dnsRecs[0].QName
-				if err := e.store.UpdateFlowMatchedDomain(txCtx, p.networkID, p.agentID, p.sensorInstanceID, p.sensorRunID, p.sensorFlowID, dom); err != nil && firstErr == nil {
-					firstErr = err
-				}
-				if err := e.recordObservation(txCtx, p.host, "domain", dom, p.flow.L4Proto, p.flow.DstPort, "dns,flow", p.deltaBytesOut, p.deltaBytesIn, p.flow.DurationSec, p.flowStartAt, false, false, nil); err != nil && firstErr == nil {
-					firstErr = err
-				}
-				if err := e.scoreBeacon(txCtx, p.host, "domain", dom, p.flow.L4Proto, p.flow.DstPort, p.flowStartAt, p.flow.DurationSec, p.inserted); err != nil && firstErr == nil {
-					firstErr = err
-				}
-				continue
-			}
-			if err := e.finalizeRawIPFlow(txCtx, p.host, p.flow, p.deltaBytesOut, p.deltaBytesIn, p.flowStartAt, p.inserted); err != nil && firstErr == nil {
-				firstErr = err
+			done = append(done, entry)
+		}
+	}
+
+	e.mu.Lock()
+	remove := make(map[*pendingRawFlow]struct{}, len(done)+len(dropped))
+	for _, p := range done {
+		remove[p] = struct{}{}
+	}
+	for _, p := range dropped {
+		remove[p] = struct{}{}
+	}
+	e.pendingDropped += int64(len(dropped))
+	for _, p := range due {
+		p.claimed = false
+	}
+	kept := e.pendingRaw[:0]
+	for _, p := range e.pendingRaw {
+		if _, ok := remove[p]; ok {
+			continue
+		}
+		kept = append(kept, p)
+	}
+	for i := len(kept); i < len(e.pendingRaw); i++ {
+		e.pendingRaw[i] = nil
+	}
+	e.pendingRaw = kept
+	e.mu.Unlock()
+
+	return errors.Join(errs...)
+}
+
+// PendingDropped is the number of buffered DNS-grace flows deliberately
+// dropped after repeated reconcile failures.
+func (e *Engine) PendingDropped() int64 {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.pendingDropped
+}
+
+// reconcileTx finalizes entries in one batch transaction and publishes the
+// committed side effects only after it commits.
+func (e *Engine) reconcileTx(ctx context.Context, entries []*pendingRawFlow) error {
+	pend := &pendingEnrichments{}
+	err := e.store.WithBatchTx(ctx, func(txCtx context.Context) error {
+		txCtx = withBatchTriage(txCtx)
+		pend.reset()
+		txCtx = context.WithValue(txCtx, pendingEnrichKey{}, pend)
+		for _, entry := range entries {
+			if err := e.reconcileOne(txCtx, *entry); err != nil {
+				return fmt.Errorf("reconcile flow %s: %w", entry.sensorFlowID, err)
 			}
 		}
 		return nil
 	})
-	return firstErr
+	if err != nil {
+		return err
+	}
+	e.flushEnrichments(ctx, pend)
+	return nil
+}
+
+// reconcileOne finalizes one buffered flow inside the reconcile transaction.
+func (e *Engine) reconcileOne(txCtx context.Context, p pendingRawFlow) error {
+	dstAddr, ok := domain.CanonicalIP(p.flow.DstIP)
+	if !ok {
+		return nil
+	}
+	// The buffered owner may have been merged away while the flow
+	// waited for late DNS: re-resolve to the surviving host.
+	if cur, err := e.store.CurrentHost(txCtx, p.networkID, p.host.ID); err == nil {
+		p.host = cur
+	}
+	dnsRecs, err := e.store.LookupRecentDNS(txCtx, p.networkID, p.host.ID, dstAddr.String(), p.flowStartAt, 2*time.Hour)
+	if err != nil {
+		return err
+	}
+	if len(dnsRecs) == 0 {
+		return e.finalizeRawIPFlow(txCtx, p.host, p.flow, p.deltaBytesOut, p.deltaBytesIn, p.flowStartAt, p.inserted, p.prevDurSec)
+	}
+	dom := dnsRecs[0].QName
+	// Late DNS may reveal a domain-scoped TI decision the IP-only
+	// check at ingest could not see.
+	if err := e.checkThreatIntel(txCtx, p.host, dstAddr, dom, p.flow.L4Proto, p.flow.DstPort, "dns,flow", p.flowStartAt); err != nil {
+		return err
+	}
+	if err := e.store.UpdateFlowMatchedDomain(txCtx, p.networkID, p.agentID, p.sensorInstanceID, p.sensorRunID, p.sensorFlowID, dom); err != nil {
+		return err
+	}
+	if err := e.recordObservation(txCtx, p.host, "domain", dom, p.flow.L4Proto, p.flow.DstPort, "dns,flow", p.deltaBytesOut, p.deltaBytesIn, p.flow.DurationSec, p.flowStartAt, false, false, nil); err != nil {
+		return err
+	}
+	return e.scoreBeacon(txCtx, p.host, "domain", dom, p.flow.L4Proto, p.flow.DstPort, p.flowStartAt, p.flow.DurationSec, p.inserted, p.prevDurSec)
+}
+
+// bufferPendingRaw defers a raw-IP flow for late DNS. Inside a batch the
+// entry is staged on the transaction and published only after commit; it
+// reports false when the bounded buffer is full (finalize inline instead).
+func (e *Engine) bufferPendingRaw(ctx context.Context, p pendingRawFlow) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	st, staging := ctx.Value(stagedRawKey{}).(*stagedRaw)
+	used := len(e.pendingRaw)
+	if staging {
+		used += len(st.items)
+	}
+	if used >= maxPendingRaw {
+		return false
+	}
+	if staging {
+		st.items = append(st.items, p)
+		return true
+	}
+	cp := p
+	e.pendingRaw = append(e.pendingRaw, &cp)
+	return true
+}
+
+// publishPendingRaw moves committed staged DNS-grace entries into the buffer.
+func (e *Engine) publishPendingRaw(items []pendingRawFlow) {
+	if len(items) == 0 {
+		return
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for i := range items {
+		cp := items[i]
+		e.pendingRaw = append(e.pendingRaw, &cp)
+	}
 }
 
 // isRejectedTCPProbe reports TCP flows that never carried application data:
@@ -970,17 +1155,21 @@ func isRejectedTCPProbe(fl protocol.FlowSummary) bool {
 	return fl.BytesIn <= 80 && fl.BytesOut <= 320
 }
 
-func (e *Engine) finalizeRawIPFlow(ctx context.Context, host *store.HostRecord, fl protocol.FlowSummary, deltaOut, deltaIn int64, flowStart time.Time, inserted bool) error {
+func (e *Engine) finalizeRawIPFlow(ctx context.Context, host *store.HostRecord, fl protocol.FlowSummary, deltaOut, deltaIn int64, flowStart time.Time, inserted bool, prevDurSec int) error {
 	dstAddr, ok := domain.CanonicalIP(fl.DstIP)
 	if !ok {
 		return nil
 	}
-	if e.cfg.Triage.SuppressZeroReplyRawIP && isRejectedTCPProbe(fl) {
+	ts, err := e.triageSettings(ctx, host.NetworkID)
+	if err != nil {
+		return err
+	}
+	if ts.SuppressZeroReplyRawIP && isRejectedTCPProbe(fl) {
 		// Unanswered SYN retries and firewall-rejected (single RST) TCP attempts never
 		// complete a handshake and cannot carry SNI; skip high-risk raw_ip reviews.
 		return nil
 	}
-	if e.isLowRiskRawIPPort(fl.L4Proto, fl.DstPort) {
+	if ts.IsLowRiskRawIPPort(fl.L4Proto, fl.DstPort) {
 		// Infrastructure protocols like NTP (udp/123) or ICMP ping are recorded in baselines
 		// without escalating to raw_ip or first_seen alerts.
 		return e.recordObservation(ctx, host, "raw_ip", dstAddr.String(), fl.L4Proto, fl.DstPort, "flow_only", deltaOut, deltaIn, fl.DurationSec, flowStart, false, true, nil)
@@ -1006,63 +1195,23 @@ func (e *Engine) finalizeRawIPFlow(ctx context.Context, host *store.HostRecord, 
 	}); err != nil {
 		return err
 	}
-	return e.scoreBeacon(ctx, host, "raw_ip", dstAddr.String(), fl.L4Proto, fl.DstPort, flowStart, fl.DurationSec, inserted)
+	return e.scoreBeacon(ctx, host, "raw_ip", dstAddr.String(), fl.L4Proto, fl.DstPort, flowStart, fl.DurationSec, inserted, prevDurSec)
 }
 
-func (e *Engine) matchExemptFlow(networkID, hostID, proto string, srcPort, dstPort int) (bool, bool) {
-	proto = config.NormalizeL4Proto(proto)
-	for _, ce := range e.exempt {
-		r := ce.rule
-		if r.NetworkID != "" && r.NetworkID != networkID {
-			continue
-		}
-		if r.HostID != "" && r.HostID != hostID {
-			continue
-		}
-		rp := config.NormalizeL4Proto(r.Proto)
-		if rp != "" && rp != "any" && rp != proto {
-			continue
-		}
-		if !portMatches(r.SrcPorts, ce.srcRanges, srcPort) {
-			continue
-		}
-		if !portMatches(r.DstPorts, ce.dstRanges, dstPort) {
-			continue
-		}
-		return true, r.ShouldSkipBaseline()
+// matchExemptFlow combines static YAML triage.exempt_flows (first) with the
+// network's active DB flow_exemptions (loaded at most once per batch).
+func (e *Engine) matchExemptFlow(ctx context.Context, networkID string, host *store.HostRecord, proto string, srcPort, dstPort int) (bool, bool, error) {
+	if ce, ok := dyntriage.FirstMatch(e.exempt, networkID, host, proto, srcPort, dstPort); ok {
+		return true, ce.SkipBaseline, nil
 	}
-	return false, false
-}
-
-// portMatches is true when no port constraint is configured, or the port is
-// listed explicitly or falls in any inclusive range.
-func portMatches(list []int, ranges []config.PortRange, port int) bool {
-	if len(list) == 0 && len(ranges) == 0 {
-		return true
+	dbRules, err := e.activeExemptions(ctx, networkID)
+	if err != nil {
+		return false, false, err
 	}
-	if intSliceContains(list, port) {
-		return true
+	if ce, ok := dyntriage.FirstMatch(dbRules, networkID, host, proto, srcPort, dstPort); ok {
+		return true, ce.SkipBaseline, nil
 	}
-	for _, r := range ranges {
-		if r.Contains(port) {
-			return true
-		}
-	}
-	return false
-}
-
-func (e *Engine) isLowRiskRawIPPort(proto string, dstPort int) bool {
-	proto = config.NormalizeL4Proto(proto)
-	for _, r := range e.cfg.Triage.RawIPLowRiskPorts {
-		rp := config.NormalizeL4Proto(r.Proto)
-		if rp != "" && rp != "any" && rp != proto {
-			continue
-		}
-		if r.DstPort == dstPort {
-			return true
-		}
-	}
-	return false
+	return false, false, nil
 }
 
 func intSliceContains(list []int, target int) bool {
@@ -1171,6 +1320,20 @@ type anomalyTrigger struct {
 	evidence map[string]any
 }
 
+type exemptSightingKey struct{}
+
+// withExemptSighting marks a recordObservation call as a sighting that
+// matched a baseline-only flow exemption (the baseline stays exempt_only
+// unless an eligible sighting of the same key occurs).
+func withExemptSighting(ctx context.Context) context.Context {
+	return context.WithValue(ctx, exemptSightingKey{}, true)
+}
+
+func isExemptSighting(ctx context.Context) bool {
+	v, _ := ctx.Value(exemptSightingKey{}).(bool)
+	return v
+}
+
 func (e *Engine) recordObservation(ctx context.Context, host *store.HostRecord, targetType, target, proto string, port int, signalSource string, bytesOut, bytesIn int64, durSec int, obsAt time.Time, forceReview, suppressReview bool, trig *anomalyTrigger) error {
 	if proto == "" {
 		proto = "tcp"
@@ -1215,6 +1378,7 @@ func (e *Engine) recordObservation(ctx context.Context, host *store.HostRecord, 
 		BytesOutTotal:      bytesOut,
 		BytesInTotal:       bytesIn,
 		MaxFlowDurationSec: durSec,
+		ExemptOnly:         isExemptSighting(ctx),
 	})
 	if err != nil {
 		return err
@@ -1223,10 +1387,22 @@ func (e *Engine) recordObservation(ctx context.Context, host *store.HostRecord, 
 	if suppressReview {
 		return nil
 	}
+	if isNew && targetType == "domain" {
+		// Newly registered domain detection must not depend on a first_seen
+		// review existing (observe hosts suppress those): queue an async RDAP
+		// age check for every new domain baseline. The enricher queue is
+		// bounded and non-blocking and its cache is keyed by registrable
+		// domain, so hot bursts drop instead of stalling ingest.
+		e.enqueueEnrichment(ctx, targetType, target)
+	}
 	if forceReview && trig != nil {
 		return e.raiseReviewAndAlert(ctx, host, targetType, target, proto, port, trig, obsAt)
 	}
-	if isNew && host.Mode == "observe" && !e.cfg.Triage.ReviewFirstSeenInObserve {
+	ts, err := e.triageSettings(ctx, host.NetworkID)
+	if err != nil {
+		return err
+	}
+	if isNew && host.Mode == "observe" && !ts.ReviewFirstSeenInObserve {
 		// observe mode is visibility-only: new destinations are baselined silently.
 		// Deterministic anomalies (raw_ip, no_sni, ids_alert, beacon, overflow) still raise.
 		return nil
@@ -1267,7 +1443,15 @@ func (e *Engine) raiseReviewAndAlert(ctx context.Context, host *store.HostRecord
 			return err
 		}
 		if activeCnt >= e.cfg.Limits.MaxActiveReviewsPerHost {
-			return e.recordOverflow(ctx, host, target, obsAt)
+			// The cap bounds review creation only: an existing active
+			// review for this exact key still receives updates.
+			exists, err := e.activeReviewExists(ctx, host, targetType, target, proto, port)
+			if err != nil {
+				return err
+			}
+			if !exists {
+				return e.recordOverflow(ctx, host, target, obsAt)
+			}
 		}
 	}
 	evBytes, _ := json.Marshal(trig.evidence)
@@ -1296,6 +1480,30 @@ func (e *Engine) raiseReviewAndAlert(ctx context.Context, host *store.HostRecord
 	if !created && trig.severity != "critical" && trig.severity != "high" {
 		return nil
 	}
+	return e.enqueueReviewAlert(ctx, host, targetType, target, proto, port, trig, item.ID, evBytes, obsAt)
+}
+
+// activeReviewExists reports whether host already has an active review for
+// the exact (target_type, target, l4_proto, dst_port) key.
+func (e *Engine) activeReviewExists(ctx context.Context, host *store.HostRecord, targetType, target, proto string, port int) (bool, error) {
+	// Query the complete active-review key so the check can never be
+	// truncated by a page limit (at most one active review per key).
+	items, err := e.store.ListReviewItems(ctx, store.ReviewQuery{NetworkIDs: []string{host.NetworkID}, HostID: host.ID,
+		Target: target, TargetType: targetType, L4Proto: proto, DstPort: &port, ActiveOnly: true, Limit: 10})
+	if err != nil {
+		return false, err
+	}
+	for _, it := range items {
+		if it.Target == target && it.TargetType == targetType && it.L4Proto == proto && it.DstPort == port && store.IsActiveReviewStatus(it.Status) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// enqueueReviewAlert queues the (deduplicated) notification for a review
+// raised or escalated by trig.
+func (e *Engine) enqueueReviewAlert(ctx context.Context, host *store.HostRecord, targetType, target, proto string, port int, trig *anomalyTrigger, reviewID string, evBytes []byte, obsAt time.Time) error {
 	if severityRank(trig.severity) < severityRank(e.cfg.Notifications.MinSeverity) {
 		return nil
 	}
@@ -1305,9 +1513,9 @@ func (e *Engine) raiseReviewAndAlert(ctx context.Context, host *store.HostRecord
 	body := fmt.Sprintf("Network: %s\nHost: %s (%s, role=%s, protected=%v)\nTarget: %s (%s %s/%d)\nReasons: %s\nRisk: %d/100\nEvidence: %s\n",
 		host.NetworkID, host.DisplayName, host.ID, host.Role, host.Protected,
 		target, targetType, proto, port, strings.Join(trig.reasons, ", "), trig.risk, string(evBytes))
-	_, err = e.store.EnqueueAlert(ctx, store.AlertOutboxRecord{
+	_, err := e.store.EnqueueAlert(ctx, store.AlertOutboxRecord{
 		NetworkID:    host.NetworkID,
-		ReviewItemID: item.ID,
+		ReviewItemID: reviewID,
 		DedupKey:     dedupKey,
 		Severity:     trig.severity,
 		Title:        title,
@@ -1405,4 +1613,68 @@ func severityRank(s string) int {
 	default:
 		return 0
 	}
+}
+
+// checkThreatIntel raises a ti_hit review when dst (or its attributed domain)
+// matches an active read-only external decision (CrowdSec LAPI). It is a
+// no-op for networks without a decision feed. ti_hit reviews never create,
+// alter, or publish policy rules or revisions.
+func (e *Engine) checkThreatIntel(ctx context.Context, host *store.HostRecord, dst netip.Addr, dom, proto string, port int, signal string, obsAt time.Time) error {
+	if host == nil || len(e.tiNetworks) == 0 {
+		return nil
+	}
+	if _, ok := e.tiNetworks[host.NetworkID]; !ok {
+		return nil
+	}
+	decs, err := e.store.MatchExternalDecisions(ctx, host.NetworkID, dst.String(), dom, time.Now().UTC())
+	if err != nil {
+		return err
+	}
+	if len(decs) == 0 {
+		return nil
+	}
+	matched := make([]map[string]any, 0, min(len(decs), 5))
+	domainHit := false
+	for i, d := range decs {
+		if d.Scope == store.ExternalScopeDomain {
+			domainHit = true
+		}
+		if i < 5 {
+			matched = append(matched, map[string]any{
+				"source_instance": d.SourceInstance,
+				"decision_id":     d.DecisionID,
+				"origin":          d.Origin,
+				"scenario":        d.Scenario,
+				"scope":           d.Scope,
+				"value":           d.Value,
+				"type":            d.DecisionType,
+			})
+		}
+	}
+	targetType, target := "raw_ip", dst.String()
+	if dom != "" {
+		targetType, target = "domain", dom
+	}
+	risk, sev := 85, "high"
+	if host.Protected || host.Role == "server" || host.Role == "infra" || host.Role == "iot" {
+		risk, sev = 95, "critical"
+	}
+	evidence := map[string]any{
+		"dst_ip":     dst.String(),
+		"signal":     signal,
+		"decisions":  matched,
+		"match_kind": "ip",
+	}
+	if domainHit {
+		evidence["match_kind"] = "domain"
+	}
+	if proto == "" {
+		proto = "tcp"
+	}
+	return e.raiseReviewAndAlert(ctx, host, targetType, target, proto, port, &anomalyTrigger{
+		reasons:  []string{"ti_hit"},
+		risk:     risk,
+		severity: sev,
+		evidence: evidence,
+	}, obsAt)
 }

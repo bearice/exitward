@@ -46,6 +46,10 @@ networks:
 # IPv6 under one host; DHCP hostnames become their display name). Host IDs
 # starting with `unknown-` / `mac-` are reserved. Remember to include cidr_map
 # pools in the agent's local_cidrs so flows from them are collected.
+# static_hosts are SEED data: applied on every start, but a host whose posture
+# (mode endpoint, mode_locked) or profile (profile endpoint, name_source =
+# operator) was changed at runtime keeps its DB values for display_name, role,
+# notes, mode, protected and agent_autonomy; YAML edits no longer apply to it.
 static_hosts:
   - id: "app-srv-01"
     network_id: "corp-lan"
@@ -154,6 +158,12 @@ llm:
   worker_batch_size: 5
 
 # Optional triage noise-reduction and workload flow exemptions.
+# These are the read-only DEFAULTS. Operators can override them live per
+# network (PUT /api/v1/networks/{network_id}/triage-settings: low-risk ports,
+# zero-reply / QUIC suppression, observe first-seen, beacon tuning) and add
+# DB-backed flow exemptions (POST /api/v1/exemptions) without a restart; a
+# network with no DB overrides uses exactly these values. Static exempt_flows
+# are evaluated before DB exemptions.
 triage:
   ignore_alert_sids: []
   suppress_zero_reply_raw_ip: true
@@ -203,7 +213,7 @@ policy:
   revision_validity_sec: 86400
   reaper_interval_sec: 30
 
-# Optional RDAP domain-age enrichment (SSRF-hardened: https only, every resolved
+# Optional RDAP domain-age / IP org-ASN / threat-intel enrichment (SSRF-hardened: https only, every resolved
 # address checked at dial time, no proxies, bounded redirects/bytes/timeouts).
 enrichment:
   enabled: false
@@ -217,6 +227,17 @@ enrichment:
   negative_ttl_sec: 3600
   force_cooldown_sec: 300
   nrd_days: 30 # younger registrations raise newly_registered_domain
+  # raw_ip targets: IP RDAP (org / origin ASN when the registry publishes it).
+  rdap_ipv4_bootstrap_url: "https://data.iana.org/rdap/ipv4.json"
+  rdap_ipv6_bootstrap_url: "https://data.iana.org/rdap/ipv6.json"
+  rdap_ip_base_url: "" # optional fixed RDAP server for IP lookups (skips bootstrap)
+  # Optional read-only threat-intel indicator files: one domain, IP or CIDR per
+  # line ('#' comments; "*.example" / ".example" match subdomains only, a plain
+  # domain matches itself and its subdomains). Matches raise ti_hit; they never
+  # change policy. Files are stat-polled and reloaded when they change.
+  ti_feeds: []
+  ti_max_file_bytes: 16777216
+  ti_reload_sec: 60
 
 # Optional loop-proof JSONL export for a CrowdSec acquisition file. Records carry
 # provenance "exitward"; IDS/TI-derived reasons are never re-exported, and
@@ -227,3 +248,23 @@ export:
     path: "/var/lib/exitward/crowdsec/exitward.jsonl"
     max_bytes: 67108864
     reasons: ["raw_ip", "beacon_suspected", "no_sni", "sni_is_ip"]
+
+# Optional read-only CrowdSec LAPI decision sync. Polls the bouncer decision
+# stream (GET /v1/decisions/stream: startup=true full sync, then incremental
+# new/deleted deltas; falls back to a full sync after persistent errors) and
+# mirrors active ip / range / domain decisions into external_decisions.
+# L7/flow observations to a matching destination raise a high/critical ti_hit
+# review. Decisions NEVER create or change egress policy or revisions.
+# Loop prevention: decisions with origin "exitward" or scenario "exitward/..."
+# (i.e. derived from export.crowdsec above) are always ignored.
+# Register a bouncer key with: cscli bouncers add exitward
+crowdsec_lapi:
+  enabled: false
+  network_id: "corp-lan"
+  source_instance: "crowdsec-lapi"
+  url: "http://127.0.0.1:8080"
+  api_key_env: "EXITWARD_CROWDSEC_LAPI_KEY" # or api_key: "..." (avoid secrets in YAML)
+  poll_interval_sec: 60
+  timeout_sec: 30
+  max_response_bytes: 67108864 # 64 MiB cap on one stream response
+  resync_interval_sec: 3600    # periodic startup=true full reconciliation (any failed poll also forces one)

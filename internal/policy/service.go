@@ -30,6 +30,9 @@ type Service struct {
 	signer *Signer
 	cfg    config.PolicyConfig
 	now    func() time.Time
+	// triage holds the static YAML triage defaults used to render the
+	// effective per-network triage settings (see SetTriageDefaults).
+	triage config.TriageConfig
 }
 
 func NewService(st store.Store, signer *Signer, cfg config.PolicyConfig) *Service {
@@ -58,6 +61,10 @@ type PreviewResult struct {
 	// MovedRules counts active host-scoped rules a merge_host re-scopes onto
 	// the target host (disclosed before the operator confirms).
 	MovedRules int `json:"moved_rules,omitempty"`
+	// SelectionDigest is set for bulk dismiss confirmations: the canonical
+	// digest of the exact selected review tuples, to echo back as
+	// expected_selection_digest.
+	SelectionDigest string `json:"selection_digest,omitempty"`
 }
 
 // Result is the committed outcome of a mutation (cached for idempotent replay).
@@ -528,6 +535,8 @@ type confirmClaims struct {
 	AffectedHosts []string `json:"affected_hosts"`
 	StateVersion  int64    `json:"state_version"`
 	ExpiresAt     int64    `json:"exp"`
+	// SelectionDigest binds bulk confirmations to the exact selected rows.
+	SelectionDigest string `json:"selection_digest,omitempty"`
 }
 
 func (s *Service) issueToken(c confirmClaims) string {

@@ -13,7 +13,7 @@ import (
 // EnsureObservedHost inserts an auto-created inventory host if absent.
 func (s *Store) EnsureObservedHost(ctx context.Context, h store.HostRecord) (bool, error) {
 	h = store.NormalizeObservedHost(h)
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.db(ctx).Begin(ctx)
 	if err != nil {
 		return false, err
 	}
@@ -38,7 +38,7 @@ func (s *Store) EnsureObservedHost(ctx context.Context, h store.HostRecord) (boo
 
 // SetObservedHostName applies a DHCP hostname to an auto-named, unlocked host.
 func (s *Store) SetObservedHostName(ctx context.Context, networkID, hostID, name string, at time.Time) (bool, error) {
-	tag, err := s.pool.Exec(ctx, `
+	tag, err := s.db(ctx).Exec(ctx, `
 		UPDATE hosts SET display_name = $1, name_source = 'dhcp', updated_at = $2
 		WHERE network_id = $3 AND id = $4 AND NOT mode_locked
 		  AND name_source IN ('auto', 'dhcp') AND display_name <> $1`,
@@ -180,6 +180,7 @@ func (p *policyTx) MergeHost(ctx context.Context, networkID, sourceID, targetID 
 				bytes_in_total = t.bytes_in_total + s.bytes_in_total,
 				max_flow_duration_sec = GREATEST(t.max_flow_duration_sec, s.max_flow_duration_sec),
 				beacon_score = GREATEST(t.beacon_score, s.beacon_score),
+				exempt_only = t.exempt_only AND s.exempt_only,
 				beacon_last_start = CASE WHEN s.beacon_samples > t.beacon_samples THEN s.beacon_last_start ELSE t.beacon_last_start END,
 				beacon_mean_sec = CASE WHEN s.beacon_samples > t.beacon_samples THEN s.beacon_mean_sec ELSE t.beacon_mean_sec END,
 				beacon_m2 = CASE WHEN s.beacon_samples > t.beacon_samples THEN s.beacon_m2 ELSE t.beacon_m2 END,
@@ -300,6 +301,9 @@ func (p *policyTx) MergeHost(ctx context.Context, networkID, sourceID, targetID 
 	if err := exec(nil, `UPDATE signal_suppressions SET scope_id = $1 WHERE network_id = $2 AND scope_type = 'host' AND scope_id = $3`, targetID, networkID, sourceID); err != nil {
 		return st, err
 	}
+	if err := exec(&st.ExemptionsMoved, `UPDATE flow_exemptions SET scope_id = $1 WHERE network_id = $2 AND scope_type = 'host' AND scope_id = $3`, targetID, networkID, sourceID); err != nil {
+		return st, err
+	}
 
 	// 5. Drop the now-empty source and touch the target.
 	var del int64
@@ -354,7 +358,7 @@ func pgHostRank(ctx context.Context, tx pgx.Tx, networkID, hostID, source string
 
 func (s *Store) LookupMACAlias(ctx context.Context, networkID, mac string) (string, error) {
 	var id string
-	err := s.pool.QueryRow(ctx, `SELECT host_id FROM host_mac_aliases WHERE network_id = $1 AND mac = $2`, networkID, mac).Scan(&id)
+	err := s.db(ctx).QueryRow(ctx, `SELECT host_id FROM host_mac_aliases WHERE network_id = $1 AND mac = $2`, networkID, mac).Scan(&id)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", store.ErrNotFound
 	}
@@ -368,7 +372,7 @@ func (s *Store) CurrentHost(ctx context.Context, networkID, hostID string) (*sto
 			return h, err
 		}
 		var tgt string
-		err = s.pool.QueryRow(ctx, `SELECT target_host_id FROM host_merges WHERE network_id = $1 AND source_host_id = $2`, networkID, hostID).Scan(&tgt)
+		err = s.db(ctx).QueryRow(ctx, `SELECT target_host_id FROM host_merges WHERE network_id = $1 AND source_host_id = $2`, networkID, hostID).Scan(&tgt)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, store.ErrNotFound
 		}
@@ -386,13 +390,13 @@ func (s *Store) GetHostSummary(ctx context.Context, networkID, hostID string) (*
 		return nil, err
 	}
 	hs := &store.HostSummary{HostRecord: *h}
-	if err := s.pool.QueryRow(ctx, `SELECT COUNT(*) FROM egress_baselines WHERE network_id = $1 AND host_id = $2`, networkID, hostID).Scan(&hs.BaselineCount); err != nil {
+	if err := s.db(ctx).QueryRow(ctx, `SELECT COUNT(*) FROM egress_baselines WHERE network_id = $1 AND host_id = $2`, networkID, hostID).Scan(&hs.BaselineCount); err != nil {
 		return nil, err
 	}
-	if err := s.pool.QueryRow(ctx, `SELECT COUNT(*) FROM review_items WHERE network_id = $1 AND host_id = $2 AND status IN ('new','enriching','agent_triaged','needs_human')`, networkID, hostID).Scan(&hs.PendingReviews); err != nil {
+	if err := s.db(ctx).QueryRow(ctx, `SELECT COUNT(*) FROM review_items WHERE network_id = $1 AND host_id = $2 AND status IN ('new','enriching','agent_triaged','needs_human')`, networkID, hostID).Scan(&hs.PendingReviews); err != nil {
 		return nil, err
 	}
-	rows, err := s.pool.Query(ctx, `SELECT ip FROM host_address_bindings WHERE network_id = $1 AND host_id = $2 AND valid_to IS NULL ORDER BY ip ASC`, networkID, hostID)
+	rows, err := s.db(ctx).Query(ctx, `SELECT ip FROM host_address_bindings WHERE network_id = $1 AND host_id = $2 AND valid_to IS NULL ORDER BY ip ASC`, networkID, hostID)
 	if err != nil {
 		return nil, err
 	}
@@ -408,7 +412,7 @@ func (s *Store) GetHostSummary(ctx context.Context, networkID, hostID string) (*
 }
 
 func (s *Store) CloseHostAddress(ctx context.Context, networkID, ip, hostID string, at time.Time) (bool, error) {
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.db(ctx).Begin(ctx)
 	if err != nil {
 		return false, err
 	}
@@ -461,7 +465,7 @@ type gcKey struct {
 
 func (s *Store) pruneOrphanPage(ctx context.Context, candidates string, cutoff, cAt time.Time, cNet, cID string) (int64, int, gcKey, error) {
 	var last gcKey
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.db(ctx).Begin(ctx)
 	if err != nil {
 		return 0, 0, last, err
 	}

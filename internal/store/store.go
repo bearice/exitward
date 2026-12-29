@@ -77,6 +77,31 @@ type Store interface {
 	// RecordSignalSuppressionHit atomically increments hit_count and advances last_hit_at.
 	RecordSignalSuppressionHit(ctx context.Context, id string, hitAt time.Time) error
 
+	// ---- External threat-intel decisions (read-only CrowdSec LAPI sync) ----
+
+	// ApplyExternalDecisionDelta atomically upserts decisions (stamped with
+	// generation), deletes deletedIDs, and — when fullSync is set — removes
+	// every decision of (sourceInstance, networkID) whose sync_generation is
+	// older than generation.
+	ApplyExternalDecisionDelta(ctx context.Context, sourceInstance, networkID string, upserts []ExternalDecisionRecord, deletedIDs []string, fullSync bool, generation int64, now time.Time) error
+	// MatchExternalDecisions returns active (expires_at > now) decisions for
+	// networkID matching targetIP exactly (scope ip), any CIDR containing
+	// targetIP (scope range), or targetDomain exactly (scope domain).
+	MatchExternalDecisions(ctx context.Context, networkID, targetIP, targetDomain string, now time.Time) ([]ExternalDecisionRecord, error)
+
+	// ---- Dynamic triage (control-plane; never egress policy) ----
+
+	GetFlowExemption(ctx context.Context, networkID, id string) (*FlowExemptionRecord, error)
+	ListFlowExemptions(ctx context.Context, q FlowExemptionQuery) ([]FlowExemptionRecord, error)
+	// ListActiveFlowExemptions returns non-revoked exemptions with expires_at NULL or > now (oldest first).
+	ListActiveFlowExemptions(ctx context.Context, networkID string, now time.Time) ([]FlowExemptionRecord, error)
+	// GetNetworkTriageSettings returns ErrNotFound when the network has no DB overrides.
+	GetNetworkTriageSettings(ctx context.Context, networkID string) (*NetworkTriageSettingsRecord, error)
+	GetAgentAlertFilter(ctx context.Context, networkID, id string) (*AgentAlertFilterRecord, error)
+	ListAgentAlertFilters(ctx context.Context, q AgentAlertFilterQuery) ([]AgentAlertFilterRecord, error)
+	// ListActiveAgentAlertFilters returns non-revoked filters ordered by (created_at, id).
+	ListActiveAgentAlertFilters(ctx context.Context, networkID string) ([]AgentAlertFilterRecord, error)
+
 	UpsertBaseline(ctx context.Context, b BaselineRecord) (isNew bool, err error)
 	BaselineExists(ctx context.Context, networkID, hostID, targetType, target, l4Proto string, dstPort int) (bool, error)
 	CountNewBaselinesSince(ctx context.Context, networkID, hostID string, since time.Time) (int, error)
@@ -117,6 +142,17 @@ type Store interface {
 
 	GetEnrichment(ctx context.Context, targetType, target string) (*EnrichmentRecord, error)
 	UpsertEnrichment(ctx context.Context, rec EnrichmentRecord) error
+	// UpdateReviewEvidence replaces an active review's evidence (compare-and-set
+	// on expectedDigest), bumping version but not occurrence_count, trigger
+	// reasons, or risk. Returns false when the review is no longer active or
+	// its evidence changed concurrently.
+	UpdateReviewEvidence(ctx context.Context, networkID, id, expectedDigest, evidenceJSON, newDigest string, at time.Time) (bool, error)
+	// UpdateReviewReasonsEvidence atomically replaces an active review's
+	// trigger reasons, risk score and evidence in one compare-and-set on
+	// (expectedVersion, expectedDigest), bumping version but not
+	// occurrence_count. Returns false when the review is no longer active or
+	// changed concurrently (callers re-read, re-merge and retry).
+	UpdateReviewReasonsEvidence(ctx context.Context, networkID, id string, expectedVersion int64, expectedDigest string, reasons []string, risk int, evidenceJSON, newDigest string, at time.Time) (bool, error)
 
 	ConsumeLLMBudget(ctx context.Context, day string, limit int) (bool, error)
 	ListReviewsPendingTriage(ctx context.Context, limit int) ([]ReviewItemRecord, error)
@@ -158,6 +194,10 @@ type PolicyTx interface {
 
 	GetReview(ctx context.Context, networkID, id string) (*ReviewItemRecord, error)
 	ResolveReview(ctx context.Context, networkID, id string, expectedVersion int64, expectedDigest, status, resolution, note, by string, at time.Time) error
+	// SelectActiveReviews returns up to f.Limit active reviews in f.NetworkID
+	// matching f (oldest first) plus the total number of matching active
+	// reviews. On PostgreSQL the returned rows are locked FOR UPDATE.
+	SelectActiveReviews(ctx context.Context, f ActiveReviewFilter) (items []ReviewItemRecord, total int, err error)
 
 	InsertAudit(ctx context.Context, a PolicyAuditRecord) error
 	LatestRevision(ctx context.Context, networkID string) (*PolicyRevisionRecord, error)
@@ -170,4 +210,18 @@ type PolicyTx interface {
 	// ExpireSignalSuppressions marks every elapsed, non-revoked suppression as
 	// revoked by "expiry-reaper" at now and returns the transitioned rows.
 	ExpireSignalSuppressions(ctx context.Context, now time.Time) ([]SignalSuppressionRecord, error)
+
+	InsertFlowExemption(ctx context.Context, rec FlowExemptionRecord) error
+	GetFlowExemption(ctx context.Context, networkID, id string) (*FlowExemptionRecord, error)
+	RevokeFlowExemption(ctx context.Context, networkID, id, revokedBy string, revokedAt time.Time) error
+	// ExpireFlowExemptions marks every elapsed, non-revoked exemption as
+	// revoked by "expiry-reaper" at now and returns the transitioned rows.
+	ExpireFlowExemptions(ctx context.Context, now time.Time) ([]FlowExemptionRecord, error)
+
+	GetNetworkTriageSettings(ctx context.Context, networkID string) (*NetworkTriageSettingsRecord, error)
+	PutNetworkTriageSettings(ctx context.Context, rec NetworkTriageSettingsRecord) error
+
+	InsertAgentAlertFilter(ctx context.Context, rec AgentAlertFilterRecord) error
+	GetAgentAlertFilter(ctx context.Context, networkID, id string) (*AgentAlertFilterRecord, error)
+	RevokeAgentAlertFilter(ctx context.Context, networkID, id, revokedBy string, revokedAt time.Time) error
 }

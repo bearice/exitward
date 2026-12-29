@@ -24,7 +24,7 @@ func toolError(err error) *rpcError {
 		return &rpcError{Code: -32003, Message: err.Error()}
 	case errors.Is(err, store.ErrIdempotencyConflict), errors.Is(err, store.ErrStaleReview), errors.Is(err, store.ErrStateConflict),
 		errors.Is(err, policy.ErrConfirmationInvalid), errors.Is(err, store.ErrNonceReused), errors.Is(err, policy.ErrDenyShadow),
-		errors.Is(err, policy.ErrHostChanged):
+		errors.Is(err, policy.ErrHostChanged), errors.Is(err, policy.ErrSelectionChanged):
 		return &rpcError{Code: -32009, Message: err.Error()}
 	case errors.Is(err, policy.ErrInvalid), errors.Is(err, policy.ErrRenewalCap):
 		return &rpcError{Code: -32602, Message: err.Error()}
@@ -98,7 +98,7 @@ func (s *Server) phase2Tools(p *authz.Principal) []map[string]any {
 			}, []string{"operation", "network_id"}))
 	}
 	if s.enricher != nil && p.HasCapability(authz.CapTriage) {
-		tools = append(tools, toolDef("trigger_enrichment", "Queue a rate-limited RDAP re-enrichment for a review item's domain target (never changes policy).",
+		tools = append(tools, toolDef("trigger_enrichment", "Queue a rate-limited RDAP / ASN / threat-intel re-enrichment for a review item's domain or public raw-IP target (never changes policy).",
 			map[string]any{"review_item_id": map[string]any{"type": "string"}}, []string{"review_item_id"}))
 	}
 	if s.policy == nil {
@@ -228,7 +228,7 @@ func (s *Server) executePhase2Tool(ctx context.Context, p *authz.Principal, name
 			return nil, true, err
 		}
 		queued := s.enricher.Enqueue(detail.Item.TargetType, detail.Item.Target, true)
-		return map[string]any{"queued": queued, "target": detail.Item.Target, "note": "rate limited per registrable domain; enrichment never changes policy"}, true, nil
+		return map[string]any{"queued": queued, "target": detail.Item.Target, "note": "rate limited per registrable domain or IP; enrichment never changes policy"}, true, nil
 
 	case "grant_temporary_allow":
 		if err := requireAnyCap(p, authz.CapGrantTemp, authz.CapPolicyAdmin); err != nil {

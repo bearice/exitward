@@ -33,6 +33,10 @@ type BatchResult struct {
 	ApproxBytes int64
 	HasMore     bool
 	Rotated     bool
+	// Refused reports that the next complete event was left unread because
+	// its encoded size did not fit the remaining byte budget (ReadLimits
+	// with EventSize); the cursor stops before it.
+	Refused bool
 }
 
 const headSigBytes = 64
@@ -121,6 +125,29 @@ func (f *Follower) ReadBatch(maxEvents int, maxBatchBytes int64) ([]protocol.Tel
 // drained to EOF before switching to the new file. It never closes or switches
 // away from the old descriptor while start != f.cursor (uncommitted staged data).
 func (f *Follower) ReadBatchFrom(start Cursor, maxEvents int, maxBatchBytes int64) (BatchResult, error) {
+	return f.ReadBatchLimited(start, ReadLimits{MaxEvents: maxEvents, MaxBytes: maxBatchBytes})
+}
+
+// ReadLimits bounds one ReadBatchLimited call.
+type ReadLimits struct {
+	MaxEvents int
+	MaxBytes  int64
+	// EventSize, when set, is the exact encoded size used for byte
+	// accounting (instead of the raw-line approximation). An event that
+	// would push the total past MaxBytes is not consumed: the cursor stops
+	// before its line so it carries over to the next batch intact.
+	// Unencodable events (ok=false) are returned uncharged for the caller
+	// to isolate.
+	EventSize func(*protocol.TelemetryEvent) (size int64, ok bool)
+	// AllowOversizeFirst lets the first event of an otherwise empty batch
+	// exceed MaxBytes so one large event can never wedge the follower.
+	AllowOversizeFirst bool
+}
+
+// ReadBatchLimited is ReadBatchFrom with exact, non-overshooting byte
+// accounting when lim.EventSize is set.
+func (f *Follower) ReadBatchLimited(start Cursor, lim ReadLimits) (BatchResult, error) {
+	maxEvents, maxBatchBytes := lim.MaxEvents, lim.MaxBytes
 	if maxEvents <= 0 {
 		maxEvents = 500
 	}
@@ -192,10 +219,16 @@ func (f *Follower) ReadBatchFrom(start Cursor, maxEvents int, maxBatchBytes int6
 
 		reader := bufio.NewReaderSize(f.file, 64*1024)
 		events := make([]protocol.TelemetryEvent, 0, min(maxEvents, 64))
-		var approxBytes int64
-		hitLimit := false
+		var approxBytes, encBytes int64
+		hitLimit, refused := false, false
+		budgetUsed := func() int64 {
+			if lim.EventSize != nil {
+				return encBytes
+			}
+			return approxBytes
+		}
 
-		for len(events) < maxEvents && approxBytes < maxBatchBytes {
+		for len(events) < maxEvents && budgetUsed() < maxBatchBytes {
 			line, complete, oversized, rerr := readBoundedLine(reader, f.maxLineBytes)
 			if rerr != nil && !errors.Is(rerr, io.EOF) {
 				return BatchResult{Events: events, Cursor: cur, ApproxBytes: approxBytes}, rerr
@@ -224,6 +257,19 @@ func (f *Follower) ReadBatchFrom(start Cursor, maxEvents int, maxBatchBytes int6
 			if !ok {
 				continue
 			}
+			if lim.EventSize != nil {
+				if size, encOK := lim.EventSize(&ev); encOK {
+					if encBytes+size > maxBatchBytes && (len(events) > 0 || !lim.AllowOversizeFirst) {
+						// Does not fit: leave the line unconsumed for the
+						// next batch instead of overshooting the budget.
+						cur.Offset -= int64(len(line))
+						hitLimit = true
+						refused = true
+						break
+					}
+					encBytes += size
+				}
+			}
 			f.eventsRead++
 			if ev.Kind == protocol.EventKindSensorStats && ev.Stats != nil {
 				f.captureDrops = ev.Stats.CaptureDrops
@@ -235,7 +281,7 @@ func (f *Follower) ReadBatchFrom(start Cursor, maxEvents int, maxBatchBytes int6
 			}
 		}
 
-		if len(events) >= maxEvents || approxBytes >= maxBatchBytes {
+		if len(events) >= maxEvents || budgetUsed() >= maxBatchBytes {
 			hitLimit = true
 		}
 
@@ -251,6 +297,7 @@ func (f *Follower) ReadBatchFrom(start Cursor, maxEvents int, maxBatchBytes int6
 				ApproxBytes: approxBytes,
 				HasMore:     hitLimit || pathRotated,
 				Rotated:     pathRotated,
+				Refused:     refused,
 			}, nil
 		}
 

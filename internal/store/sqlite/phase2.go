@@ -524,6 +524,42 @@ func (s *Store) UpsertEnrichment(ctx context.Context, r store.EnrichmentRecord) 
 	})
 }
 
+func (s *Store) UpdateReviewEvidence(ctx context.Context, networkID, id, expectedDigest, evidenceJSON, newDigest string, at time.Time) (bool, error) {
+	var ok bool
+	err := s.withWriteTx(ctx, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx, `
+			UPDATE review_items SET evidence_json = ?, evidence_digest = ?, version = version + 1, updated_at = ?
+			WHERE network_id = ? AND id = ? AND evidence_digest = ?
+			  AND status IN ('new', 'enriching', 'agent_triaged', 'needs_human')`,
+			evidenceJSON, newDigest, store.FormatTime(at), networkID, id, expectedDigest)
+		if err != nil {
+			return err
+		}
+		n, _ := res.RowsAffected()
+		ok = n == 1
+		return nil
+	})
+	return ok, err
+}
+
+func (s *Store) UpdateReviewReasonsEvidence(ctx context.Context, networkID, id string, expectedVersion int64, expectedDigest string, reasons []string, risk int, evidenceJSON, newDigest string, at time.Time) (bool, error) {
+	var ok bool
+	err := s.withWriteTx(ctx, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx, `
+			UPDATE review_items SET trigger_reasons_json = ?, risk_score = ?, evidence_json = ?, evidence_digest = ?, version = version + 1, updated_at = ?
+			WHERE network_id = ? AND id = ? AND version = ? AND evidence_digest = ?
+			  AND status IN ('new', 'enriching', 'agent_triaged', 'needs_human')`,
+			store.MarshalStringSlice(reasons), risk, evidenceJSON, newDigest, store.FormatTime(at), networkID, id, expectedVersion, expectedDigest)
+		if err != nil {
+			return err
+		}
+		n, _ := res.RowsAffected()
+		ok = n == 1
+		return nil
+	})
+	return ok, err
+}
+
 func (s *Store) ConsumeLLMBudget(ctx context.Context, day string, limit int) (bool, error) {
 	var ok bool
 	err := s.withWriteTx(ctx, func(tx *sql.Tx) error {
@@ -598,4 +634,74 @@ func (s *Store) InsertAssessmentBound(ctx context.Context, a store.AssessmentRec
 		return nil
 	})
 	return ok, err
+}
+
+func (p *policyTx) SelectActiveReviews(ctx context.Context, f store.ActiveReviewFilter) ([]store.ReviewItemRecord, int, error) {
+	where := []string{"network_id = ?", "status IN ('new', 'enriching', 'agent_triaged', 'needs_human')"}
+	args := []any{f.NetworkID}
+	if len(f.IDs) > 0 {
+		ph, idArgs := inClause(f.IDs)
+		where = append(where, "id IN ("+ph+")")
+		args = append(args, idArgs...)
+	}
+	if f.HostID != "" {
+		where = append(where, "host_id = ?")
+		args = append(args, f.HostID)
+	}
+	if f.Status != "" {
+		where = append(where, "status = ?")
+		args = append(args, f.Status)
+	}
+	if f.TargetType != "" {
+		where = append(where, "target_type = ?")
+		args = append(args, f.TargetType)
+	}
+	if f.MaxRisk != nil {
+		where = append(where, "risk_score <= ?")
+		args = append(args, *f.MaxRisk)
+	}
+	if f.UpdatedBefore != nil {
+		where = append(where, "updated_at < ?")
+		args = append(args, store.FormatTime(*f.UpdatedBefore))
+	}
+	if f.TriggerReason != "" {
+		where = append(where, "EXISTS (SELECT 1 FROM json_each(review_items.trigger_reasons_json) WHERE value = ?)")
+		args = append(args, f.TriggerReason)
+	}
+	cond := strings.Join(where, " AND ")
+	var total int
+	if err := p.tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM review_items WHERE `+cond, args...).Scan(&total); err != nil {
+		return nil, 0, err
+	}
+	limit := f.Limit
+	if limit <= 0 {
+		return []store.ReviewItemRecord{}, total, nil
+	}
+	rows, err := p.tx.QueryContext(ctx, `
+		SELECT id, network_id, host_id, target_type, target, l4_proto, dst_port, trigger_reasons_json, status, risk_score, version, evidence_digest, evidence_json, occurrence_count, created_at, updated_at, resolved_at, resolved_by, resolution, resolution_note
+		FROM review_items WHERE `+cond+` ORDER BY updated_at ASC, id ASC LIMIT ?`, append(args, limit)...)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+	out := make([]store.ReviewItemRecord, 0)
+	for rows.Next() {
+		var r store.ReviewItemRecord
+		var reasonsRaw, cAt, uAt string
+		var resAt sql.NullString
+		if err := rows.Scan(&r.ID, &r.NetworkID, &r.HostID, &r.TargetType, &r.Target, &r.L4Proto, &r.DstPort,
+			&reasonsRaw, &r.Status, &r.RiskScore, &r.Version, &r.EvidenceDigest, &r.EvidenceJSON,
+			&r.OccurrenceCount, &cAt, &uAt, &resAt, &r.ResolvedBy, &r.Resolution, &r.ResolutionNote); err != nil {
+			return nil, 0, err
+		}
+		r.TriggerReasons = store.UnmarshalStringSlice(reasonsRaw)
+		r.CreatedAt = store.ParseTime(cAt)
+		r.UpdatedAt = store.ParseTime(uAt)
+		if resAt.Valid {
+			t := store.ParseTime(resAt.String)
+			r.ResolvedAt = &t
+		}
+		out = append(out, r)
+	}
+	return out, total, rows.Err()
 }

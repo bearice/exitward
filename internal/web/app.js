@@ -26,6 +26,7 @@
     gateways: { title: 'Gateways', view: viewGateways },
     policies: { title: 'Policies', view: viewPolicies },
     suppressions: { title: 'Signal Suppressions', view: viewSuppressions },
+    triage: { title: 'Triage Rules', view: viewTriageRules },
     audit: { title: 'Audit Log', view: viewAudit },
   };
 
@@ -143,7 +144,7 @@
   const statusBadge = s => h('span', { class: 'badge dot ' + (STATUS_STYLE[s] || 'b-mute') }, statusLabel(s));
   const badge = (text, cls = 'b-mute', title) => h('span', { class: 'badge ' + cls, title }, text);
   const tag = t => h('span', { class: 'tag' }, t);
-  const REASON_STYLE = { ids_alert: 'b-crit', ti_hit: 'b-crit', raw_ip: 'b-high', no_sni: 'b-med', first_seen: 'b-info' };
+  const REASON_STYLE = { ids_alert: 'b-crit', ti_hit: 'b-crit', raw_ip: 'b-high', newly_registered_domain: 'b-high', no_sni: 'b-med', first_seen: 'b-info' };
   const reasonBadge = r => badge(r, REASON_STYLE[r] || 'b-mute');
   function sevClass(sev) {
     const s = String(sev || '').toLowerCase();
@@ -225,10 +226,10 @@
     }
   }
   const newKey = () => (crypto.randomUUID ? crypto.randomUUID() : String(Date.now()) + Math.random().toString(16).slice(2));
-  async function apiWrite(method, path, body, idemKey) {
+  async function apiWrite(method, path, body, idemKey, signal) {
     const headers = { Authorization: 'Bearer ' + state.token, 'Content-Type': 'application/json' };
     if (idemKey) headers['Idempotency-Key'] = idemKey;
-    const res = await fetch(new URL(path, location.origin), { method, headers, body: body ? JSON.stringify(body) : undefined });
+    const res = await fetch(new URL(path, location.origin), { method, headers, body: body ? JSON.stringify(body) : undefined, signal });
     let data = null;
     try { data = await res.json(); } catch { /* empty */ }
     if (res.status === 401) throw new AuthError('Token rejected (401)');
@@ -262,7 +263,7 @@
       x.verdict_before || x.verdict_after ? h('span', { class: 'mono' }, `${x.verdict_before || '—'} → ${x.verdict_after || '—'}`) : null)),
     (pv.affected_hosts || []).length > rows.length ? h('div', { class: 'muted small' }, `…and ${pv.affected_hosts.length - rows.length} more`) : null);
   }
-  const isSuppressionOp = op => /signal_suppression/.test(op || '');
+  const isSuppressionOp = op => /signal_suppression|flow_exemption|agent_alert_filter|triage_settings/.test(op || '');
   // Two-step protected-host confirmation. Resolves true to proceed.
   function confirmProtected(pv) {
     return new Promise(resolve => {
@@ -278,7 +279,7 @@
           : `This ${pv.operation} changes the desired policy for protected host(s): ${(pv.protected_hosts || []).join(', ')}.`),
         h('div', null, pv.summary || ''),
         isSuppressionOp(pv.operation) ? null : section('Affected hosts', impactList(pv)),
-        h('div', { class: 'muted small' }, `State version ${pv.state_version}. The confirmation is single-use, bound to this exact operation and state, and expires ${pv.confirmation_expires_at ? fmtRel(pv.confirmation_expires_at) : 'soon'}. ${isSuppressionOp(pv.operation) ? SUPPRESS_NOTE : DESIRED_NOTE + '.'}`),
+        h('div', { class: 'muted small' }, `State version ${pv.state_version}. The confirmation is single-use, bound to this exact operation and state, and expires ${pv.confirmation_expires_at ? fmtRel(pv.confirmation_expires_at) : 'soon'}. ${isSuppressionOp(pv.operation) ? (/signal_suppression/.test(pv.operation) ? SUPPRESS_NOTE : TRIAGE_NOTE) : DESIRED_NOTE + '.'}`),
         h('label', { class: 'check' }, ack, ' I understand this affects protected hosts'),
         h('div', { class: 'actions' }, h('button', { class: 'btn', onclick: () => done(false) }, 'Cancel'), go));
     });
@@ -300,7 +301,8 @@
       return res;
     } catch (err) {
       if (err instanceof AuthError) { logout(err.message); return null; }
-      const hint = err.code === 'stale_review' || err.code === 'state_conflict' || err.code === 'stale_host' ? ' — reload and retry' : '';
+      const hint = err.code === 'stale_review' || err.code === 'state_conflict' || err.code === 'stale_host' ? ' — reload and retry'
+        : err.code === 'selection_changed' ? ' — the matching reviews changed; preview again' : '';
       toast(err.message + hint, true);
       return null;
     }
@@ -566,18 +568,40 @@
     }
   }
 
+  function parseTIMatches(raw) {
+    const v = tryParse(raw);
+    return Array.isArray(v) ? v.filter(m => m && typeof m.indicator === 'string') : [];
+  }
+
   function enrichmentSection(e, it) {
-    if (!e) return section('Enrichment', h('div', { class: 'muted' }, it.target_type === 'domain' ? 'No RDAP enrichment cached for this domain.' : 'Raw-IP targets are not RDAP-enriched.'));
-    return section('Enrichment', kv([
-      ['Status', badge(e.status, e.status === 'fresh' ? 'b-ok' : e.status === 'unavailable' ? 'b-med' : 'b-mute')],
-      ['Registrable domain', h('span', { class: 'mono' }, e.target)],
-      e.registered_at && ['Registered', `${fmtAbs(e.registered_at)}${e.domain_age_days != null ? ` (${e.domain_age_days} days)` : ''}`],
-      e.registrar && ['Registrar', e.registrar],
-      e.rdap_server && ['RDAP server', h('span', { class: 'mono small' }, e.rdap_server)],
-      e.last_error && ['Last error', h('span', { class: 'muted' }, e.last_error)],
-      ['Fetched', fmtAbs(e.fetched_at)],
-      ['Expires', fmtAbs(e.expires_at)],
-    ]));
+    if (!e) {
+      const msg = it.target_type === 'domain' ? 'No RDAP enrichment cached for this domain.'
+        : it.target_type === 'raw_ip' ? 'No RDAP / ASN enrichment cached for this address.' : 'Not enriched.';
+      return section('Enrichment', h('div', { class: 'muted' }, msg));
+    }
+    const ti = parseTIMatches(e.ti_matches_json);
+    const isDomain = e.target_type === 'domain';
+    const chips = [];
+    if (e.asn) chips.push(badge(e.asn, 'b-info', 'Origin ASN'));
+    if (e.org) chips.push(badge(e.org, 'b-mute', 'Registered organization'));
+    if (e.domain_age_days != null) chips.push(badge(`${e.domain_age_days}d old`, e.domain_age_days < 30 ? 'b-high' : 'b-mute', 'Domain age (RDAP registration)'));
+    ti.forEach(m => chips.push(badge(`TI: ${m.indicator}`, 'b-crit', `${m.kind || 'indicator'}${m.feed ? ' · feed ' + m.feed : ''}`)));
+    return section('Enrichment', h('div', { style: { display: 'grid', gap: '10px' } },
+      chips.length ? h('div', { class: 'chips' }, chips) : null,
+      kv([
+        ['Status', badge(e.status, e.status === 'fresh' ? 'b-ok' : e.status === 'unavailable' ? 'b-med' : 'b-mute')],
+        [isDomain ? 'Registrable domain' : 'Address', h('span', { class: 'mono' }, e.target)],
+        e.asn && ['ASN', h('span', { class: 'mono' }, e.asn)],
+        e.org && ['Organization', e.org],
+        e.registered_at && ['Registered', `${fmtAbs(e.registered_at)}${e.domain_age_days != null ? ` (${e.domain_age_days} days)` : ''}`],
+        e.registrar && ['Registrar', e.registrar],
+        ti.length && ['Threat intel', h('div', { class: 'chips' }, ti.map(m =>
+          h('span', { class: 'tag', title: m.feed ? 'feed ' + m.feed : '' }, `${m.kind || 'indicator'}: ${m.indicator}`)))],
+        e.rdap_server && ['RDAP server', h('span', { class: 'mono small' }, e.rdap_server)],
+        e.last_error && ['Last error', h('span', { class: 'muted' }, e.last_error)],
+        ['Fetched', fmtAbs(e.fetched_at)],
+        ['Expires', fmtAbs(e.expires_at)],
+      ])));
   }
 
   // Review-scoped writes. Every action is bound to the evidence digest the
@@ -631,7 +655,7 @@
       } }, 'Suppress SID'));
     }
     if (can('triage')) {
-      if (state.me.features && state.me.features.enrichment && it.target_type === 'domain') {
+      if (state.me.features && state.me.features.enrichment && (it.target_type === 'domain' || it.target_type === 'raw_ip')) {
         bar.appendChild(h('button', { class: 'btn btn-sm', onclick: async () => {
           try {
             const r = await apiWrite('POST', `/api/v1/reviews/${encodeURIComponent(it.id)}/triage`, { action: 'enrich', expected_evidence_digest: it.evidence_digest });
@@ -872,8 +896,26 @@
   }
 
   // ------------------------------------------------------------------ shared tables
-  function reviewTable(rows, { compact, omit = [] } = {}) {
+  function reviewTable(rows, { compact, omit = [], selection } = {}) {
     const cols = [
+      selection && {
+        key: 'sel', cls: 'sel-cell',
+        label: (() => {
+          const eligible = rows.filter(selection.eligible);
+          const all = h('input', {
+            type: 'checkbox', title: 'Select all visible', 'aria-label': 'Select all visible',
+            checked: eligible.length > 0 && eligible.every(r => selection.has(r.id)), disabled: !eligible.length,
+            onclick: e => e.stopPropagation(),
+            onchange: e => selection.setMany(eligible.map(r => r.id), e.target.checked),
+          });
+          return all;
+        })(),
+        render: r => selection.eligible(r) ? h('input', {
+          type: 'checkbox', 'aria-label': 'Select review ' + r.id, checked: selection.has(r.id),
+          onclick: e => e.stopPropagation(),
+          onchange: e => selection.setMany([r.id], e.target.checked),
+        }) : null,
+      },
       { key: 'risk', label: 'Risk', sort: r => r.risk_score, render: r => riskMeter(r.risk_score) },
       { key: 'target', label: 'Target', sort: r => r.target, render: r => h('div', null, h('div', { class: 'primary trunc mono', title: r.target }, r.target), h('div', { class: 'secondary' }, `${r.target_type} · ${r.l4_proto}/${r.dst_port}`)) },
       !compact && { key: 'host', label: 'Host', sort: r => r.host_id, render: r => h('div', null, h('div', { class: 'primary' }, r.host_id), h('div', { class: 'secondary' }, r.network_id)) },
@@ -1000,7 +1042,34 @@
       h('div', { class: 'grid cols-2 section-gap' }, topDest, hostPending));
   }
 
-  async function viewReviews({ signal, params }) {
+  const BULK_MAX_IDS = 200;
+  const BULK_MAX_LIMIT = 500;
+  const BULK_NOTE = 'Bulk dismiss only closes review items as suppressed/dismissed. Egress policy, rules, and signed revisions are unchanged.';
+  const canBulkDismiss = () => canWrite() && !!(state.me.features && state.me.features.bulk_review_dismiss) && (can('triage') || can('policy_admin'));
+  // Network for a bulk filter action: the selected scope, or the token's only network.
+  const bulkNetwork = () => state.net || (state.me && (state.me.networks || []).length === 1 ? state.me.networks[0] : '');
+  // BEGIN bulkFilterRequest (pure; exercised by internal/console_e2e_test.go)
+  // Server-side bulk filter body for the Reviews view. A single active status
+  // chip (New, Needs Human, ...) is sent as filter.status so the dismissal never
+  // broadens to every active review; only "Open" means all active statuses.
+  function bulkFilterRequest(params, status, net, maxLimit) {
+    const filter = {};
+    if (status && status !== 'open') filter.status = status;
+    if (params.host_id) filter.host_id = params.host_id;
+    if (params.reason) filter.trigger_reason = params.reason;
+    if (params.target_type) filter.target_type = params.target_type;
+    const narrowed = Object.keys(filter).length > 0;
+    const body = { network_id: net, limit: maxLimit };
+    if (narrowed) body.filter = filter;
+    else body.confirm_all_in_network = true;
+    const desc = narrowed
+      ? `All active reviews in ${net} matching ${Object.entries(filter).map(([k, v]) => `${k}=${v}`).join(', ')}.`
+      : `EVERY active review in network ${net} (no narrowing filter).`;
+    return { body, desc };
+  }
+  // END bulkFilterRequest
+
+  async function viewReviews({ signal, params, alive }) {
     const status = params.status || 'open';
     const offset = Number(params.offset) || 0;
     const limit = PAGE_MAX;
@@ -1009,20 +1078,122 @@
       status: status === 'open' || status === 'all' ? '' : status,
       min_risk: params.min_risk || '',
       trigger_reason: params.reason || '',
+      target_type: params.target_type || '',
       host_id: params.host_id || '',
       limit, offset,
     }, signal);
     const fetched = data.items || [];
     let rows = status === 'open' ? fetched.filter(r => OPEN_STATUSES.includes(r.status)) : fetched;
+    const bulk = canBulkDismiss();
+
+    // Multi-select state (active reviews only; cleared on every re-render).
+    const selected = new Set();
+    let shown = rows;
+    const selection = bulk ? {
+      eligible: r => OPEN_STATUSES.includes(r.status),
+      has: id => selected.has(id),
+      setMany: (ids, on) => { for (const id of ids) { if (on) selected.add(id); else selected.delete(id); } redraw(); },
+    } : null;
 
     const tableBox = h('div');
+    const selBtn = h('button', { class: 'btn btn-sm btn-primary', id: 'bulkDismissSelected', disabled: true, onclick: () => dismissSelected() }, 'Dismiss selected (0)');
+    const filterBtn = h('button', { class: 'btn btn-sm', id: 'bulkDismissFilter', onclick: () => dismissMatching() }, 'Dismiss matching filter…');
     const search = h('input', { type: 'search', class: 'search', placeholder: 'Filter target, host, reason…  ( / )', value: params.q || '', id: 'viewSearch' });
+    const filterBlocker = () => {
+      if (!bulkNetwork()) return 'Select a single network first';
+      if (search.value.trim()) return 'Clear the text search (it is client-side only) to dismiss by server filter';
+      if (params.min_risk) return 'Minimum-risk filter cannot be used for bulk dismiss (use explicit selection)';
+      if (status !== 'open' && !OPEN_STATUSES.includes(status)) return 'Switch to Open to dismiss active reviews';
+      return '';
+    };
     const redraw = () => {
       const q = search.value.trim().toLowerCase();
-      const shown = q ? rows.filter(r => [r.target, r.host_id, r.network_id, r.status, ...(r.trigger_reasons || [])].join(' ').toLowerCase().includes(q)) : rows;
-      tableBox.replaceChildren(reviewTable(shown), pager({ offset, count: fetched.length, limit, onPage: o => go('reviews', { ...params, offset: o }) }));
+      shown = q ? rows.filter(r => [r.target, r.host_id, r.network_id, r.status, ...(r.trigger_reasons || [])].join(' ').toLowerCase().includes(q)) : rows;
+      for (const id of [...selected]) if (!shown.some(r => r.id === id)) selected.delete(id);
+      tableBox.replaceChildren(reviewTable(shown, { selection }), pager({ offset, count: fetched.length, limit, onPage: o => go('reviews', { ...params, offset: o }) }));
+      selBtn.textContent = `Dismiss selected (${selected.size})`;
+      selBtn.disabled = selected.size === 0;
+      const blocker = filterBlocker();
+      filterBtn.disabled = !!blocker;
+      filterBtn.title = blocker || 'Preview (dry run) then dismiss every active review matching the server-side filters';
     };
-    search.addEventListener('input', debounce(() => { setParams({ q: search.value.trim() }); redraw(); }, 150));
+    search.addEventListener('input', debounce(() => { if (!alive()) return; setParams({ q: search.value.trim() }); redraw(); }, 150));
+
+    // Confirmation modal driven by a dry-run preview. Resolves {reason, token} or null.
+    function bulkConfirmModal(pv, describe) {
+      return new Promise(resolve => {
+        const done = v => { closeModal(); resolve(v); };
+        state.modalDone = done;
+        const reason = h('textarea', { maxlength: 1000, required: true, placeholder: 'Why are these reviews benign/noise?', id: 'bulkReason' });
+        const prot = pv.protected_hosts || [];
+        const ack = prot.length ? h('input', { type: 'checkbox', id: 'bulkAck' }) : null;
+        const goBtn = h('button', { class: 'btn btn-primary', id: 'bulkConfirm', disabled: true }, `Dismiss ${pv.selected_count} review${pv.selected_count === 1 ? '' : 's'}`);
+        const sync = () => { goBtn.disabled = !reason.value.trim() || (ack && !ack.checked) || !pv.selected_count; };
+        reason.addEventListener('input', sync);
+        if (ack) ack.addEventListener('change', sync);
+        goBtn.addEventListener('click', () => done({ reason: reason.value.trim(), token: pv.confirmation_token || '' }));
+        openModal(
+          h('h3', null, 'Dismiss reviews'),
+          h('div', null, describe),
+          h('div', { class: 'bulk-count' },
+            h('b', null, fmtNum(pv.selected_count)), ` active review${pv.selected_count === 1 ? '' : 's'} will be dismissed`,
+            pv.has_more ? h('span', { class: 'muted' }, ` (${fmtNum(pv.matched_count)} match; capped at this request's limit — repeat to continue)`) : null),
+          (pv.skipped_ids || []).length ? h('div', { class: 'muted small' }, `${pv.skipped_ids.length} selected id(s) are no longer active and will be skipped.`) : null,
+          (pv.sample_ids || []).length ? section('Sample', h('div', { class: 'mono small bulk-sample' }, pv.sample_ids.slice(0, 10).map(id => h('div', null, id)))) : null,
+          prot.length ? h('div', { class: 'warn' }, `Includes reviews on protected host(s): ${prot.join(', ')}. Confirmation is single-use and bound to this exact selection.`) : null,
+          h('label', { class: 'field' }, h('span', null, 'Reason (required, audited)'), reason),
+          ack ? h('label', { class: 'check' }, ack, ' I understand this dismisses reviews on protected hosts') : null,
+          h('div', { class: 'muted small' }, BULK_NOTE),
+          h('div', { class: 'actions' }, h('button', { class: 'btn', onclick: () => done(null) }, 'Cancel'), goBtn));
+        setTimeout(() => reason.focus(), 0);
+      });
+    }
+
+    // dry run -> modal -> execute (expected_count guards against drift).
+    async function runBulk(body, describe) {
+      let pv;
+      try {
+        pv = await apiWrite('POST', '/api/v1/reviews/bulk-dismiss', { ...body, dry_run: true }, '', signal);
+      } catch (err) {
+        if (err.name === 'AbortError' || !alive()) return null;
+        if (err instanceof AuthError) { logout(err.message); return null; }
+        toast(err.message, true); return null;
+      }
+      if (!alive()) return null;
+      if (!pv.selected_count) { toast('No active reviews match'); return null; }
+      const choice = await bulkConfirmModal(pv, describe);
+      if (!choice || !alive()) { if (!choice) toast('Cancelled'); return null; }
+      // expected_selection_digest binds execution to the exact previewed rows
+      // (id, host, version, evidence); drift returns 409 and needs a new preview.
+      const req = { ...body, reason: choice.reason, expected_count: pv.selected_count, expected_selection_digest: pv.selection_digest || '' };
+      if (choice.token) req.confirmation_token = choice.token;
+      return policyWrite('POST', '/api/v1/reviews/bulk-dismiss', req, { success: 'Dismissed' });
+    }
+
+    async function dismissSelected() {
+      const byNet = new Map();
+      for (const r of shown) if (selected.has(r.id)) {
+        if (!byNet.has(r.network_id)) byNet.set(r.network_id, []);
+        byNet.get(r.network_id).push(r.id);
+      }
+      let changed = false;
+      for (const [net, ids] of byNet) {
+        for (let i = 0; i < ids.length; i += BULK_MAX_IDS) {
+          const chunk = ids.slice(i, i + BULK_MAX_IDS);
+          const res = await runBulk({ network_id: net, review_ids: chunk }, `Explicit selection of ${chunk.length} review(s) in network ${net}.`);
+          if (!res) { if (changed) render({ silent: true }); return; }
+          changed = true;
+        }
+      }
+      if (changed && alive()) render({ silent: true });
+    }
+
+    async function dismissMatching() {
+      if (filterBlocker()) return;
+      const { body, desc } = bulkFilterRequest(params, status, bulkNetwork(), BULK_MAX_LIMIT);
+      const res = await runBulk(body, desc);
+      if (res && alive()) render({ silent: true });
+    }
 
     const chipFor = (val, label) => h('button', {
       class: 'chip' + (status === val ? ' active' : ''), onclick: () => go('reviews', { ...params, status: val, offset: '' }),
@@ -1030,17 +1201,20 @@
     const riskSel = h('select', { title: 'Minimum risk', onchange: e => go('reviews', { ...params, min_risk: e.target.value, offset: '' }) },
       [['', 'Any risk'], ['25', 'Risk ≥ 25'], ['45', 'Risk ≥ 45'], ['75', 'Risk ≥ 75']].map(([v, l]) => h('option', { value: v, selected: (params.min_risk || '') === v }, l)));
     const reasons = [...new Set([...KNOWN_REASONS, ...fetched.flatMap(r => r.trigger_reasons || [])])];
-    const reasonSel = h('select', { title: 'Trigger reason', onchange: e => go('reviews', { ...params, reason: e.target.value, offset: '' }) },
+    const reasonSel = h('select', { title: 'Trigger reason', id: 'filterReason', onchange: e => go('reviews', { ...params, reason: e.target.value, offset: '' }) },
       h('option', { value: '' }, 'Any reason'), reasons.map(r => h('option', { value: r, selected: params.reason === r }, r)));
-    const hostIn = h('input', { type: 'text', placeholder: 'Host ID', value: params.host_id || '', style: { width: '140px' } });
+    const typeSel = h('select', { title: 'Target type', id: 'filterTargetType', onchange: e => go('reviews', { ...params, target_type: e.target.value, offset: '' }) },
+      [['', 'Any target'], ['domain', 'Domain'], ['raw_ip', 'Raw IP']].map(([v, l]) => h('option', { value: v, selected: (params.target_type || '') === v }, l)));
+    const hostIn = h('input', { type: 'text', placeholder: 'Host ID', id: 'filterHost', value: params.host_id || '', style: { width: '140px' } });
     hostIn.addEventListener('change', () => go('reviews', { ...params, host_id: hostIn.value.trim(), offset: '' }));
 
     const toolbar = h('div', null,
       h('div', { class: 'toolbar' }, h('div', { class: 'chips' },
         chipFor('open', 'Open'), ALL_STATUSES.map(s => chipFor(s, statusLabel(s))), chipFor('all', 'All'))),
-      h('div', { class: 'toolbar' }, search, riskSel, reasonSel, hostIn,
-        (params.min_risk || params.reason || params.host_id || params.q) ? h('button', { class: 'btn btn-ghost btn-sm', onclick: () => go('reviews', { status }) }, 'Clear filters') : null,
-        h('span', { class: 'spacer' }), h('span', { class: 'muted small' }, `${rows.length} item${rows.length === 1 ? '' : 's'}`)));
+      h('div', { class: 'toolbar filter-bar' }, search, hostIn, reasonSel, typeSel, riskSel,
+        (params.min_risk || params.reason || params.host_id || params.target_type || params.q) ? h('button', { class: 'btn btn-ghost btn-sm', onclick: () => go('reviews', { status }) }, 'Clear filters') : null,
+        h('span', { class: 'spacer' }), h('span', { class: 'muted small' }, `${rows.length} item${rows.length === 1 ? '' : 's'}`)),
+      bulk ? h('div', { class: 'toolbar bulk-bar' }, selBtn, filterBtn, h('span', { class: 'muted small' }, 'Dismiss only — never creates allow/deny rules.')) : null);
 
     redraw();
     if (params.review) setTimeout(() => $('#drawer').hidden && showReview(params.review), 0);
@@ -1400,6 +1574,182 @@
       h('div', { class: 'card' }, h('div', { class: 'card-body rev-card' }, badge(SUPPRESS_NOTE, 'b-info'))),
       h('div', null, h('div', { class: 'toolbar' }, h('label', { class: 'check' }, toggle, ' Show inactive / revoked'), h('span', { class: 'spacer' }), search),
         h('div', { class: 'card' }, tableBox)));
+  }
+
+  // ------------------------------------------------------------------ dynamic triage rules (migration 0007)
+  const TRIAGE_NOTE = 'Triage rules shape review / alert creation only. Egress policy is unchanged (no state version bump, no signed revision).';
+  const EXEMPT_TTLS = [[0, 'Permanent'], [24 * 3600, '24 hours'], [7 * 24 * 3600, '7 days'], [30 * 24 * 3600, '30 days']];
+  const PROTOS = [['any', 'any'], ['tcp', 'tcp'], ['udp', 'udp'], ['icmp', 'icmp'], ['icmpv6', 'icmpv6']];
+  const canTriageAdmin = () => canWrite() && !!(state.me.features && state.me.features.dynamic_triage) && can('policy_admin');
+  const csvList = v => String(v || '').split(',').map(x => x.trim()).filter(Boolean);
+  const csvInts = v => csvList(v).map(x => parseInt(x, 10)).filter(n => Number.isFinite(n));
+  const triageNets = () => (state.net ? [state.net] : (state.me && state.me.networks) || state.networks.slice());
+  const portsText = (list, ranges) => [...(list || []).map(String), ...(ranges || [])].join(', ') || 'any';
+  function activeState(r) {
+    if (r.revoked_at) return r.revoked_by === 'expiry-reaper' ? badge('expired', 'b-mute') : badge('revoked', 'b-mute', r.revoked_by ? 'by ' + r.revoked_by : undefined);
+    if (r.expires_at && parseTs(r.expires_at) < Date.now()) return badge('expired', 'b-mute');
+    if (r.expires_at) return badge('expires ' + fmtRel(r.expires_at), 'b-med');
+    return badge('active', 'b-ok');
+  }
+  function revokeButton(label, path, r, note) {
+    return h('button', { class: 'btn btn-sm btn-danger', onclick: async e => {
+      e.stopPropagation();
+      const v = await promptModal({ title: label, submit: 'Revoke', fields: [{ key: 'reason', label: 'Reason', type: 'textarea' }], note });
+      if (!v) return;
+      const res = await policyWrite('POST', path, { network_id: r.network_id, reason: v.reason }, { success: 'Revoked' });
+      if (res) render({ silent: true });
+    } }, 'Revoke');
+  }
+  async function exemptionsCard(signal, inactive) {
+    const data = await api('/api/v1/exemptions', { ...netParam(), include_inactive: inactive ? 'true' : '' }, signal);
+    const rows = (data.exemptions || []).filter(inNet);
+    const create = async () => {
+      const nets = triageNets();
+      const v = await promptModal({ title: 'New flow exemption', submit: 'Create', note: 'At least one port or port range is required. Protected hosts, network scope and infra / iot / server roles require two-step confirmation. ' + TRIAGE_NOTE, fields: [
+        { key: 'network_id', label: 'Network', type: 'select', options: nets.map(n => [n, n]), value: nets[0] },
+        { key: 'scope_type', label: 'Scope', type: 'select', options: [['host', 'Host'], ['role', 'Role'], ['network', 'Whole network']], value: 'host' },
+        { key: 'scope_id', label: 'Scope ID (host id / role; empty for network)' },
+        { key: 'proto', label: 'Protocol', type: 'select', options: PROTOS, value: 'udp' },
+        { key: 'src_ports', label: 'Source ports (comma separated)' },
+        { key: 'dst_ports', label: 'Destination ports (comma separated)' },
+        { key: 'src_port_ranges', label: 'Source port ranges (e.g. 30300-30599)' },
+        { key: 'dst_port_ranges', label: 'Destination port ranges' },
+        { key: 'skip_baseline', label: 'Baseline', type: 'select', options: [['true', 'Skip baseline entirely (P2P / high cardinality)'], ['false', 'Record baseline, never raise reviews']], value: 'true' },
+        { key: 'ttl_sec', label: 'Duration', type: 'select', options: EXEMPT_TTLS.map(([s, l]) => [String(s), l]), value: '0' },
+        { key: 'reason', label: 'Reason', type: 'textarea', required: true },
+      ] });
+      if (!v) return;
+      const body = { network_id: v.network_id, scope_type: v.scope_type, scope_id: v.scope_id.trim(), proto: v.proto,
+        src_ports: csvInts(v.src_ports), dst_ports: csvInts(v.dst_ports), src_port_ranges: csvList(v.src_port_ranges), dst_port_ranges: csvList(v.dst_port_ranges),
+        skip_baseline: v.skip_baseline === 'true', ttl_sec: Number(v.ttl_sec), reason: v.reason.trim() };
+      if (await policyWrite('POST', '/api/v1/exemptions', body, { success: 'Exemption created' })) render({ silent: true });
+    };
+    const table = dataTable({
+      id: 'exemptions', rows, empty: inactive ? 'No flow exemptions.' : 'No active DB flow exemptions.' + (data.static_exempt_flows ? ` ${data.static_exempt_flows} static YAML exempt_flows also apply.` : ''),
+      columns: [
+        { key: 'scope', label: 'Scope', sort: r => r.scope_type + r.scope_id, render: r => h('div', null, h('div', null, r.scope_type), h('div', { class: 'secondary' }, r.scope_id + ' @ ' + r.network_id)) },
+        { key: 'proto', label: 'Proto', sort: r => r.proto, render: r => h('span', { class: 'mono' }, r.proto) },
+        { key: 'src', label: 'Src ports', render: r => h('span', { class: 'mono' }, portsText(r.src_ports, r.src_port_ranges)) },
+        { key: 'dst', label: 'Dst ports', render: r => h('span', { class: 'mono' }, portsText(r.dst_ports, r.dst_port_ranges)) },
+        { key: 'base', label: 'Baseline', render: r => r.skip_baseline ? badge('skipped', 'b-mute') : badge('recorded', 'b-info') },
+        { key: 'state', label: 'State', render: activeState },
+        { key: 'reason', label: 'Reason', render: r => h('div', { class: 'trunc', title: r.reason }, r.reason || '—') },
+        { key: 'by', label: 'Created', sort: r => r.created_at, render: r => h('div', null, timeEl(r.created_at), h('div', { class: 'secondary' }, r.created_by)) },
+        { key: 'ops', label: '', render: r => !r.revoked_at && canTriageAdmin() ? revokeButton('Revoke flow exemption', `/api/v1/exemptions/${encodeURIComponent(r.id)}/revoke`, r,
+          `${r.scope_type} ${r.scope_id} · ${r.proto} src ${portsText(r.src_ports, r.src_port_ranges)} dst ${portsText(r.dst_ports, r.dst_port_ranges)}. Matching flows will raise reviews again.`) : null },
+      ],
+    });
+    return card('Flow exemptions', table, { flush: true, actions: canTriageAdmin() ? h('button', { class: 'btn btn-sm btn-primary', onclick: create }, 'New exemption') : null });
+  }
+  async function triageSettingsCard(signal, netId) {
+    if (!netId) return card('Triage settings', emptyState('Select a network to view its triage settings.'));
+    const data = await api(`/api/v1/networks/${encodeURIComponent(netId)}/triage-settings`, null, signal);
+    const v = data.triage_settings || {};
+    const eff = v.effective || {}, def = v.defaults || {}, ov = v.overrides || {};
+    const ob = ov.beacon || {};
+    const boolText = b => (b ? 'yes' : 'no');
+    const portRules = list => (list || []).map(r => `${r.proto || 'any'}/${r.dst_port}`).join(', ') || '—';
+    const row = (label, effVal, defVal, overridden) => h('tr', null, h('td', null, label), h('td', { class: 'mono' }, effVal),
+      h('td', { class: 'mono muted' }, defVal), h('td', null, overridden ? badge('db override', 'b-info') : badge('yaml', 'b-mute')));
+    const eb = eff.beacon || {}, db = def.beacon || {};
+    const table = h('div', { class: 'table-wrap' }, h('table', null,
+      h('thead', null, h('tr', null, h('th', null, 'Setting'), h('th', null, 'Effective'), h('th', null, 'YAML default'), h('th', null, 'Source'))),
+      h('tbody', null,
+        row('raw_ip_low_risk_ports', portRules(eff.raw_ip_low_risk_ports), portRules(def.raw_ip_low_risk_ports), ov.raw_ip_low_risk_ports !== undefined),
+        row('suppress_zero_reply_raw_ip', boolText(eff.suppress_zero_reply_raw_ip), boolText(def.suppress_zero_reply_raw_ip), ov.suppress_zero_reply_raw_ip !== undefined),
+        row('suppress_quic_no_sni', boolText(eff.suppress_quic_no_sni), boolText(def.suppress_quic_no_sni), ov.suppress_quic_no_sni !== undefined),
+        row('review_first_seen_in_observe', boolText(eff.review_first_seen_in_observe), boolText(def.review_first_seen_in_observe), ov.review_first_seen_in_observe !== undefined),
+        ...['enabled', 'min_samples', 'min_interval_sec', 'max_cv', 'score_threshold', 'long_tunnel_sec'].map(k =>
+          row('beacon.' + k, String(eb[k]), String(db[k]), ob[k] !== undefined)))));
+    const triBool = (key, cur) => ({ key, label: key, type: 'select', value: cur === undefined ? '' : String(cur),
+      options: [['', 'Inherit YAML default'], ['true', 'Enabled'], ['false', 'Disabled']] });
+    const edit = async () => {
+      const r = await promptModal({ title: `Triage settings · ${netId}`, submit: 'Save', note: 'Empty / “Inherit” fields fall back to the YAML triage defaults. ' + TRIAGE_NOTE, fields: [
+        { key: 'raw_ip_low_risk_ports', label: 'raw_ip_low_risk_ports (proto/port, comma separated; empty = inherit; "none" = empty list)',
+          value: ov.raw_ip_low_risk_ports === undefined ? '' : (ov.raw_ip_low_risk_ports.length ? portRules(ov.raw_ip_low_risk_ports) : 'none') },
+        triBool('suppress_zero_reply_raw_ip', ov.suppress_zero_reply_raw_ip),
+        triBool('suppress_quic_no_sni', ov.suppress_quic_no_sni),
+        triBool('review_first_seen_in_observe', ov.review_first_seen_in_observe),
+        triBool('beacon.enabled', ob.enabled),
+        ...['min_samples', 'min_interval_sec', 'max_cv', 'score_threshold', 'long_tunnel_sec'].map(k =>
+          ({ key: 'beacon.' + k, label: `beacon.${k} (empty = inherit ${db[k]})`, value: ob[k] === undefined ? '' : String(ob[k]) })),
+        { key: 'reason', label: 'Reason', type: 'textarea', required: true },
+      ] });
+      if (!r) return;
+      const settings = {};
+      const lr = r.raw_ip_low_risk_ports.trim();
+      if (lr === 'none') settings.raw_ip_low_risk_ports = [];
+      else if (lr) settings.raw_ip_low_risk_ports = csvList(lr).map(x => { const [p, port] = x.includes('/') ? x.split('/') : ['any', x]; return { proto: p.trim(), dst_port: parseInt(port, 10) }; });
+      for (const k of ['suppress_zero_reply_raw_ip', 'suppress_quic_no_sni', 'review_first_seen_in_observe']) if (r[k] !== '') settings[k] = r[k] === 'true';
+      const beacon = {};
+      if (r['beacon.enabled'] !== '') beacon.enabled = r['beacon.enabled'] === 'true';
+      for (const k of ['min_samples', 'min_interval_sec', 'long_tunnel_sec']) if (String(r['beacon.' + k]).trim() !== '') beacon[k] = parseInt(r['beacon.' + k], 10);
+      for (const k of ['max_cv', 'score_threshold']) if (String(r['beacon.' + k]).trim() !== '') beacon[k] = parseFloat(r['beacon.' + k]);
+      if (Object.keys(beacon).length) settings.beacon = beacon;
+      if (await policyWrite('PUT', `/api/v1/networks/${encodeURIComponent(netId)}/triage-settings`, { settings, reason: r.reason.trim() }, { success: 'Triage settings saved' })) render({ silent: true });
+    };
+    const meta = h('div', { class: 'muted small' }, v.source === 'db' ? `DB overrides · updated ${v.updated_at ? fmtRel(v.updated_at) : ''} by ${v.updated_by || '—'}` : 'No DB overrides: YAML defaults apply.');
+    return card(`Triage settings · ${netId}`, h('div', { style: { display: 'grid', gap: '10px' } }, meta, table),
+      { actions: canTriageAdmin() ? h('button', { class: 'btn btn-sm btn-primary', onclick: edit }, 'Edit') : null });
+  }
+  async function agentFiltersCard(signal, inactive) {
+    const data = await api('/api/v1/agent-filters', { ...netParam(), include_inactive: inactive ? 'true' : '' }, signal);
+    const rows = (data.filters || []).filter(inNet);
+    const matchText = r => [r.sid ? 'SID ' + r.sid : '', r.signature_exact, r.domain_exact, r.domain_suffix ? '*.' + r.domain_suffix : ''].filter(Boolean).join(' · ');
+    const create = async () => {
+      const nets = triageNets();
+      const v = await promptModal({ title: 'New agent alert filter', submit: 'Create', note: 'Needs a SID, exact signature, or domain. Filters without narrow source CIDRs (≤ /24 IPv4, ≤ /64 IPv6) require two-step confirmation. Agents apply these after their static alert_control.filters when alert_control.sync_from_server is enabled.', fields: [
+        { key: 'network_id', label: 'Network', type: 'select', options: nets.map(n => [n, n]), value: nets[0] },
+        { key: 'name', label: 'Name' },
+        { key: 'action', label: 'Action', type: 'select', options: [['coalesce', 'Coalesce bursts'], ['drop', 'Drop at the edge']], value: 'coalesce' },
+        { key: 'sid', label: 'SID' },
+        { key: 'signature_exact', label: 'Exact signature' },
+        { key: 'domain_exact', label: 'Exact domain' },
+        { key: 'domain_suffix', label: 'Domain suffix (whole DNS labels)' },
+        { key: 'src_cidrs', label: 'Source CIDRs (comma separated)' },
+        { key: 'dst_ports', label: 'Destination ports (comma separated)' },
+        { key: 'l4_proto', label: 'Protocol', type: 'select', options: [['', 'any'], ...PROTOS.slice(1)], value: '' },
+        { key: 'window_sec', label: 'Coalesce window seconds (coalesce only; empty = default)' },
+        { key: 'reason', label: 'Reason', type: 'textarea', required: true },
+      ] });
+      if (!v) return;
+      const body = { network_id: v.network_id, name: v.name.trim(), action: v.action, sid: parseInt(v.sid, 10) || 0,
+        signature_exact: v.signature_exact.trim(), domain_exact: v.domain_exact.trim(), domain_suffix: v.domain_suffix.trim(),
+        src_cidrs: csvList(v.src_cidrs), dst_ports: csvInts(v.dst_ports), l4_proto: v.l4_proto,
+        window_sec: v.action === 'coalesce' ? (parseInt(v.window_sec, 10) || 0) : 0, reason: v.reason.trim() };
+      if (await policyWrite('POST', '/api/v1/agent-filters', body, { success: 'Agent filter created' })) render({ silent: true });
+    };
+    const table = dataTable({
+      id: 'agentFilters', rows, empty: inactive ? 'No agent alert filters.' : 'No active server-managed agent alert filters.',
+      columns: [
+        { key: 'name', label: 'Name', sort: r => r.name, render: r => h('div', null, h('div', { class: 'primary' }, r.name || '—'), h('div', { class: 'secondary' }, r.network_id)) },
+        { key: 'action', label: 'Action', sort: r => r.action, render: r => badge(r.action, r.action === 'drop' ? 'b-high' : 'b-info') },
+        { key: 'match', label: 'Match', render: r => h('div', { class: 'mono trunc', title: matchText(r) }, matchText(r) || '—') },
+        { key: 'src', label: 'Source', render: r => h('span', { class: 'mono' }, (r.src_cidrs || []).join(', ') || 'any') },
+        { key: 'dst', label: 'Dst', render: r => h('span', { class: 'mono' }, `${r.l4_proto || 'any'}/${(r.dst_ports || []).join(',') || '*'}`) },
+        { key: 'state', label: 'State', render: activeState },
+        { key: 'reason', label: 'Reason', render: r => h('div', { class: 'trunc', title: r.reason }, r.reason || '—') },
+        { key: 'by', label: 'Created', sort: r => r.created_at, render: r => h('div', null, timeEl(r.created_at), h('div', { class: 'secondary' }, r.created_by)) },
+        { key: 'ops', label: '', render: r => !r.revoked_at && canTriageAdmin() ? revokeButton('Revoke agent alert filter', `/api/v1/agent-filters/${encodeURIComponent(r.id)}/revoke`, r,
+          `${r.action} ${matchText(r)}. Agents stop applying it on their next sync.`) : null },
+      ],
+    });
+    return card('Agent alert filters', table, { flush: true, actions: canTriageAdmin() ? h('button', { class: 'btn btn-sm btn-primary', onclick: create }, 'New filter') : null });
+  }
+  async function viewTriageRules({ signal, params }) {
+    const inactive = params.inactive === '1';
+    const nets = triageNets();
+    const netId = params.tnet && nets.includes(params.tnet) ? params.tnet : nets[0] || '';
+    const toggle = h('input', { type: 'checkbox', checked: inactive });
+    toggle.addEventListener('change', () => { setParams({ inactive: toggle.checked ? '1' : '' }); render({ silent: true }); });
+    const netSel = nets.length > 1 ? h('select', { onchange: e => { setParams({ tnet: e.target.value }); render({ silent: true }); } },
+      nets.map(n => h('option', { value: n, selected: n === netId }, n))) : null;
+    const [ex, ts, af] = await Promise.all([exemptionsCard(signal, inactive), triageSettingsCard(signal, netId), agentFiltersCard(signal, inactive)]);
+    return h('div', { style: { display: 'grid', gap: '14px' } },
+      h('div', { class: 'card' }, h('div', { class: 'card-body rev-card' }, badge(TRIAGE_NOTE, 'b-info'))),
+      h('div', { class: 'toolbar' }, h('label', { class: 'check' }, toggle, ' Show inactive / revoked'), h('span', { class: 'spacer' }),
+        netSel ? h('label', { class: 'check' }, 'Settings network ', netSel) : null),
+      ex, ts, af);
   }
 
   async function viewAudit({ signal, params }) {

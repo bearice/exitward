@@ -118,10 +118,13 @@ type FlowSummaryRecord struct {
 }
 
 type FlowUpsertResult struct {
-	Inserted       bool // true when this upsert created the flow row (first sighting)
-	DeltaBytesOut  int64
-	DeltaBytesIn   int64
-	ExistingDomain string
+	Inserted bool // true when this upsert created the flow row (first sighting)
+	// PrevDurationSec is the stored duration before this upsert (0 when
+	// inserted), so callers can detect duration threshold transitions.
+	PrevDurationSec int
+	DeltaBytesOut   int64
+	DeltaBytesIn    int64
+	ExistingDomain  string
 }
 
 type ExternalSignalRecord struct {
@@ -209,6 +212,12 @@ type BaselineRecord struct {
 	BytesInTotal       int64     `json:"bytes_in_total"`
 	MaxFlowDurationSec int       `json:"max_flow_duration_sec"`
 	BeaconScore        float64   `json:"beacon_score"`
+	// ExemptOnly is true while every sighting of this key matched a
+	// baseline-only flow exemption. Any eligible (non-exempt) sighting clears
+	// it permanently. Asynchronous enrichment fan-out requires it false, so
+	// source-port-scoped exemptions (not recorded in the aggregate baseline)
+	// are honoured.
+	ExemptOnly bool `json:"exempt_only,omitempty"`
 }
 
 type ReviewItemRecord struct {
@@ -412,6 +421,15 @@ type BaselineQuery struct {
 	Search     string
 	Limit      int
 	Offset     int
+	// ExactTarget matches target exactly (indexed) instead of Search.
+	ExactTarget string
+	// FanoutOnly excludes DNS-only and exempt-only baselines (the keys an
+	// asynchronous enrichment may escalate).
+	FanoutOnly bool
+	// ByID orders by the immutable id for keyset pagination after AfterID
+	// (Offset is ignored).
+	ByID    bool
+	AfterID string
 }
 
 type FlowTimelineQuery struct {
@@ -425,14 +443,42 @@ type FlowTimelineQuery struct {
 }
 
 type ReviewQuery struct {
-	NetworkIDs    []string
-	HostID        string
-	Target        string
+	NetworkIDs []string
+	HostID     string
+	Target     string
+	TargetType string
+	// L4Proto / DstPort (when non-nil) restrict to the exact review key.
+	L4Proto       string
+	DstPort       *int
 	Status        string
 	TriggerReason string
 	MinRisk       int
 	Limit         int
 	Offset        int
+	// ActiveOnly restricts to non-terminal statuses.
+	ActiveOnly bool
+	// ByID orders by the immutable id for keyset pagination after AfterID
+	// (Offset is ignored), so concurrent updates cannot reorder pages.
+	ByID    bool
+	AfterID string
+}
+
+// ActiveReviewFilter selects active (non-terminal) review items inside one
+// network for bulk triage. Exactly one network is always required; IDs, when
+// non-empty, restrict the selection to those review ids (other filters still
+// apply). Results are ordered oldest-first (updated_at ASC, id ASC).
+type ActiveReviewFilter struct {
+	NetworkID     string
+	IDs           []string
+	HostID        string
+	TriggerReason string
+	TargetType    string
+	MaxRisk       *int
+	UpdatedBefore *time.Time
+	// Status, when set, restricts the selection to one ACTIVE status
+	// (new, enriching, agent_triaged, needs_human).
+	Status string
+	Limit  int
 }
 
 type RetentionStats struct {
@@ -444,12 +490,14 @@ type RetentionStats struct {
 	AlertsDeleted          int64 `json:"alerts_deleted"`
 	NoncesDeleted          int64 `json:"nonces_deleted"`
 	OrphanHostsDeleted     int64 `json:"orphan_hosts_deleted"`
+	// ExternalDecisionsDeleted counts expired external TI decisions pruned.
+	ExternalDecisionsDeleted int64 `json:"external_decisions_deleted"`
 }
 
 func (r RetentionStats) TotalDeleted() int64 {
 	return r.DNSDeleted + r.FlowsDeleted + r.ExternalSignalsDeleted +
 		r.ResolvedReviewsDeleted + r.IngestBatchesDeleted + r.AlertsDeleted +
-		r.NoncesDeleted + r.OrphanHostsDeleted
+		r.NoncesDeleted + r.OrphanHostsDeleted + r.ExternalDecisionsDeleted
 }
 
 // ErrBindingPrecedence is returned (wrapping ErrOverlapBinding) when a binding
@@ -493,6 +541,7 @@ type MergeHostStats struct {
 	RulesReassigned  int64 `json:"rules_reassigned"`
 	ReviewsRebound   int64 `json:"reviews_rebound"`
 	AliasesRecorded  int64 `json:"mac_aliases_recorded"`
+	ExemptionsMoved  int64 `json:"flow_exemptions_moved"`
 	SourceHostDelete bool  `json:"source_host_deleted"`
 }
 
@@ -500,4 +549,106 @@ type MergeHostStats struct {
 // (unknown-<ip> or mac-<hex>) that may be merged, renamed, or garbage-collected.
 func IsObservedHostID(id string) bool {
 	return strings.HasPrefix(id, "unknown-") || strings.HasPrefix(id, "mac-")
+}
+
+// External decision scopes (canonicalized, lowercase).
+const (
+	ExternalScopeIP     = "ip"
+	ExternalScopeRange  = "range"
+	ExternalScopeDomain = "domain"
+)
+
+// ExternalDecisionRecord is one read-only threat-intel decision mirrored from
+// an external engine (CrowdSec LAPI). It only drives ti_hit reviews; it never
+// creates or alters egress policy.
+type ExternalDecisionRecord struct {
+	SourceInstance string    `json:"source_instance"`
+	DecisionID     string    `json:"decision_id"`
+	NetworkID      string    `json:"network_id"`
+	Origin         string    `json:"origin"`
+	Scope          string    `json:"scope"`
+	Value          string    `json:"value"`
+	DecisionType   string    `json:"decision_type"`
+	Scenario       string    `json:"scenario"`
+	ExpiresAt      time.Time `json:"expires_at"`
+	SyncGeneration int64     `json:"sync_generation"`
+	UpdatedAt      time.Time `json:"updated_at"`
+}
+
+// FlowExemptionRecord is a DB-backed control-plane flow exemption: matching
+// flow_summary / l7_observation events never raise reviews (and, with
+// SkipBaseline, are not baselined at all). It never alters egress policy.
+type FlowExemptionRecord struct {
+	ID            string     `json:"id"`
+	NetworkID     string     `json:"network_id"`
+	ScopeType     string     `json:"scope_type"` // "host" | "role" | "network"
+	ScopeID       string     `json:"scope_id"`
+	Proto         string     `json:"proto"` // "any" | "tcp" | "udp" | "icmp" | "icmpv6"
+	SrcPorts      []int      `json:"src_ports"`
+	DstPorts      []int      `json:"dst_ports"`
+	SrcPortRanges []string   `json:"src_port_ranges"`
+	DstPortRanges []string   `json:"dst_port_ranges"`
+	SkipBaseline  bool       `json:"skip_baseline"`
+	Reason        string     `json:"reason"`
+	CreatedBy     string     `json:"created_by"`
+	CreatedAt     time.Time  `json:"created_at"`
+	ExpiresAt     *time.Time `json:"expires_at,omitempty"`
+	RevokedAt     *time.Time `json:"revoked_at,omitempty"`
+	RevokedBy     string     `json:"revoked_by,omitempty"`
+}
+
+// IsActiveAt reports whether the exemption applies at now.
+func (r FlowExemptionRecord) IsActiveAt(now time.Time) bool {
+	if r.RevokedAt != nil {
+		return false
+	}
+	return r.ExpiresAt == nil || now.Before(*r.ExpiresAt)
+}
+
+// FlowExemptionQuery filters ListFlowExemptions.
+type FlowExemptionQuery struct {
+	NetworkIDs      []string
+	HostID          string // optional: only host-scoped exemptions for this host
+	IncludeInactive bool
+	Now             time.Time
+	Limit           int
+}
+
+// NetworkTriageSettingsRecord stores one network's operational triage
+// overrides (JSON, see internal/dyntriage.Overrides). A network without a row
+// uses the static YAML triage defaults.
+type NetworkTriageSettingsRecord struct {
+	NetworkID    string    `json:"network_id"`
+	SettingsJSON string    `json:"settings_json"`
+	UpdatedAt    time.Time `json:"updated_at"`
+	UpdatedBy    string    `json:"updated_by"`
+}
+
+// AgentAlertFilterRecord is a DB-backed L2 alert filter distributed to the
+// network's exitward-agents (merged after their static alert_control.filters).
+type AgentAlertFilterRecord struct {
+	ID             string     `json:"id"`
+	NetworkID      string     `json:"network_id"`
+	Name           string     `json:"name"`
+	Action         string     `json:"action"` // "drop" | "coalesce"
+	SID            int64      `json:"sid"`
+	SignatureExact string     `json:"signature_exact"`
+	DomainExact    string     `json:"domain_exact"`
+	DomainSuffix   string     `json:"domain_suffix"`
+	SrcCIDRs       []string   `json:"src_cidrs"`
+	DstPorts       []int      `json:"dst_ports"`
+	L4Proto        string     `json:"l4_proto"`
+	WindowSec      int        `json:"window_sec"`
+	Reason         string     `json:"reason"`
+	CreatedBy      string     `json:"created_by"`
+	CreatedAt      time.Time  `json:"created_at"`
+	RevokedAt      *time.Time `json:"revoked_at,omitempty"`
+	RevokedBy      string     `json:"revoked_by,omitempty"`
+}
+
+// AgentAlertFilterQuery filters ListAgentAlertFilters.
+type AgentAlertFilterQuery struct {
+	NetworkIDs      []string
+	IncludeInactive bool
+	Limit           int
 }

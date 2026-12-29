@@ -157,3 +157,27 @@ func InAnyPrefix(addr netip.Addr, prefixes []netip.Prefix) bool {
 	}
 	return false
 }
+
+// ErrAmbiguousMappedPrefix reports an IPv4-mapped IPv6 prefix shorter than
+// /96: it covers addresses outside ::ffff:0:0/96 and has no IPv4 equivalent.
+var ErrAmbiguousMappedPrefix = errors.New("ipv4-mapped ipv6 prefix shorter than /96 has no ipv4 equivalent")
+
+// CanonicalPrefix is the single canonical source-prefix routine shared by
+// validation, digesting, create/revoke width checks and agent compilation.
+// It parses raw, masks it, and rewrites an IPv4-mapped IPv6 prefix
+// (::ffff:a.b.c.d/96+n) to the native IPv4 prefix (a.b.c.d/n) because signal
+// addresses are unmapped before matching. Mapped prefixes shorter than /96
+// are rejected as ambiguous.
+func CanonicalPrefix(raw string) (netip.Prefix, error) {
+	p, err := netip.ParsePrefix(strings.TrimSpace(raw))
+	if err != nil {
+		return netip.Prefix{}, err
+	}
+	if p.Addr().Is4In6() {
+		if p.Bits() < 96 {
+			return netip.Prefix{}, ErrAmbiguousMappedPrefix
+		}
+		return netip.PrefixFrom(p.Addr().Unmap(), p.Bits()-96).Masked(), nil
+	}
+	return p.Masked(), nil
+}
