@@ -144,7 +144,7 @@
   const statusBadge = s => h('span', { class: 'badge dot ' + (STATUS_STYLE[s] || 'b-mute') }, statusLabel(s));
   const badge = (text, cls = 'b-mute', title) => h('span', { class: 'badge ' + cls, title }, text);
   const tag = t => h('span', { class: 'tag' }, t);
-  const REASON_STYLE = { ids_alert: 'b-crit', ti_hit: 'b-crit', raw_ip: 'b-high', no_sni: 'b-med', first_seen: 'b-info' };
+  const REASON_STYLE = { ids_alert: 'b-crit', ti_hit: 'b-crit', raw_ip: 'b-high', newly_registered_domain: 'b-high', no_sni: 'b-med', first_seen: 'b-info' };
   const reasonBadge = r => badge(r, REASON_STYLE[r] || 'b-mute');
   function sevClass(sev) {
     const s = String(sev || '').toLowerCase();
@@ -567,18 +567,40 @@
     }
   }
 
+  function parseTIMatches(raw) {
+    const v = tryParse(raw);
+    return Array.isArray(v) ? v.filter(m => m && typeof m.indicator === 'string') : [];
+  }
+
   function enrichmentSection(e, it) {
-    if (!e) return section('Enrichment', h('div', { class: 'muted' }, it.target_type === 'domain' ? 'No RDAP enrichment cached for this domain.' : 'Raw-IP targets are not RDAP-enriched.'));
-    return section('Enrichment', kv([
-      ['Status', badge(e.status, e.status === 'fresh' ? 'b-ok' : e.status === 'unavailable' ? 'b-med' : 'b-mute')],
-      ['Registrable domain', h('span', { class: 'mono' }, e.target)],
-      e.registered_at && ['Registered', `${fmtAbs(e.registered_at)}${e.domain_age_days != null ? ` (${e.domain_age_days} days)` : ''}`],
-      e.registrar && ['Registrar', e.registrar],
-      e.rdap_server && ['RDAP server', h('span', { class: 'mono small' }, e.rdap_server)],
-      e.last_error && ['Last error', h('span', { class: 'muted' }, e.last_error)],
-      ['Fetched', fmtAbs(e.fetched_at)],
-      ['Expires', fmtAbs(e.expires_at)],
-    ]));
+    if (!e) {
+      const msg = it.target_type === 'domain' ? 'No RDAP enrichment cached for this domain.'
+        : it.target_type === 'raw_ip' ? 'No RDAP / ASN enrichment cached for this address.' : 'Not enriched.';
+      return section('Enrichment', h('div', { class: 'muted' }, msg));
+    }
+    const ti = parseTIMatches(e.ti_matches_json);
+    const isDomain = e.target_type === 'domain';
+    const chips = [];
+    if (e.asn) chips.push(badge(e.asn, 'b-info', 'Origin ASN'));
+    if (e.org) chips.push(badge(e.org, 'b-mute', 'Registered organization'));
+    if (e.domain_age_days != null) chips.push(badge(`${e.domain_age_days}d old`, e.domain_age_days < 30 ? 'b-high' : 'b-mute', 'Domain age (RDAP registration)'));
+    ti.forEach(m => chips.push(badge(`TI: ${m.indicator}`, 'b-crit', `${m.kind || 'indicator'}${m.feed ? ' · feed ' + m.feed : ''}`)));
+    return section('Enrichment', h('div', { style: { display: 'grid', gap: '10px' } },
+      chips.length ? h('div', { class: 'chips' }, chips) : null,
+      kv([
+        ['Status', badge(e.status, e.status === 'fresh' ? 'b-ok' : e.status === 'unavailable' ? 'b-med' : 'b-mute')],
+        [isDomain ? 'Registrable domain' : 'Address', h('span', { class: 'mono' }, e.target)],
+        e.asn && ['ASN', h('span', { class: 'mono' }, e.asn)],
+        e.org && ['Organization', e.org],
+        e.registered_at && ['Registered', `${fmtAbs(e.registered_at)}${e.domain_age_days != null ? ` (${e.domain_age_days} days)` : ''}`],
+        e.registrar && ['Registrar', e.registrar],
+        ti.length && ['Threat intel', h('div', { class: 'chips' }, ti.map(m =>
+          h('span', { class: 'tag', title: m.feed ? 'feed ' + m.feed : '' }, `${m.kind || 'indicator'}: ${m.indicator}`)))],
+        e.rdap_server && ['RDAP server', h('span', { class: 'mono small' }, e.rdap_server)],
+        e.last_error && ['Last error', h('span', { class: 'muted' }, e.last_error)],
+        ['Fetched', fmtAbs(e.fetched_at)],
+        ['Expires', fmtAbs(e.expires_at)],
+      ])));
   }
 
   // Review-scoped writes. Every action is bound to the evidence digest the
@@ -632,7 +654,7 @@
       } }, 'Suppress SID'));
     }
     if (can('triage')) {
-      if (state.me.features && state.me.features.enrichment && it.target_type === 'domain') {
+      if (state.me.features && state.me.features.enrichment && (it.target_type === 'domain' || it.target_type === 'raw_ip')) {
         bar.appendChild(h('button', { class: 'btn btn-sm', onclick: async () => {
           try {
             const r = await apiWrite('POST', `/api/v1/reviews/${encodeURIComponent(it.id)}/triage`, { action: 'enrich', expected_evidence_digest: it.evidence_digest });

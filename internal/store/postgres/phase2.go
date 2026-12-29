@@ -497,6 +497,18 @@ func (s *Store) UpsertEnrichment(ctx context.Context, r store.EnrichmentRecord) 
 	return err
 }
 
+func (s *Store) UpdateReviewEvidence(ctx context.Context, networkID, id, expectedDigest, evidenceJSON, newDigest string, at time.Time) (bool, error) {
+	tag, err := s.pool.Exec(ctx, `
+		UPDATE review_items SET evidence_json = $1::jsonb, evidence_digest = $2, version = version + 1, updated_at = $3
+		WHERE network_id = $4 AND id = $5 AND evidence_digest = $6
+		  AND status IN ('new', 'enriching', 'agent_triaged', 'needs_human')`,
+		evidenceJSON, newDigest, at.UTC(), networkID, id, expectedDigest)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() == 1, nil
+}
+
 func (s *Store) ConsumeLLMBudget(ctx context.Context, day string, limit int) (bool, error) {
 	if _, err := s.pool.Exec(ctx, `INSERT INTO llm_budget (day, used) VALUES ($1, 0) ON CONFLICT DO NOTHING`, day); err != nil {
 		return false, err

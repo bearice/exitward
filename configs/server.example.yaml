@@ -213,7 +213,7 @@ policy:
   revision_validity_sec: 86400
   reaper_interval_sec: 30
 
-# Optional RDAP domain-age enrichment (SSRF-hardened: https only, every resolved
+# Optional RDAP domain-age / IP org-ASN / threat-intel enrichment (SSRF-hardened: https only, every resolved
 # address checked at dial time, no proxies, bounded redirects/bytes/timeouts).
 enrichment:
   enabled: false
@@ -227,6 +227,17 @@ enrichment:
   negative_ttl_sec: 3600
   force_cooldown_sec: 300
   nrd_days: 30 # younger registrations raise newly_registered_domain
+  # raw_ip targets: IP RDAP (org / origin ASN when the registry publishes it).
+  rdap_ipv4_bootstrap_url: "https://data.iana.org/rdap/ipv4.json"
+  rdap_ipv6_bootstrap_url: "https://data.iana.org/rdap/ipv6.json"
+  rdap_ip_base_url: "" # optional fixed RDAP server for IP lookups (skips bootstrap)
+  # Optional read-only threat-intel indicator files: one domain, IP or CIDR per
+  # line ('#' comments; "*.example" / ".example" match subdomains only, a plain
+  # domain matches itself and its subdomains). Matches raise ti_hit; they never
+  # change policy. Files are stat-polled and reloaded when they change.
+  ti_feeds: []
+  ti_max_file_bytes: 16777216
+  ti_reload_sec: 60
 
 # Optional loop-proof JSONL export for a CrowdSec acquisition file. Records carry
 # provenance "exitward"; IDS/TI-derived reasons are never re-exported, and

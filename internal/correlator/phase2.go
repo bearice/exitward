@@ -1,12 +1,15 @@
 package correlator
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"math"
 	"net/netip"
+	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/bearice/exitward/internal/config"
@@ -128,8 +131,10 @@ func (e *Engine) afterReviewCreated(ctx context.Context, host *store.HostRecord,
 	if target == "__cardinality_overflow__" {
 		return
 	}
-	if e.enricher != nil && targetType == "domain" {
-		e.enricher.Enqueue(targetType, target, false)
+	if targetType == "domain" || targetType == "raw_ip" {
+		// raw_ip, ids_alert and beacon_suspected reviews on IP targets get
+		// RDAP org/ASN + TI context; domain reviews get RDAP age + TI.
+		e.enqueueEnrichment(ctx, targetType, target)
 	}
 	if e.exporter != nil {
 		_ = e.exporter.ExportAnomaly(ctx, ExportedAnomaly{
@@ -139,55 +144,289 @@ func (e *Engine) afterReviewCreated(ctx context.Context, host *store.HostRecord,
 	}
 }
 
-// ApplyEnrichment escalates open reviews for target when enrichment reveals a
-// newly registered domain. Enrichment never writes policy rules.
-func (e *Engine) ApplyEnrichment(ctx context.Context, target string, rec *store.EnrichmentRecord) error {
-	if rec == nil || rec.Status != "fresh" || rec.DomainAgeDays == nil {
+type pendingEnrichKey struct{}
+type noEnrichEnqueueKey struct{}
+
+// pendingEnrichments collects enrichment requests raised inside an ingest
+// transaction; they are enqueued only after the transaction commits.
+type pendingEnrichments struct {
+	mu    sync.Mutex
+	seen  map[string]bool
+	items [][2]string
+}
+
+func (p *pendingEnrichments) reset() {
+	p.mu.Lock()
+	p.seen, p.items = nil, nil
+	p.mu.Unlock()
+}
+
+func (p *pendingEnrichments) add(targetType, target string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	k := targetType + "|" + target
+	if p.seen == nil {
+		p.seen = map[string]bool{}
+	}
+	if p.seen[k] {
+		return
+	}
+	p.seen[k] = true
+	p.items = append(p.items, [2]string{targetType, target})
+}
+
+// enqueueEnrichment requests a non-forced lookup. Inside an ingest batch the
+// request is deferred until commit; inside ApplyEnrichment it is dropped (the
+// record being applied is already the freshest result).
+func (e *Engine) enqueueEnrichment(ctx context.Context, targetType, target string) {
+	if e.enricher == nil || target == "" || target == "__cardinality_overflow__" {
+		return
+	}
+	if skip, _ := ctx.Value(noEnrichEnqueueKey{}).(bool); skip {
+		return
+	}
+	if p, ok := ctx.Value(pendingEnrichKey{}).(*pendingEnrichments); ok && p != nil {
+		p.add(targetType, target)
+		return
+	}
+	e.enricher.Enqueue(targetType, target, false)
+}
+
+func (e *Engine) flushEnrichments(p *pendingEnrichments) {
+	if e.enricher == nil || p == nil {
+		return
+	}
+	p.mu.Lock()
+	items := p.items
+	p.seen, p.items = nil, nil
+	p.mu.Unlock()
+	for _, it := range items {
+		e.enricher.Enqueue(it[0], it[1], false)
+	}
+}
+
+// Enrichment-driven risk floors.
+const (
+	tiHitRisk = 90
+	nrdRisk   = 80
+)
+
+// enrichmentSummary is the compact, policy-neutral context attached to review
+// evidence (and therefore covered by the evidence digest the LLM worker and
+// operators bind to). Volatile fields (status, fetch times) are excluded so
+// cache refreshes with unchanged content never churn evidence digests.
+func enrichmentSummary(rec *store.EnrichmentRecord) map[string]any {
+	out := map[string]any{}
+	if rec.ASN != "" {
+		out["asn"] = rec.ASN
+	}
+	if rec.Org != "" {
+		out["org"] = rec.Org
+	}
+	if rec.DomainAgeDays != nil {
+		out["domain_age_days"] = *rec.DomainAgeDays
+	}
+	if rec.RegisteredAt != nil {
+		out["registered_at"] = rec.RegisteredAt.UTC().Format(time.RFC3339)
+	}
+	if rec.Registrar != "" {
+		out["registrar"] = rec.Registrar
+	}
+	if ms := decodeTIMatches(rec.TIMatchesJSON); len(ms) > 0 {
+		out["ti_matches"] = ms
+	}
+	if len(out) == 0 {
 		return nil
 	}
+	if rec.RDAPServer != "" {
+		out["rdap_server"] = rec.RDAPServer
+	}
+	if rec.TargetType == "domain" && rec.Target != "" {
+		out["registrable_domain"] = rec.Target
+	}
+	return out
+}
+
+type tiMatch struct {
+	Indicator string `json:"indicator"`
+	Kind      string `json:"kind"`
+	Feed      string `json:"feed"`
+}
+
+func decodeTIMatches(s string) []tiMatch {
+	var out []tiMatch
+	if strings.TrimSpace(s) == "" || json.Unmarshal([]byte(s), &out) != nil {
+		return nil
+	}
+	return out
+}
+
+// sameJSON reports whether a and b marshal identically.
+func sameJSON(a, b any) bool {
+	ab, err1 := json.Marshal(a)
+	bb, err2 := json.Marshal(b)
+	return err1 == nil && err2 == nil && bytes.Equal(ab, bb)
+}
+
+type reviewKey struct {
+	networkID, hostID, proto string
+	port                     int
+}
+
+// ApplyEnrichment folds an enrichment result for target into reviews.
+//
+//   - Every active review on target gets the enrichment summary (ASN, org,
+//     domain age, registrar, TI matches) attached to its evidence.
+//   - A threat-intel match raises ti_hit; a domain younger than nrd_days
+//     raises newly_registered_domain. Both apply to active reviews on target
+//     and, for domains, to every host that has baselined target, so observe
+//     hosts (which never get first_seen reviews) still surface them.
+//
+// Evidence is host-scoped (host_id is part of it), so each host's review
+// carries its own evidence digest. Enrichment never writes policy rules.
+func (e *Engine) ApplyEnrichment(ctx context.Context, target string, rec *store.EnrichmentRecord) error {
+	if rec == nil || len(e.networkIDs) == 0 || target == "" {
+		return nil
+	}
+	targetType := rec.TargetType
+	if targetType != "domain" && targetType != "raw_ip" {
+		return nil
+	}
+	// Reviews raised here must not re-enqueue the target they came from.
+	ctx = context.WithValue(ctx, noEnrichEnqueueKey{}, true)
+	summary := enrichmentSummary(rec)
+
 	nrdDays := e.cfg.Enrichment.NRDDays
 	if nrdDays <= 0 {
 		nrdDays = 30
 	}
-	if *rec.DomainAgeDays >= nrdDays || len(e.networkIDs) == 0 {
+	var reasons []string
+	risk, sev := 0, "high"
+	if len(decodeTIMatches(rec.TIMatchesJSON)) > 0 {
+		reasons = append(reasons, "ti_hit")
+		risk = tiHitRisk
+	}
+	if targetType == "domain" && rec.Status == "fresh" && rec.DomainAgeDays != nil && *rec.DomainAgeDays < nrdDays {
+		reasons = append(reasons, "newly_registered_domain")
+		risk = max(risk, nrdRisk)
+	}
+	if summary == nil && len(reasons) == 0 {
 		return nil
 	}
-	items, err := e.store.ListReviewItems(ctx, store.ReviewQuery{NetworkIDs: e.networkIDs, Target: target, Limit: 50})
+	now := time.Now().UTC()
+
+	items, err := e.store.ListReviewItems(ctx, store.ReviewQuery{NetworkIDs: e.networkIDs, Target: target, Limit: 200})
 	if err != nil {
 		return err
 	}
+	covered := map[reviewKey]bool{}
 	for _, it := range items {
-		if !store.IsActiveReviewStatus(it.Status) || it.TargetType != "domain" {
+		if !store.IsActiveReviewStatus(it.Status) || it.TargetType != targetType {
 			continue
 		}
-		already := false
-		for _, r := range it.TriggerReasons {
-			if r == "newly_registered_domain" {
-				already = true
+		covered[reviewKey{it.NetworkID, it.HostID, it.L4Proto, it.DstPort}] = true
+		evidence := map[string]any{}
+		_ = json.Unmarshal([]byte(it.EvidenceJSON), &evidence)
+		var missing []string
+		for _, r := range reasons {
+			if !slices.Contains(it.TriggerReasons, r) {
+				missing = append(missing, r)
 			}
 		}
-		if already {
+		if len(missing) == 0 {
+			// No new reason: attach (or refresh) the enrichment context only
+			// when it actually changed, so digests stay stable.
+			if summary == nil || sameJSON(evidence["enrichment"], summary) {
+				continue
+			}
+			evidence["enrichment"] = summary
+			evBytes, _ := json.Marshal(evidence)
+			if _, err := e.store.UpdateReviewEvidence(ctx, it.NetworkID, it.ID, it.EvidenceDigest, string(evBytes), store.SHA256Hex(evBytes), now); err != nil {
+				return err
+			}
 			continue
 		}
-		host, err := e.store.GetHost(ctx, it.NetworkID, it.HostID)
+		host, err := e.store.CurrentHost(ctx, it.NetworkID, it.HostID)
 		if err != nil {
 			continue
 		}
-		evidence := map[string]any{}
-		_ = json.Unmarshal([]byte(it.EvidenceJSON), &evidence)
-		enr := map[string]any{"domain_age_days": *rec.DomainAgeDays, "rdap_server": rec.RDAPServer, "registrable_domain": rec.Target}
-		if rec.RegisteredAt != nil {
-			enr["registered_at"] = rec.RegisteredAt.UTC().Format(time.RFC3339)
+		evidence["host_id"] = host.ID
+		if summary != nil {
+			evidence["enrichment"] = summary
 		}
-		evidence["enrichment"] = enr
-		risk := max(it.RiskScore, 80)
 		if err := e.raiseReviewAndAlert(ctx, host, it.TargetType, it.Target, it.L4Proto, it.DstPort, &anomalyTrigger{
-			reasons: []string{"newly_registered_domain"}, risk: risk, severity: "high", evidence: evidence,
-		}, time.Now().UTC()); err != nil {
+			reasons: missing, risk: max(it.RiskScore, risk), severity: sev, evidence: evidence,
+		}, now); err != nil {
+			return err
+		}
+	}
+	if len(reasons) == 0 || targetType != "domain" {
+		return nil
+	}
+
+	// Hosts that baselined target without an active review (observe mode,
+	// or a resolved first_seen) still surface NRD / TI hits.
+	baselines, err := e.domainBaselines(ctx, target)
+	if err != nil {
+		return err
+	}
+	for _, b := range baselines {
+		k := reviewKey{b.NetworkID, b.HostID, b.L4Proto, b.DstPort}
+		if covered[k] {
+			continue
+		}
+		covered[k] = true
+		host, err := e.store.CurrentHost(ctx, b.NetworkID, b.HostID)
+		if err != nil {
+			continue
+		}
+		evidence := map[string]any{
+			"host_id":       host.ID,
+			"signal":        "enrichment",
+			"etld_plus_one": b.ETLDPlusOne,
+			"first_seen":    b.FirstSeen.UTC().Format(time.RFC3339),
+		}
+		if summary != nil {
+			evidence["enrichment"] = summary
+		}
+		if err := e.raiseReviewAndAlert(ctx, host, "domain", target, b.L4Proto, b.DstPort, &anomalyTrigger{
+			reasons: reasons, risk: risk, severity: sev, evidence: evidence,
+		}, now); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// maxEnrichmentBaselines bounds how many baselines one enrichment result may
+// escalate.
+const maxEnrichmentBaselines = 1000
+
+// domainBaselines lists baselines whose target is exactly target, skipping
+// DNS-only sightings (lookups without a connection never raise reviews) and
+// operator-exempted flows.
+func (e *Engine) domainBaselines(ctx context.Context, target string) ([]store.BaselineRecord, error) {
+	var out []store.BaselineRecord
+	const page = 200
+	for off := 0; off < maxEnrichmentBaselines; off += page {
+		bs, err := e.store.ListBaselines(ctx, store.BaselineQuery{NetworkIDs: e.networkIDs, TargetType: "domain", Search: target, Limit: page, Offset: off})
+		if err != nil {
+			return nil, err
+		}
+		for _, b := range bs {
+			if b.Target != target || b.SignalSources == "dns" {
+				continue
+			}
+			if exempt, _ := e.matchExemptFlow(b.NetworkID, b.HostID, b.L4Proto, 0, b.DstPort); exempt {
+				continue // operator-exempted flows never raise reviews
+			}
+			out = append(out, b)
+		}
+		if len(bs) < page {
+			break
+		}
+	}
+	return out, nil
 }
 
 // RegistrableDomain is exposed for the enricher cache key.
