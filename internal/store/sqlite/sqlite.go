@@ -1161,6 +1161,10 @@ func (s *Store) ListReviewItems(ctx context.Context, q store.ReviewQuery) ([]sto
 		where = append(where, "target = ?")
 		args = append(args, q.Target)
 	}
+	if q.TargetType != "" {
+		where = append(where, "target_type = ?")
+		args = append(args, q.TargetType)
+	}
 	if q.MinRisk > 0 {
 		where = append(where, "risk_score >= ?")
 		args = append(args, q.MinRisk)

@@ -277,6 +277,7 @@ func (s *Server) handleListReviews(w http.ResponseWriter, r *http.Request) {
 		HostID:        r.URL.Query().Get("host_id"),
 		Status:        r.URL.Query().Get("status"),
 		TriggerReason: r.URL.Query().Get("trigger_reason"),
+		TargetType:    r.URL.Query().Get("target_type"),
 		MinRisk:       parseIntParam(r, "min_risk", 0),
 		Limit:         parseIntParam(r, "limit", 50),
 		Offset:        parseIntParam(r, "offset", 0),

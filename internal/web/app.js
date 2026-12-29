@@ -225,10 +225,10 @@
     }
   }
   const newKey = () => (crypto.randomUUID ? crypto.randomUUID() : String(Date.now()) + Math.random().toString(16).slice(2));
-  async function apiWrite(method, path, body, idemKey) {
+  async function apiWrite(method, path, body, idemKey, signal) {
     const headers = { Authorization: 'Bearer ' + state.token, 'Content-Type': 'application/json' };
     if (idemKey) headers['Idempotency-Key'] = idemKey;
-    const res = await fetch(new URL(path, location.origin), { method, headers, body: body ? JSON.stringify(body) : undefined });
+    const res = await fetch(new URL(path, location.origin), { method, headers, body: body ? JSON.stringify(body) : undefined, signal });
     let data = null;
     try { data = await res.json(); } catch { /* empty */ }
     if (res.status === 401) throw new AuthError('Token rejected (401)');
@@ -872,8 +872,26 @@
   }
 
   // ------------------------------------------------------------------ shared tables
-  function reviewTable(rows, { compact, omit = [] } = {}) {
+  function reviewTable(rows, { compact, omit = [], selection } = {}) {
     const cols = [
+      selection && {
+        key: 'sel', cls: 'sel-cell',
+        label: (() => {
+          const eligible = rows.filter(selection.eligible);
+          const all = h('input', {
+            type: 'checkbox', title: 'Select all visible', 'aria-label': 'Select all visible',
+            checked: eligible.length > 0 && eligible.every(r => selection.has(r.id)), disabled: !eligible.length,
+            onclick: e => e.stopPropagation(),
+            onchange: e => selection.setMany(eligible.map(r => r.id), e.target.checked),
+          });
+          return all;
+        })(),
+        render: r => selection.eligible(r) ? h('input', {
+          type: 'checkbox', 'aria-label': 'Select review ' + r.id, checked: selection.has(r.id),
+          onclick: e => e.stopPropagation(),
+          onchange: e => selection.setMany([r.id], e.target.checked),
+        }) : null,
+      },
       { key: 'risk', label: 'Risk', sort: r => r.risk_score, render: r => riskMeter(r.risk_score) },
       { key: 'target', label: 'Target', sort: r => r.target, render: r => h('div', null, h('div', { class: 'primary trunc mono', title: r.target }, r.target), h('div', { class: 'secondary' }, `${r.target_type} · ${r.l4_proto}/${r.dst_port}`)) },
       !compact && { key: 'host', label: 'Host', sort: r => r.host_id, render: r => h('div', null, h('div', { class: 'primary' }, r.host_id), h('div', { class: 'secondary' }, r.network_id)) },
@@ -1000,7 +1018,14 @@
       h('div', { class: 'grid cols-2 section-gap' }, topDest, hostPending));
   }
 
-  async function viewReviews({ signal, params }) {
+  const BULK_MAX_IDS = 200;
+  const BULK_MAX_LIMIT = 500;
+  const BULK_NOTE = 'Bulk dismiss only closes review items as suppressed/dismissed. Egress policy, rules, and signed revisions are unchanged.';
+  const canBulkDismiss = () => canWrite() && !!(state.me.features && state.me.features.bulk_review_dismiss) && (can('triage') || can('policy_admin'));
+  // Network for a bulk filter action: the selected scope, or the token's only network.
+  const bulkNetwork = () => state.net || (state.me && (state.me.networks || []).length === 1 ? state.me.networks[0] : '');
+
+  async function viewReviews({ signal, params, alive }) {
     const status = params.status || 'open';
     const offset = Number(params.offset) || 0;
     const limit = PAGE_MAX;
@@ -1009,20 +1034,131 @@
       status: status === 'open' || status === 'all' ? '' : status,
       min_risk: params.min_risk || '',
       trigger_reason: params.reason || '',
+      target_type: params.target_type || '',
       host_id: params.host_id || '',
       limit, offset,
     }, signal);
     const fetched = data.items || [];
     let rows = status === 'open' ? fetched.filter(r => OPEN_STATUSES.includes(r.status)) : fetched;
+    const bulk = canBulkDismiss();
+
+    // Multi-select state (active reviews only; cleared on every re-render).
+    const selected = new Set();
+    let shown = rows;
+    const selection = bulk ? {
+      eligible: r => OPEN_STATUSES.includes(r.status),
+      has: id => selected.has(id),
+      setMany: (ids, on) => { for (const id of ids) { if (on) selected.add(id); else selected.delete(id); } redraw(); },
+    } : null;
 
     const tableBox = h('div');
+    const selBtn = h('button', { class: 'btn btn-sm btn-primary', id: 'bulkDismissSelected', disabled: true, onclick: () => dismissSelected() }, 'Dismiss selected (0)');
+    const filterBtn = h('button', { class: 'btn btn-sm', id: 'bulkDismissFilter', onclick: () => dismissMatching() }, 'Dismiss matching filter…');
     const search = h('input', { type: 'search', class: 'search', placeholder: 'Filter target, host, reason…  ( / )', value: params.q || '', id: 'viewSearch' });
+    const filterBlocker = () => {
+      if (!bulkNetwork()) return 'Select a single network first';
+      if (search.value.trim()) return 'Clear the text search (it is client-side only) to dismiss by server filter';
+      if (params.min_risk) return 'Minimum-risk filter cannot be used for bulk dismiss (use explicit selection)';
+      if (status !== 'open' && !OPEN_STATUSES.includes(status)) return 'Switch to Open to dismiss active reviews';
+      return '';
+    };
     const redraw = () => {
       const q = search.value.trim().toLowerCase();
-      const shown = q ? rows.filter(r => [r.target, r.host_id, r.network_id, r.status, ...(r.trigger_reasons || [])].join(' ').toLowerCase().includes(q)) : rows;
-      tableBox.replaceChildren(reviewTable(shown), pager({ offset, count: fetched.length, limit, onPage: o => go('reviews', { ...params, offset: o }) }));
+      shown = q ? rows.filter(r => [r.target, r.host_id, r.network_id, r.status, ...(r.trigger_reasons || [])].join(' ').toLowerCase().includes(q)) : rows;
+      for (const id of [...selected]) if (!shown.some(r => r.id === id)) selected.delete(id);
+      tableBox.replaceChildren(reviewTable(shown, { selection }), pager({ offset, count: fetched.length, limit, onPage: o => go('reviews', { ...params, offset: o }) }));
+      selBtn.textContent = `Dismiss selected (${selected.size})`;
+      selBtn.disabled = selected.size === 0;
+      const blocker = filterBlocker();
+      filterBtn.disabled = !!blocker;
+      filterBtn.title = blocker || 'Preview (dry run) then dismiss every active review matching the server-side filters';
     };
-    search.addEventListener('input', debounce(() => { setParams({ q: search.value.trim() }); redraw(); }, 150));
+    search.addEventListener('input', debounce(() => { if (!alive()) return; setParams({ q: search.value.trim() }); redraw(); }, 150));
+
+    // Confirmation modal driven by a dry-run preview. Resolves {reason, token} or null.
+    function bulkConfirmModal(pv, describe) {
+      return new Promise(resolve => {
+        const done = v => { closeModal(); resolve(v); };
+        state.modalDone = done;
+        const reason = h('textarea', { maxlength: 1000, required: true, placeholder: 'Why are these reviews benign/noise?', id: 'bulkReason' });
+        const prot = pv.protected_hosts || [];
+        const ack = prot.length ? h('input', { type: 'checkbox', id: 'bulkAck' }) : null;
+        const goBtn = h('button', { class: 'btn btn-primary', id: 'bulkConfirm', disabled: true }, `Dismiss ${pv.selected_count} review${pv.selected_count === 1 ? '' : 's'}`);
+        const sync = () => { goBtn.disabled = !reason.value.trim() || (ack && !ack.checked) || !pv.selected_count; };
+        reason.addEventListener('input', sync);
+        if (ack) ack.addEventListener('change', sync);
+        goBtn.addEventListener('click', () => done({ reason: reason.value.trim(), token: pv.confirmation_token || '' }));
+        openModal(
+          h('h3', null, 'Dismiss reviews'),
+          h('div', null, describe),
+          h('div', { class: 'bulk-count' },
+            h('b', null, fmtNum(pv.selected_count)), ` active review${pv.selected_count === 1 ? '' : 's'} will be dismissed`,
+            pv.has_more ? h('span', { class: 'muted' }, ` (${fmtNum(pv.matched_count)} match; capped at this request's limit — repeat to continue)`) : null),
+          (pv.skipped_ids || []).length ? h('div', { class: 'muted small' }, `${pv.skipped_ids.length} selected id(s) are no longer active and will be skipped.`) : null,
+          (pv.sample_ids || []).length ? section('Sample', h('div', { class: 'mono small bulk-sample' }, pv.sample_ids.slice(0, 10).map(id => h('div', null, id)))) : null,
+          prot.length ? h('div', { class: 'warn' }, `Includes reviews on protected host(s): ${prot.join(', ')}. Confirmation is single-use and bound to this exact selection.`) : null,
+          h('label', { class: 'field' }, h('span', null, 'Reason (required, audited)'), reason),
+          ack ? h('label', { class: 'check' }, ack, ' I understand this dismisses reviews on protected hosts') : null,
+          h('div', { class: 'muted small' }, BULK_NOTE),
+          h('div', { class: 'actions' }, h('button', { class: 'btn', onclick: () => done(null) }, 'Cancel'), goBtn));
+        setTimeout(() => reason.focus(), 0);
+      });
+    }
+
+    // dry run -> modal -> execute (expected_count guards against drift).
+    async function runBulk(body, describe) {
+      let pv;
+      try {
+        pv = await apiWrite('POST', '/api/v1/reviews/bulk-dismiss', { ...body, dry_run: true }, '', signal);
+      } catch (err) {
+        if (err.name === 'AbortError' || !alive()) return null;
+        if (err instanceof AuthError) { logout(err.message); return null; }
+        toast(err.message, true); return null;
+      }
+      if (!alive()) return null;
+      if (!pv.selected_count) { toast('No active reviews match'); return null; }
+      const choice = await bulkConfirmModal(pv, describe);
+      if (!choice || !alive()) { if (!choice) toast('Cancelled'); return null; }
+      const req = { ...body, reason: choice.reason, expected_count: pv.selected_count };
+      if (choice.token) req.confirmation_token = choice.token;
+      return policyWrite('POST', '/api/v1/reviews/bulk-dismiss', req, { success: 'Dismissed' });
+    }
+
+    async function dismissSelected() {
+      const byNet = new Map();
+      for (const r of shown) if (selected.has(r.id)) {
+        if (!byNet.has(r.network_id)) byNet.set(r.network_id, []);
+        byNet.get(r.network_id).push(r.id);
+      }
+      let changed = false;
+      for (const [net, ids] of byNet) {
+        for (let i = 0; i < ids.length; i += BULK_MAX_IDS) {
+          const chunk = ids.slice(i, i + BULK_MAX_IDS);
+          const res = await runBulk({ network_id: net, review_ids: chunk }, `Explicit selection of ${chunk.length} review(s) in network ${net}.`);
+          if (!res) { if (changed) render({ silent: true }); return; }
+          changed = true;
+        }
+      }
+      if (changed && alive()) render({ silent: true });
+    }
+
+    async function dismissMatching() {
+      if (filterBlocker()) return;
+      const net = bulkNetwork();
+      const filter = {};
+      if (params.host_id) filter.host_id = params.host_id;
+      if (params.reason) filter.trigger_reason = params.reason;
+      if (params.target_type) filter.target_type = params.target_type;
+      const narrowed = Object.keys(filter).length > 0;
+      const body = { network_id: net, limit: BULK_MAX_LIMIT };
+      if (narrowed) body.filter = filter;
+      else body.confirm_all_in_network = true;
+      const desc = narrowed
+        ? `All active reviews in ${net} matching ${Object.entries(filter).map(([k, v]) => `${k}=${v}`).join(', ')}.`
+        : `EVERY active review in network ${net} (no narrowing filter).`;
+      const res = await runBulk(body, desc);
+      if (res && alive()) render({ silent: true });
+    }
 
     const chipFor = (val, label) => h('button', {
       class: 'chip' + (status === val ? ' active' : ''), onclick: () => go('reviews', { ...params, status: val, offset: '' }),
@@ -1030,17 +1166,20 @@
     const riskSel = h('select', { title: 'Minimum risk', onchange: e => go('reviews', { ...params, min_risk: e.target.value, offset: '' }) },
       [['', 'Any risk'], ['25', 'Risk ≥ 25'], ['45', 'Risk ≥ 45'], ['75', 'Risk ≥ 75']].map(([v, l]) => h('option', { value: v, selected: (params.min_risk || '') === v }, l)));
     const reasons = [...new Set([...KNOWN_REASONS, ...fetched.flatMap(r => r.trigger_reasons || [])])];
-    const reasonSel = h('select', { title: 'Trigger reason', onchange: e => go('reviews', { ...params, reason: e.target.value, offset: '' }) },
+    const reasonSel = h('select', { title: 'Trigger reason', id: 'filterReason', onchange: e => go('reviews', { ...params, reason: e.target.value, offset: '' }) },
       h('option', { value: '' }, 'Any reason'), reasons.map(r => h('option', { value: r, selected: params.reason === r }, r)));
-    const hostIn = h('input', { type: 'text', placeholder: 'Host ID', value: params.host_id || '', style: { width: '140px' } });
+    const typeSel = h('select', { title: 'Target type', id: 'filterTargetType', onchange: e => go('reviews', { ...params, target_type: e.target.value, offset: '' }) },
+      [['', 'Any target'], ['domain', 'Domain'], ['raw_ip', 'Raw IP']].map(([v, l]) => h('option', { value: v, selected: (params.target_type || '') === v }, l)));
+    const hostIn = h('input', { type: 'text', placeholder: 'Host ID', id: 'filterHost', value: params.host_id || '', style: { width: '140px' } });
     hostIn.addEventListener('change', () => go('reviews', { ...params, host_id: hostIn.value.trim(), offset: '' }));
 
     const toolbar = h('div', null,
       h('div', { class: 'toolbar' }, h('div', { class: 'chips' },
         chipFor('open', 'Open'), ALL_STATUSES.map(s => chipFor(s, statusLabel(s))), chipFor('all', 'All'))),
-      h('div', { class: 'toolbar' }, search, riskSel, reasonSel, hostIn,
-        (params.min_risk || params.reason || params.host_id || params.q) ? h('button', { class: 'btn btn-ghost btn-sm', onclick: () => go('reviews', { status }) }, 'Clear filters') : null,
-        h('span', { class: 'spacer' }), h('span', { class: 'muted small' }, `${rows.length} item${rows.length === 1 ? '' : 's'}`)));
+      h('div', { class: 'toolbar filter-bar' }, search, hostIn, reasonSel, typeSel, riskSel,
+        (params.min_risk || params.reason || params.host_id || params.target_type || params.q) ? h('button', { class: 'btn btn-ghost btn-sm', onclick: () => go('reviews', { status }) }, 'Clear filters') : null,
+        h('span', { class: 'spacer' }), h('span', { class: 'muted small' }, `${rows.length} item${rows.length === 1 ? '' : 's'}`)),
+      bulk ? h('div', { class: 'toolbar bulk-bar' }, selBtn, filterBtn, h('span', { class: 'muted small' }, 'Dismiss only — never creates allow/deny rules.')) : null);
 
     redraw();
     if (params.review) setTimeout(() => $('#drawer').hidden && showReview(params.review), 0);

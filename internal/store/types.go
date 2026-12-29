@@ -428,11 +428,27 @@ type ReviewQuery struct {
 	NetworkIDs    []string
 	HostID        string
 	Target        string
+	TargetType    string
 	Status        string
 	TriggerReason string
 	MinRisk       int
 	Limit         int
 	Offset        int
+}
+
+// ActiveReviewFilter selects active (non-terminal) review items inside one
+// network for bulk triage. Exactly one network is always required; IDs, when
+// non-empty, restrict the selection to those review ids (other filters still
+// apply). Results are ordered oldest-first (updated_at ASC, id ASC).
+type ActiveReviewFilter struct {
+	NetworkID     string
+	IDs           []string
+	HostID        string
+	TriggerReason string
+	TargetType    string
+	MaxRisk       *int
+	UpdatedBefore *time.Time
+	Limit         int
 }
 
 type RetentionStats struct {
