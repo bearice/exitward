@@ -1,0 +1,106 @@
+package sqlite
+
+import (
+	"context"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/bearice/exitward/internal/config"
+	"github.com/bearice/exitward/internal/store"
+)
+
+func TestIncrementalMigration0001To0004(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "upgrade.db")
+	st, err := Open(ctx, config.DatabaseConfig{
+		Driver:         "sqlite",
+		DSN:            dbPath,
+		SQLiteSyncMode: "FULL",
+		MaxOpenConns:   4,
+	})
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer st.Close()
+
+	// Manually apply 0001, 0002, and 0003 to simulate an existing v0.2.2 database.
+	if _, err := st.writer.ExecContext(ctx, `
+		CREATE TABLE schema_migrations (
+			version TEXT PRIMARY KEY,
+			sha256 TEXT NOT NULL,
+			applied_at TEXT NOT NULL
+		)`); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"0001_init.sql", "0002_phase2.sql", "0003_storage_opt.sql"} {
+		body, err := store.MigrationsFS.ReadFile("migrations/sqlite/" + name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.writer.ExecContext(ctx, string(body)); err != nil {
+			t.Fatalf("apply %s: %v", name, err)
+		}
+		if _, err := st.writer.ExecContext(ctx,
+			`INSERT INTO schema_migrations (version, sha256, applied_at) VALUES (?, ?, ?)`,
+			name, store.SHA256Hex(body), store.FormatTime(time.Now().UTC())); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Insert a pre-upgrade external_signals row (without domain/domain_source columns).
+	now := time.Now().UTC().Truncate(time.Second)
+	if _, err := st.writer.ExecContext(ctx, `
+		INSERT INTO external_signals (id, agent_id, sensor_instance_id, sensor_run_id, source_event_id, network_id, host_id, source, signal_type, sensor_flow_id, indicator, severity, signature_or_scenario, raw_summary_json, observed_at)
+		VALUES ('legacy-1', 'gw-1', 's1', 'r1', 'ev-legacy', 'net-1', 'h-1', 'suricata', 'ids_alert', '100', '203.0.113.10', 'high', 'SID:100 Legacy', '{}', ?)`,
+		store.FormatTime(now)); err != nil {
+		t.Fatalf("insert legacy row: %v", err)
+	}
+
+	// Run Migrate(): should apply 0004_signal_domain.sql cleanly without drift.
+	if err := st.Migrate(ctx); err != nil {
+		t.Fatalf("Migrate 0001..0003 -> 0004 failed: %v", err)
+	}
+
+	// Re-run Migrate() to verify idempotency.
+	if err := st.Migrate(ctx); err != nil {
+		t.Fatalf("second Migrate failed: %v", err)
+	}
+
+	// Insert a new post-upgrade row with domain + domain_source.
+	inserted, err := st.InsertExternalSignal(ctx, store.ExternalSignalRecord{
+		AgentID:             "gw-1",
+		SensorInstanceID:    "s1",
+		SensorRunID:         "r1",
+		SourceEventID:       "ev-new",
+		NetworkID:           "net-1",
+		HostID:              "h-1",
+		Source:              "suricata",
+		SignalType:          "ids_alert",
+		SensorFlowID:        "101",
+		Indicator:           "198.51.100.10",
+		Domain:              "cdn.example.com",
+		DomainSource:        "tls_sni",
+		Severity:            "high",
+		SignatureOrScenario: "SID:3301086 Modern",
+		RawSummaryJSON:      `{"domain":"cdn.example.com"}`,
+		ObservedAt:          now.Add(time.Second),
+	})
+	if err != nil || !inserted {
+		t.Fatalf("InsertExternalSignal post-upgrade: inserted=%v err=%v", inserted, err)
+	}
+
+	sigs, err := st.ListExternalSignalsForHost(ctx, "net-1", "h-1", 10)
+	if err != nil {
+		t.Fatalf("ListExternalSignalsForHost: %v", err)
+	}
+	if len(sigs) != 2 {
+		t.Fatalf("want 2 signals, got %d", len(sigs))
+	}
+	if sigs[0].SourceEventID != "ev-new" || sigs[0].Domain != "cdn.example.com" || sigs[0].DomainSource != "tls_sni" {
+		t.Errorf("new row mismatch: %+v", sigs[0])
+	}
+	if sigs[1].SourceEventID != "ev-legacy" || sigs[1].Domain != "" || sigs[1].DomainSource != "" {
+		t.Errorf("legacy row mismatch: %+v", sigs[1])
+	}
+}

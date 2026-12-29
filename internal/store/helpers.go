@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+
+	"github.com/bearice/exitward/internal/domain"
 )
 
 // FixedWidthUTC is a 27-character fixed-width UTC timestamp with microsecond precision
@@ -136,4 +138,21 @@ func AccumulateBeacon(st BeaconStats, flowStart time.Time, minIntervalSec int) B
 	st.M2 += delta * (iv - st.MeanSec)
 	st.LastStart = &fs
 	return st
+}
+
+// PickFlowDomain selects the canonical domain for a flow_summaries row in
+// strict priority order: direct L7 SNI > HTTP Host (strict :port stripping) >
+// matched_domain. Each candidate is validated via domain.Normalize so an
+// IP-literal or malformed SNI/Host never shadows a valid lower-priority value.
+func PickFlowDomain(sni, httpHost, matchedDomain string) string {
+	if norm, err := domain.Normalize(sni); err == nil {
+		return norm
+	}
+	if norm, err := domain.Normalize(domain.StripOptionalPort(httpHost)); err == nil {
+		return norm
+	}
+	if norm, err := domain.Normalize(matchedDomain); err == nil {
+		return norm
+	}
+	return ""
 }

@@ -41,6 +41,7 @@ type Store interface {
 
 	UpsertFlowSummary(ctx context.Context, f FlowSummaryRecord) (FlowUpsertResult, error)
 	UpdateFlowMatchedDomain(ctx context.Context, networkID, agentID, sensorInstanceID, sensorRunID, sensorFlowID, matchedDomain string) error
+	LookupFlowDomain(ctx context.Context, networkID, agentID, sensorInstanceID, sensorRunID, sensorFlowID string) (string, error)
 	ListFlowTimeline(ctx context.Context, q FlowTimelineQuery) ([]FlowSummaryRecord, error)
 
 	InsertExternalSignal(ctx context.Context, s ExternalSignalRecord) (inserted bool, err error)

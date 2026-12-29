@@ -361,6 +361,7 @@ type rawEveDNS struct {
 	RData   string              `json:"rdata"`
 	TTL     int                 `json:"ttl"`
 	Queries []rawEveDNSQuery    `json:"queries"` // Suricata 8 DNS v3 detailed format
+	Query   []rawEveDNSQuery    `json:"query"`   // Suricata AlertJsonDns singular "query" array
 	Answers []rawEveDNSAnswer   `json:"answers"`
 	Grouped map[string][]string `json:"grouped"`
 }
@@ -688,6 +689,14 @@ func ParseEveLine(line []byte, sensorInstanceID, sensorRunID, capturePoint strin
 		default:
 			sev = "info"
 		}
+		meta := map[string]string{
+			"sid": strconv.FormatInt(raw.Alert.SignatureID, 10),
+		}
+		sigDomain, sigDomainSource := extractAlertDomain(&raw)
+		if sigDomain != "" {
+			meta["domain"] = sigDomain
+			meta["domain_source"] = sigDomainSource
+		}
 		base.Kind = protocol.EventKindExternalSignal
 		base.Signal = &protocol.ExternalSignal{
 			Source:              "suricata",
@@ -697,13 +706,13 @@ func ParseEveLine(line []byte, sensorInstanceID, sensorRunID, capturePoint strin
 			DstPort:             raw.DestPort,
 			L4Proto:             proto,
 			Indicator:           indicatorAddr.String(),
+			Domain:              sigDomain,
+			DomainSource:        sigDomainSource,
 			Severity:            sev,
 			SignatureOrScenario: fmt.Sprintf("SID:%d %s", raw.Alert.SignatureID, raw.Alert.Signature),
 			Category:            raw.Alert.Category,
 			Action:              raw.Alert.Action,
-			Metadata: map[string]string{
-				"sid": strconv.FormatInt(raw.Alert.SignatureID, 10),
-			},
+			Metadata:            meta,
 		}
 		return base, true, nil
 
@@ -721,6 +730,52 @@ func ParseEveLine(line []byte, sensorInstanceID, sensorRunID, capturePoint strin
 	default:
 		return protocol.TelemetryEvent{}, false, nil
 	}
+}
+
+// extractAlertDomain inspects embedded L7 metadata on Suricata alert records in
+// strict priority order (TLS SNI > QUIC SNI > HTTP Host > DNS qname) and returns
+// the normalized domain and its source tag.
+func extractAlertDomain(raw *rawEveRecord) (string, string) {
+	if raw == nil {
+		return "", ""
+	}
+	if raw.TLS != nil && strings.TrimSpace(raw.TLS.SNI) != "" {
+		if norm, err := domain.Normalize(raw.TLS.SNI); err == nil {
+			return norm, "tls_sni"
+		}
+	}
+	if raw.QUIC != nil && strings.TrimSpace(raw.QUIC.SNI) != "" {
+		if norm, err := domain.Normalize(raw.QUIC.SNI); err == nil {
+			return norm, "quic_sni"
+		}
+	}
+	if raw.HTTP != nil && strings.TrimSpace(raw.HTTP.Hostname) != "" {
+		host := domain.StripOptionalPort(raw.HTTP.Hostname)
+		if norm, err := domain.Normalize(host); err == nil {
+			return norm, "http_host"
+		}
+	}
+	if raw.DNS != nil {
+		if norm, err := domain.Normalize(raw.DNS.RRName); err == nil {
+			return norm, "dns_qname"
+		}
+		for _, q := range raw.DNS.Queries {
+			if norm, err := domain.Normalize(q.RRName); err == nil {
+				return norm, "dns_qname"
+			}
+		}
+		for _, q := range raw.DNS.Query {
+			if norm, err := domain.Normalize(q.RRName); err == nil {
+				return norm, "dns_qname"
+			}
+		}
+		for _, a := range raw.DNS.Answers {
+			if norm, err := domain.Normalize(a.RRName); err == nil {
+				return norm, "dns_qname"
+			}
+		}
+	}
+	return "", ""
 }
 
 func outboundEndpoints(srcRaw, dstRaw string, localPrefixes []netip.Prefix) (string, string, bool) {

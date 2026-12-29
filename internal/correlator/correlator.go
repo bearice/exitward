@@ -610,7 +610,8 @@ func (e *Engine) processEvent(ctx context.Context, agent *authz.AgentPrincipal, 
 			return nil
 		}
 		// Defense-in-depth: skip east-west or non-public/multicast indicators for egress triage.
-		if indAddr, ok := domain.CanonicalIP(ev.Signal.Indicator); ok {
+		indAddr, indIsIP := domain.CanonicalIP(ev.Signal.Indicator)
+		if indIsIP {
 			if !domain.IsPublicIP(indAddr) {
 				return nil
 			}
@@ -623,6 +624,55 @@ func (e *Engine) processEvent(ctx context.Context, agent *authz.AgentPrincipal, 
 		if host != nil {
 			hostID = host.ID
 		}
+
+		// Resolve canonical domain in strict priority order:
+		// 1. Direct L7 domain carried on the signal (TLS SNI / QUIC SNI / HTTP Host / DNS qname)
+		// 2. Same-flow matched domain from flow_summaries (SNI > HTTP Host > matched_domain)
+		// 3. Recent DNS observation for (network, host, indicator_ip)
+		// 4. Domain-valued indicator itself (e.g. IOC/TI signal with domain indicator)
+		// 5. Empty (raw IP indicator fallback)
+		resolvedDomain := ""
+		domainSource := ""
+		if strings.TrimSpace(ev.Signal.Domain) != "" {
+			if norm, err := domain.Normalize(ev.Signal.Domain); err == nil {
+				resolvedDomain = norm
+				domainSource = strings.TrimSpace(ev.Signal.DomainSource)
+				if domainSource == "" {
+					domainSource = "signal_l7"
+				}
+			}
+		}
+		if resolvedDomain == "" && ev.SensorFlowID != "" {
+			flowDom, err := e.store.LookupFlowDomain(ctx, agent.NetworkID, agent.AgentID, ev.SensorInstanceID, ev.SensorRunID, ev.SensorFlowID)
+			if err != nil {
+				return err
+			}
+			if flowDom != "" {
+				if norm, err := domain.Normalize(domain.StripOptionalPort(flowDom)); err == nil {
+					resolvedDomain = norm
+					domainSource = "flow"
+				}
+			}
+		}
+		if resolvedDomain == "" && host != nil && indIsIP {
+			dnsRecs, err := e.store.LookupRecentDNS(ctx, agent.NetworkID, host.ID, indAddr.String(), obsAt, 2*time.Hour)
+			if err != nil {
+				return err
+			}
+			if len(dnsRecs) > 0 {
+				if norm, err := domain.Normalize(dnsRecs[0].QName); err == nil {
+					resolvedDomain = norm
+					domainSource = "dns"
+				}
+			}
+		}
+		if resolvedDomain == "" && !indIsIP && strings.TrimSpace(ev.Signal.Indicator) != "" {
+			if norm, err := domain.Normalize(ev.Signal.Indicator); err == nil {
+				resolvedDomain = norm
+				domainSource = "indicator"
+			}
+		}
+
 		rawSummary, _ := json.Marshal(ev.Signal)
 		inserted, err := e.store.InsertExternalSignal(ctx, store.ExternalSignalRecord{
 			AgentID:             agent.AgentID,
@@ -635,6 +685,8 @@ func (e *Engine) processEvent(ctx context.Context, agent *authz.AgentPrincipal, 
 			SignalType:          ev.Signal.SignalType,
 			SensorFlowID:        ev.SensorFlowID,
 			Indicator:           ev.Signal.Indicator,
+			Domain:              resolvedDomain,
+			DomainSource:        domainSource,
 			Severity:            ev.Signal.Severity,
 			SignatureOrScenario: ev.Signal.SignatureOrScenario,
 			RawSummaryJSON:      string(rawSummary),
@@ -644,7 +696,7 @@ func (e *Engine) processEvent(ctx context.Context, agent *authz.AgentPrincipal, 
 			return err
 		}
 		// Gate downstream review/alert creation on first insert only.
-		if !inserted || host == nil || ev.Signal.Indicator == "" {
+		if !inserted || host == nil || (ev.Signal.Indicator == "" && resolvedDomain == "") {
 			return nil
 		}
 		if isExitwardProvenance(ev.Signal) {
@@ -668,21 +720,29 @@ func (e *Engine) processEvent(ctx context.Context, agent *authz.AgentPrincipal, 
 		case "info":
 			risk = 25
 		}
+		evidence := map[string]any{
+			"source":    ev.Signal.Source,
+			"signature": ev.Signal.SignatureOrScenario,
+			"category":  ev.Signal.Category,
+		}
 		targetType := "raw_ip"
 		target := ev.Signal.Indicator
-		if norm, err := domain.Normalize(ev.Signal.Indicator); err == nil {
+		if resolvedDomain != "" {
 			targetType = "domain"
-			target = norm
+			target = resolvedDomain
+			evidence["domain_source"] = domainSource
+			if ev.Signal.Indicator != "" {
+				evidence["indicator"] = ev.Signal.Indicator
+			}
+			if ev.Signal.DstIP != "" {
+				evidence["dst_ip"] = ev.Signal.DstIP
+			}
 		}
 		return e.raiseReviewAndAlert(ctx, host, targetType, target, ev.Signal.L4Proto, ev.Signal.DstPort, &anomalyTrigger{
 			reasons:  []string{"ids_alert"},
 			risk:     risk,
 			severity: ev.Signal.Severity,
-			evidence: map[string]any{
-				"source":    ev.Signal.Source,
-				"signature": ev.Signal.SignatureOrScenario,
-				"category":  ev.Signal.Category,
-			},
+			evidence: evidence,
 		}, obsAt)
 
 	default:
