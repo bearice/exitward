@@ -74,6 +74,17 @@ func main() {
 			os.Exit(1)
 		}
 		follower.SetStartAtEnd(cfg.Suricata.StartAtEnd)
+		if cfg.Suricata.EthernetMACBinding {
+			ethCIDRs := cfg.Suricata.EffectiveEthernetCIDRs(cfg.LocalCIDRs)
+			if err := follower.EnableEthernetBinding(suricata.EthernetBinding{
+				CIDRs:      ethCIDRs,
+				IgnoreMACs: cfg.Suricata.EthernetIgnoreMACs,
+			}); err != nil {
+				logger.Error("init suricata ethernet MAC binding failed", "err", err)
+				os.Exit(1)
+			}
+			logger.Info("suricata ethernet MAC binding enabled", "cidrs", len(ethCIDRs), "ignore_macs", len(cfg.Suricata.EthernetIgnoreMACs))
+		}
 		defer follower.Close()
 	}
 

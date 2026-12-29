@@ -23,6 +23,20 @@ suricata:
   poll_interval_ms: 250
   max_line_bytes: 1048576
   start_at_end: true
+  # Optional L2 MAC attribution from Suricata's `ether` object (requires
+  # `outputs: - eve-log: ethernet: true` in suricata.yaml). A synthetic
+  # host_binding (IP -> MAC) precedes each local endpoint's first record so new
+  # IPv6 privacy / newly seen LAN addresses attribute to their MAC host on the
+  # very first packet. Opt-in.
+  ethernet_mac_binding: false
+  # Directly attached L2 broadcast domains only (defaults to local_cidrs).
+  # Leave out L3-routed pod / VPN subnets: their frames carry a node/router MAC.
+  # ethernet_cidrs:
+  #   - "192.168.1.0/24"
+  #   - "2001:db8:1::/64"
+  # Unicast MACs never bound (e.g. the gateway or a proxy-ARP responder).
+  # ethernet_ignore_macs:
+  #   - "02:00:00:00:00:01"
 
 # Optional Linux NETLINK_ROUTE neighbor (ARP/NDP) IP -> MAC stream for merging IPv6 SLAAC privacy addresses.
 neighbors:

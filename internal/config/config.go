@@ -580,6 +580,44 @@ type SuricataConfig struct {
 	PollIntervalMs int    `yaml:"poll_interval_ms"`
 	MaxLineBytes   int    `yaml:"max_line_bytes"`
 	StartAtEnd     bool   `yaml:"start_at_end"`
+	// EthernetMACBinding (opt-in) reads the `ether` object that Suricata
+	// adds with `outputs[].eve-log.ethernet: true` and emits a synthetic
+	// host_binding (IP -> MAC) immediately before each local endpoint's
+	// first record, so new IPv6 privacy / newly seen LAN addresses attribute
+	// to their MAC host on the very first packet.
+	EthernetMACBinding bool `yaml:"ethernet_mac_binding"`
+	// EthernetCIDRs restricts MAC binding to directly attached L2 broadcast
+	// domains (defaults to local_cidrs). Exclude L3-routed pod / VPN
+	// prefixes: their frames carry a node / router MAC, not the host's.
+	EthernetCIDRs []string `yaml:"ethernet_cidrs"`
+	// EthernetIgnoreMACs are unicast MACs never bound (gateway, proxy-ARP).
+	EthernetIgnoreMACs []string `yaml:"ethernet_ignore_macs"`
+}
+
+// EffectiveEthernetCIDRs returns ethernet_cidrs, or localCIDRs when unset.
+func (s SuricataConfig) EffectiveEthernetCIDRs(localCIDRs []string) []string {
+	if len(s.EthernetCIDRs) > 0 {
+		return s.EthernetCIDRs
+	}
+	return localCIDRs
+}
+
+// validateEthernet checks the Suricata L2 MAC binding settings.
+func (s SuricataConfig) validateEthernet(localCIDRs []string) error {
+	for _, cidr := range s.EthernetCIDRs {
+		if _, err := netip.ParsePrefix(strings.TrimSpace(cidr)); err != nil {
+			return fmt.Errorf("invalid suricata.ethernet_cidrs entry %q: %w", cidr, err)
+		}
+	}
+	for _, m := range s.EthernetIgnoreMACs {
+		if _, ok := domain.NormalizeUnicastMAC(m); !ok {
+			return fmt.Errorf("invalid suricata.ethernet_ignore_macs entry %q: want a 48-bit unicast, non-zero MAC", m)
+		}
+	}
+	if s.Enabled && s.EthernetMACBinding && len(s.EffectiveEthernetCIDRs(localCIDRs)) == 0 {
+		return errors.New("suricata.ethernet_mac_binding requires suricata.ethernet_cidrs or local_cidrs (never bind arbitrary addresses)")
+	}
+	return nil
 }
 
 func LoadServerConfig(path string) (*ServerConfig, error) {
@@ -963,6 +1001,9 @@ func (c *AgentConfig) Validate() error {
 		}
 	}
 	if err := c.AlertControl.Validate(); err != nil {
+		return err
+	}
+	if err := c.Suricata.validateEthernet(c.LocalCIDRs); err != nil {
 		return err
 	}
 	if c.Leases.Enabled {

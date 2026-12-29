@@ -96,6 +96,13 @@ type AddressBinding struct {
 	// after a cold-start packet). Provisional bindings that start at/after
 	// ValidFrom are deleted; ones that started earlier are closed at ValidFrom.
 	SupersedeProvisional bool `json:"-"`
+	// ExtendOpenBackward lets an open-ended binding observed earlier than
+	// the same host's current open binding move that binding's valid_from
+	// back to ValidFrom (instead of being a no-op), provided no other
+	// non-provisional binding of the IP overlaps the gap. Provisional
+	// unknown-* bindings in the gap are superseded when SupersedeProvisional
+	// is also set.
+	ExtendOpenBackward bool `json:"-"`
 }
 
 type DNSObservationRecord struct {
@@ -715,6 +722,46 @@ type MergeHostStats struct {
 	// ContextInherited is true when the target had no runtime-edited host
 	// context (context_version 0) and inherited the source's context.
 	ContextInherited bool `json:"context_inherited"`
+}
+
+// HostDeleteImpact is the exact, transaction-consistent impact of deleting a
+// host (delete_host preview / confirmation / audit): the rows DeleteHost would
+// remove plus the active host-scoped references that block the deletion.
+type HostDeleteImpact struct {
+	OpenBindings    int64 `json:"open_bindings"`
+	TotalBindings   int64 `json:"total_bindings"`
+	MACAliases      int64 `json:"mac_aliases"`
+	CIDRBindings    int64 `json:"cidr_bindings"`
+	Baselines       int64 `json:"baselines"`
+	OpenReviews     int64 `json:"open_reviews"`
+	TotalReviews    int64 `json:"total_reviews"`
+	Flows           int64 `json:"flows"`
+	DNSObservations int64 `json:"dns_observations"`
+	ExternalSignals int64 `json:"external_signals"`
+	MergeTombstones int64 `json:"merge_tombstones"`
+	// Active host-scoped references: any non-zero count refuses deletion.
+	ActivePolicyRules        int64 `json:"active_policy_rules"`
+	ActiveSignalSuppressions int64 `json:"active_signal_suppressions"`
+	ActiveFlowExemptions     int64 `json:"active_flow_exemptions"`
+}
+
+// ActiveReferences is the number of active references blocking deletion.
+func (i HostDeleteImpact) ActiveReferences() int64 {
+	return i.ActivePolicyRules + i.ActiveSignalSuppressions + i.ActiveFlowExemptions
+}
+
+// DeleteHostStats reports the rows DeleteHost removed.
+type DeleteHostStats struct {
+	Bindings        int64 `json:"bindings_deleted"`
+	MACAliases      int64 `json:"mac_aliases_deleted"`
+	CIDRBindings    int64 `json:"cidr_bindings_deleted"`
+	Baselines       int64 `json:"baselines_deleted"`
+	Reviews         int64 `json:"reviews_deleted"`
+	Flows           int64 `json:"flows_deleted"`
+	DNSObservations int64 `json:"dns_observations_deleted"`
+	ExternalSignals int64 `json:"external_signals_deleted"`
+	MergeTombstones int64 `json:"merge_tombstones_deleted"`
+	HostDeleted     bool  `json:"host_deleted"`
 }
 
 // IsObservedHostID reports whether id is an auto-created inventory host

@@ -338,6 +338,8 @@ kbd { font: 11px var(--mono); border: 1px solid var(--border-2); border-bottom-w
 .action-bar { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
 .btn-danger { color: var(--crit); border-color: var(--crit); }
 .btn-danger:hover { background: var(--crit-soft); }
+.btn-danger:disabled { opacity: .5; cursor: not-allowed; }
+.delete-impact .impact-row b { display: inline-block; min-width: 3.5em; text-align: right; }
 .btn-ok { color: var(--ok); border-color: var(--ok); }
 .btn-ok:hover { background: var(--ok-soft); }
 .rev-card { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }

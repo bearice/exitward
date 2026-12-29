@@ -238,6 +238,16 @@ type PolicyTx interface {
 	// aggregated; colliding active reviews are folded into the target's active
 	// review and the source duplicate is closed as suppressed/merged.
 	MergeHost(ctx context.Context, networkID, sourceID, targetID string, at time.Time) (MergeHostStats, error)
+	// InspectHostDelete counts what DeleteHost would remove for hostID and
+	// the active (at now) host-scoped policy rules, signal suppressions and
+	// flow exemptions that block it. ErrNotFound when the host is absent.
+	InspectHostDelete(ctx context.Context, networkID, hostID string, now time.Time) (HostDeleteImpact, error)
+	// DeleteHost permanently removes hostID and every row it owns (review
+	// items + their assessments, baselines, flows, DNS observations,
+	// external signals, merge tombstones naming it, address bindings, MAC
+	// aliases, CIDR bindings). Callers must refuse active references first
+	// (InspectHostDelete). ErrNotFound when the host is absent.
+	DeleteHost(ctx context.Context, networkID, hostID string) (DeleteHostStats, error)
 
 	ListActiveRules(ctx context.Context, networkID string, now time.Time) ([]PolicyRuleRecord, error)
 	ListTempGrantsForKey(ctx context.Context, networkID, hostID, pattern, l4Proto string, dstPort int, since time.Time) ([]PolicyRuleRecord, error)
