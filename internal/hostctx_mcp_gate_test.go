@@ -321,7 +321,7 @@ func runHostContextGate(t *testing.T, st store.Store) {
 	}
 	g := e.mustMCP(t, "reader-secret", "get_host", map[string]any{"network_id": "net-p", "host_id": "ws-1"})
 	gh, _ := g["host"].(map[string]any)
-	if g["context_version"] != float64(1) || g["static"] != true || g["context"].(map[string]any)["owner"] != "platform-team" ||
+	if g["context_version"] != float64(1) || g["static"] != true || gh["context"].(map[string]any)["owner"] != "platform-team" || g["context"] != nil ||
 		len(gh["active_ips"].([]any)) != 1 || gh["pending_reviews"] == nil || gh["baseline_count"] == nil {
 		t.Fatalf("get_host: %v", g)
 	}

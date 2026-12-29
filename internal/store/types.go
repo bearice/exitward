@@ -563,10 +563,14 @@ type ReviewSummary struct {
 	ByTriggerReason []ReviewReasonCount `json:"by_trigger_reason"`
 	ByIDSSID        []ReviewSIDCount    `json:"by_ids_sid"`
 	IDSReviewCount  int                 `json:"ids_review_count"`
-	TopN            int                 `json:"top_n"`
-	byHostAll       map[string]*ReviewHostCount
-	bySIDAll        map[string]*sidAcc
-	byReasonAll     map[string]*ReviewReasonCount
+	// UnattributedIDSReviews counts ids_alert reviews whose current evidence
+	// names no SID (reported under sid 0, grouped by signature).
+	UnattributedIDSReviews int    `json:"unattributed_ids_reviews"`
+	SIDAttributionNote     string `json:"sid_attribution_note"`
+	TopN                   int    `json:"top_n"`
+	byHostAll              map[string]*ReviewHostCount
+	bySIDAll               map[string]*sidAcc
+	byReasonAll            map[string]*ReviewReasonCount
 }
 
 type ReviewHostCount struct {

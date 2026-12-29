@@ -1010,6 +1010,7 @@ func (s *Store) UpsertActiveReview(ctx context.Context, r store.ReviewItemRecord
 		existingID, existingReasons string
 		finalRisk                   int
 		finalVer, finalOcc          int64
+		finalUpdated                time.Time
 		created                     bool
 	)
 	err = tx.QueryRow(ctx, `
@@ -1023,12 +1024,14 @@ func (s *Store) UpsertActiveReview(ctx context.Context, r store.ReviewItemRecord
 			evidence_digest = CASE WHEN EXCLUDED.risk_score >= review_items.risk_score AND EXCLUDED.evidence_digest != '' THEN EXCLUDED.evidence_digest ELSE review_items.evidence_digest END,
 			evidence_json = CASE WHEN EXCLUDED.risk_score >= review_items.risk_score AND EXCLUDED.evidence_json != '{}'::jsonb THEN EXCLUDED.evidence_json ELSE review_items.evidence_json END,
 			occurrence_count = review_items.occurrence_count + 1,
-			updated_at = EXCLUDED.updated_at
-		RETURNING id, trigger_reasons_json::text, risk_score, version, occurrence_count, (xmax = 0) AS inserted`,
+			-- Event-time semantics (same as SQLite): the supplied activity
+			-- time, never moving backwards for out-of-order observations.
+			updated_at = GREATEST(review_items.updated_at, EXCLUDED.updated_at)
+		RETURNING id, trigger_reasons_json::text, risk_score, version, occurrence_count, updated_at, (xmax = 0) AS inserted`,
 		r.ID, r.NetworkID, r.HostID, r.TargetType, r.Target, r.L4Proto, r.DstPort,
 		store.MarshalStringSlice(r.TriggerReasons), r.Status, r.RiskScore, r.EvidenceDigest, r.EvidenceJSON,
-		r.CreatedAt.UTC(), now).
-		Scan(&existingID, &existingReasons, &finalRisk, &finalVer, &finalOcc, &created)
+		r.CreatedAt.UTC(), r.UpdatedAt.UTC()).
+		Scan(&existingID, &existingReasons, &finalRisk, &finalVer, &finalOcc, &finalUpdated, &created)
 	if err != nil {
 		return false, nil, err
 	}
@@ -1051,7 +1054,7 @@ func (s *Store) UpsertActiveReview(ctx context.Context, r store.ReviewItemRecord
 	out.RiskScore = finalRisk
 	out.Version = finalVer
 	out.OccurrenceCount = finalOcc
-	out.UpdatedAt = now
+	out.UpdatedAt = finalUpdated.UTC()
 	return created, &out, nil
 }
 
@@ -1193,7 +1196,7 @@ func (s *Store) GetReviewDetail(ctx context.Context, networkIDs []string, review
 	}
 	r.TriggerReasons = store.UnmarshalStringSlice(reasonsRaw)
 	host, _ := s.GetHost(ctx, r.NetworkID, r.HostID)
-	signals, match, err := s.correlatedSignals(ctx, r, 20)
+	signals, match, err := s.correlatedSignals(ctx, r, store.ReviewSignalLimit)
 	if err != nil {
 		return nil, err
 	}

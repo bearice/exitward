@@ -18,7 +18,12 @@ import (
 // confirmation returns code -32010 with the preview (incl. token) as data.
 func toolError(err error) *rpcError {
 	var cre *policy.ConfirmationRequiredError
+	var typeErr *json.UnmarshalTypeError
+	var syntaxErr *json.SyntaxError
 	switch {
+	case errors.As(err, &typeErr), errors.As(err, &syntaxErr):
+		// Argument decoding failures are JSON-RPC Invalid Params.
+		return &rpcError{Code: -32602, Message: "invalid params: " + err.Error()}
 	case errors.As(err, &cre):
 		return &rpcError{Code: -32010, Message: err.Error() + "; re-call with confirmation_token from data.confirmation_token", Data: cre.Preview}
 	case errors.Is(err, authz.ErrForbidden), errors.Is(err, authz.ErrUnauthenticated), errors.Is(err, policy.ErrProtectedHost), errors.Is(err, policy.ErrProtectedMerge):

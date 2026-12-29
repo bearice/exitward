@@ -56,10 +56,15 @@ func (s *Store) SetObservedHostName(ctx context.Context, networkID, hostID, name
 	return changed, err
 }
 
-func (p *policyTx) SetHostProfile(ctx context.Context, networkID, hostID, displayName, role, notes string, at time.Time) error {
+func (p *policyTx) SetHostProfile(ctx context.Context, networkID, hostID, displayName, role, notes, by string, at time.Time) error {
+	atS := store.FormatTime(at)
+	// SET expressions read the pre-update row, so "notes <> ?" compares the old notes.
 	res, err := p.tx.ExecContext(ctx, `
-		UPDATE hosts SET display_name = ?, role = ?, notes = ?, name_source = 'operator', updated_at = ?
-		WHERE network_id = ? AND id = ?`, displayName, role, notes, store.FormatTime(at), networkID, hostID)
+		UPDATE hosts SET display_name = ?, role = ?, notes = ?, name_source = 'operator', updated_at = ?,
+			context_version = CASE WHEN notes <> ? THEN context_version + 1 ELSE context_version END,
+			context_updated_at = CASE WHEN notes <> ? THEN ? ELSE context_updated_at END,
+			context_updated_by = CASE WHEN notes <> ? THEN ? ELSE context_updated_by END
+		WHERE network_id = ? AND id = ?`, displayName, role, notes, atS, notes, notes, atS, notes, by, networkID, hostID)
 	if err != nil {
 		return err
 	}

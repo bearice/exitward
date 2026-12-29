@@ -728,7 +728,7 @@ func (s *Service) Apply(ctx context.Context, p *authz.Principal, req Request) (*
 			}
 		}
 		if h := pl.profile; h != nil {
-			if err := tx.SetHostProfile(ctx, req.NetworkID, h.ID, h.DisplayName, h.Role, h.Notes, now); err != nil {
+			if err := tx.SetHostProfile(ctx, req.NetworkID, h.ID, h.DisplayName, h.Role, h.Notes, principalRef(p), now); err != nil {
 				return err
 			}
 			res.HostID = h.ID

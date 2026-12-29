@@ -8,6 +8,12 @@ import (
 	"time"
 )
 
+// ReviewSIDAttributionNote explains what by_ids_sid counts.
+const ReviewSIDAttributionNote = "by_ids_sid groups ids_alert review items by the SID in each review's current (winning, highest-risk) evidence snapshot " +
+	"(evidence.sid, else a 'SID:<n>' signature prefix). count is review items, not raw IDS signals; total_occurrences is each review's " +
+	"occurrence_count, which covers every trigger and SID the review absorbed, so a review that merged several SIDs is attributed only " +
+	"to its winning one. sid 0 means the snapshot names no SID (see unattributed_ids_reviews); use list_review_items / get_review_detail for per-signal detail."
+
 // NewReviewSummary starts an exact review aggregate for q (dialect-neutral:
 // both stores stream every matching row into Add and then call Finish).
 func NewReviewSummary(q ReviewSummaryQuery) *ReviewSummary {
@@ -21,6 +27,8 @@ func NewReviewSummary(q ReviewSummaryQuery) *ReviewSummary {
 		byHostAll:   map[string]*ReviewHostCount{},
 		bySIDAll:    map[string]*sidAcc{},
 		byReasonAll: map[string]*ReviewReasonCount{},
+
+		SIDAttributionNote: ReviewSIDAttributionNote,
 	}
 }
 
@@ -70,6 +78,9 @@ func (s *ReviewSummary) Add(r ReviewSummaryRow) {
 	}
 	s.IDSReviewCount++
 	sid, sig := ReviewEvidenceSID(r.EvidenceJSON)
+	if sid == 0 {
+		s.UnattributedIDSReviews++
+	}
 	key := "sig:" + sig
 	if sid > 0 {
 		key = "sid:" + strconv.Itoa(sid)
@@ -201,42 +212,78 @@ func ReviewSignalWindow(r ReviewItemRecord) (time.Time, time.Time) {
 	return r.CreatedAt.Add(-ReviewSignalWindowPad), end.Add(ReviewSignalWindowPad)
 }
 
-// CorrelateSignals filters host signals (already restricted to the review
-// window) down to those relevant to r: first signals whose indicator, domain
-// or raw dst_ip equals the review target; when none match, signals sharing the
-// review's (l4_proto, dst_port) (dst_port > 0 only). Returns at most limit
-// signals (newest first, as given) and the match tier ("target", "port", "none").
-func CorrelateSignals(r ReviewItemRecord, signals []ExternalSignalRecord, limit int) ([]ExternalSignalRecord, string) {
-	target := strings.ToLower(strings.TrimSpace(r.Target))
-	var byTarget, byPort []ExternalSignalRecord
+// ReviewSignalLimit bounds the correlated signals returned with one review.
+const ReviewSignalLimit = 20
+
+// Signal correlation tiers reported as ReviewDetail.ExternalSignalsMatch.
+const (
+	SignalMatchTarget = "target"
+	SignalMatchPort   = "port"
+	SignalMatchNone   = "none"
+)
+
+// ReviewSignalTarget is the canonical (trimmed, lowercased) review target
+// compared against signal indicator / domain / raw dst_ip / raw domain.
+func ReviewSignalTarget(r ReviewItemRecord) string {
+	return strings.ToLower(strings.TrimSpace(r.Target))
+}
+
+// ReviewSignalProto is the canonical review protocol for the port tier;
+// "" disables the port tier (an unknown protocol never wildcards).
+func ReviewSignalProto(r ReviewItemRecord) string {
+	p := strings.ToLower(strings.TrimSpace(r.L4Proto))
+	if p == "any" {
+		return ""
+	}
+	return p
+}
+
+type rawSignalSummary struct {
+	DstIP   string `json:"dst_ip"`
+	DstPort int    `json:"dst_port"`
+	L4Proto string `json:"l4_proto"`
+	Domain  string `json:"domain"`
+}
+
+// SignalMatchesTarget reports whether sg's indicator, domain, raw dst_ip or
+// raw domain equals r's target. Both stores apply the same predicate in SQL
+// (before the result limit); this is the dialect-neutral definition.
+func SignalMatchesTarget(r ReviewItemRecord, sg ExternalSignalRecord) bool {
+	target := ReviewSignalTarget(r)
+	if target == "" {
+		return false
+	}
+	var raw rawSignalSummary
+	_ = json.Unmarshal([]byte(sg.RawSummaryJSON), &raw)
+	for _, v := range []string{sg.Indicator, sg.Domain, raw.DstIP, raw.Domain} {
+		if strings.ToLower(strings.TrimSpace(v)) == target {
+			return true
+		}
+	}
+	return false
+}
+
+// SignalMatchesPort reports whether sg shares r's (l4_proto, dst_port): the
+// port must be > 0 and BOTH protocols must be known and equal.
+func SignalMatchesPort(r ReviewItemRecord, sg ExternalSignalRecord) bool {
+	want := ReviewSignalProto(r)
+	if r.DstPort <= 0 || want == "" {
+		return false
+	}
+	var raw rawSignalSummary
+	_ = json.Unmarshal([]byte(sg.RawSummaryJSON), &raw)
+	got := strings.ToLower(strings.TrimSpace(raw.L4Proto))
+	return raw.DstPort == r.DstPort && got != "" && got == want
+}
+
+// FilterSignals keeps the signals satisfying match (defensive re-check of the
+// SQL predicate), preserving order.
+func FilterSignals(r ReviewItemRecord, signals []ExternalSignalRecord, match func(ReviewItemRecord, ExternalSignalRecord) bool) []ExternalSignalRecord {
+	out := make([]ExternalSignalRecord, 0, len(signals))
 	for _, sg := range signals {
-		var raw struct {
-			DstIP   string `json:"dst_ip"`
-			DstPort int    `json:"dst_port"`
-			L4Proto string `json:"l4_proto"`
-			Domain  string `json:"domain"`
-		}
-		_ = json.Unmarshal([]byte(sg.RawSummaryJSON), &raw)
-		if target != "" && (strings.EqualFold(sg.Indicator, target) || strings.EqualFold(sg.Domain, target) ||
-			strings.EqualFold(raw.DstIP, target) || strings.EqualFold(raw.Domain, target)) {
-			byTarget = append(byTarget, sg)
-			continue
-		}
-		if r.DstPort > 0 && raw.DstPort == r.DstPort && (r.L4Proto == "" || raw.L4Proto == "" || strings.EqualFold(raw.L4Proto, r.L4Proto)) {
-			byPort = append(byPort, sg)
+		if match(r, sg) {
+			out = append(out, sg)
 		}
 	}
-	trim := func(s []ExternalSignalRecord) []ExternalSignalRecord {
-		if len(s) > limit {
-			return s[:limit]
-		}
-		return s
-	}
-	switch {
-	case len(byTarget) > 0:
-		return trim(byTarget), "target"
-	case len(byPort) > 0:
-		return trim(byPort), "port"
-	}
-	return []ExternalSignalRecord{}, "none"
+	return out
 }

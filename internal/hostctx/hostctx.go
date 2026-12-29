@@ -49,8 +49,11 @@ var ErrInvalid = errors.New("invalid host context")
 const (
 	TargetDomain       = "domain"
 	TargetDomainSuffix = "domain_suffix"
-	TargetIP           = "ip"
+	TargetIP           = "raw_ip"
 	TargetCIDR         = "cidr"
+
+	// targetIPAlias is accepted on input and normalized to TargetIP.
+	targetIPAlias = "ip"
 )
 
 // Service is one workload running on the host.
@@ -226,6 +229,9 @@ func normEgress(i int, e *ExpectedEgress) error {
 		return invalidf("%s.target must be <= %d printable characters", field, MaxEgressTargetLen)
 	}
 	tt := strings.ToLower(strings.TrimSpace(e.TargetType))
+	if tt == targetIPAlias {
+		tt = TargetIP
+	}
 	if tt == "" {
 		switch {
 		case strings.Contains(t, "/"):
@@ -264,7 +270,7 @@ func normEgress(i int, e *ExpectedEgress) error {
 		}
 		t = n
 	default:
-		return invalidf("%s.target_type must be one of domain, domain_suffix, ip, cidr", field)
+		return invalidf("%s.target_type must be one of domain, domain_suffix, raw_ip, cidr", field)
 	}
 	e.Target, e.TargetType = t, tt
 	proto := strings.ToLower(strings.TrimSpace(e.Proto))

@@ -1064,7 +1064,7 @@ func (s *Store) UpsertActiveReview(ctx context.Context, r store.ReviewItemRecord
 	var created bool
 	var out store.ReviewItemRecord
 	err := s.withWriteTx(ctx, func(tx *sql.Tx) error {
-		var existingID, existingReasons string
+		var existingID, existingReasons, existingUpdated string
 		var existingRisk int
 		var existingVer, existingOcc int64
 		var err error
@@ -1072,12 +1072,12 @@ func (s *Store) UpsertActiveReview(ctx context.Context, r store.ReviewItemRecord
 			return err
 		}
 		err = tx.QueryRowContext(ctx, `
-			SELECT id, trigger_reasons_json, risk_score, version, occurrence_count
+			SELECT id, trigger_reasons_json, risk_score, version, occurrence_count, updated_at
 			FROM review_items
 			WHERE network_id = ? AND host_id = ? AND target_type = ? AND target = ? AND l4_proto = ? AND dst_port = ?
 			  AND status IN ('new', 'enriching', 'agent_triaged', 'needs_human')`,
 			r.NetworkID, r.HostID, r.TargetType, r.Target, r.L4Proto, r.DstPort).
-			Scan(&existingID, &existingReasons, &existingRisk, &existingVer, &existingOcc)
+			Scan(&existingID, &existingReasons, &existingRisk, &existingVer, &existingOcc, &existingUpdated)
 		if errors.Is(err, sql.ErrNoRows) {
 			created = true
 			reasonsJSON := store.MarshalStringSlice(r.TriggerReasons)
@@ -1099,6 +1099,12 @@ func (s *Store) UpsertActiveReview(ctx context.Context, r store.ReviewItemRecord
 			return err
 		}
 		mergedReasons := store.MergeStringSlices(store.UnmarshalStringSlice(existingReasons), r.TriggerReasons)
+		// Event-time semantics (same as PostgreSQL): the supplied activity
+		// time, never moving backwards for out-of-order observations.
+		newUpdated := store.ParseTime(existingUpdated)
+		if r.UpdatedAt.After(newUpdated) {
+			newUpdated = r.UpdatedAt
+		}
 		newRisk := existingRisk
 		replaceEvidence := false
 		if r.RiskScore >= existingRisk {
@@ -1116,7 +1122,7 @@ func (s *Store) UpsertActiveReview(ctx context.Context, r store.ReviewItemRecord
 					occurrence_count = occurrence_count + 1,
 					updated_at = ?
 				WHERE id = ?`,
-				store.MarshalStringSlice(mergedReasons), newRisk, r.EvidenceDigest, r.EvidenceJSON, store.FormatTime(now), existingID)
+				store.MarshalStringSlice(mergedReasons), newRisk, r.EvidenceDigest, r.EvidenceJSON, store.FormatTime(newUpdated), existingID)
 		} else {
 			_, err = tx.ExecContext(ctx, `
 				UPDATE review_items SET
@@ -1125,7 +1131,7 @@ func (s *Store) UpsertActiveReview(ctx context.Context, r store.ReviewItemRecord
 					occurrence_count = occurrence_count + 1,
 					updated_at = ?
 				WHERE id = ?`,
-				store.MarshalStringSlice(mergedReasons), store.FormatTime(now), existingID)
+				store.MarshalStringSlice(mergedReasons), store.FormatTime(newUpdated), existingID)
 		}
 		if err != nil {
 			return err
@@ -1136,7 +1142,7 @@ func (s *Store) UpsertActiveReview(ctx context.Context, r store.ReviewItemRecord
 		out.RiskScore = newRisk
 		out.Version = existingVer + 1
 		out.OccurrenceCount = existingOcc + 1
-		out.UpdatedAt = now
+		out.UpdatedAt = store.ParseTime(store.FormatTime(newUpdated))
 		return nil
 	})
 	if err != nil {
@@ -1305,7 +1311,7 @@ func (s *Store) GetReviewDetail(ctx context.Context, networkIDs []string, review
 	}
 
 	host, _ := s.GetHost(ctx, r.NetworkID, r.HostID)
-	signals, match, err := s.correlatedSignals(ctx, r, 20)
+	signals, match, err := s.correlatedSignals(ctx, r, store.ReviewSignalLimit)
 	if err != nil {
 		return nil, err
 	}

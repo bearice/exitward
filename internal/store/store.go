@@ -181,11 +181,16 @@ type PolicyTx interface {
 	ListHosts(ctx context.Context, networkID string) ([]HostRecord, error)
 	GetHost(ctx context.Context, networkID, hostID string) (*HostRecord, error)
 	SetHostPosture(ctx context.Context, networkID, hostID, mode string, protected bool, autonomy string, at time.Time) error
-	// SetHostProfile sets operator-owned display_name/role/notes (name_source=operator).
-	SetHostProfile(ctx context.Context, networkID, hostID, displayName, role, notes string, at time.Time) error
+	// SetHostProfile sets operator-owned display_name/role/notes (name_source=operator)
+	// and advances updated_at. A notes change also advances context_version
+	// (and context_updated_at/by): notes are shared with the host context
+	// editor, so its expected_context_version precondition catches the edit.
+	SetHostProfile(ctx context.Context, networkID, hostID, displayName, role, notes, by string, at time.Time) error
 	// SetHostContext replaces the structured advisory context (and, when
 	// setNotes, the legacy notes) with compare-and-set on context_version,
-	// incrementing it. Returns false when the version no longer matches.
+	// incrementing it and advancing updated_at (so the profile editor's
+	// expected_updated_at precondition catches the edit). Returns false when
+	// the version no longer matches.
 	// It never touches policy rules, state_version, or revisions.
 	SetHostContext(ctx context.Context, networkID, hostID, contextJSON string, setNotes bool, notes string, expectedVersion int64, by string, at time.Time) (bool, error)
 	// MergeHost folds every row owned by sourceID (address bindings, baselines,

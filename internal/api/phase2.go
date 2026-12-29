@@ -85,6 +85,12 @@ func decodeBody(w http.ResponseWriter, r *http.Request, dst any) bool {
 		writeError(w, http.StatusBadRequest, "invalid json body: "+err.Error())
 		return false
 	}
+	// Exactly one JSON value: `{...} {}` or trailing garbage is rejected
+	// before any mutation or audit happens.
+	if _, err := dec.Token(); err != io.EOF {
+		writeError(w, http.StatusBadRequest, "invalid json body: unexpected data after the JSON value")
+		return false
+	}
 	return true
 }
 

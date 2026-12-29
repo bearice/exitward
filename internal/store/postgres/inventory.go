@@ -49,10 +49,14 @@ func (s *Store) SetObservedHostName(ctx context.Context, networkID, hostID, name
 	return tag.RowsAffected() == 1, nil
 }
 
-func (p *policyTx) SetHostProfile(ctx context.Context, networkID, hostID, displayName, role, notes string, at time.Time) error {
+func (p *policyTx) SetHostProfile(ctx context.Context, networkID, hostID, displayName, role, notes, by string, at time.Time) error {
+	// SET expressions read the pre-update row, so "notes <> $3" compares the old notes.
 	tag, err := p.tx.Exec(ctx, `
-		UPDATE hosts SET display_name = $1, role = $2, notes = $3, name_source = 'operator', updated_at = $4
-		WHERE network_id = $5 AND id = $6`, displayName, role, notes, at.UTC(), networkID, hostID)
+		UPDATE hosts SET display_name = $1, role = $2, notes = $3, name_source = 'operator', updated_at = $4,
+			context_version = CASE WHEN notes <> $3 THEN context_version + 1 ELSE context_version END,
+			context_updated_at = CASE WHEN notes <> $3 THEN $4 ELSE context_updated_at END,
+			context_updated_by = CASE WHEN notes <> $3 THEN $7 ELSE context_updated_by END
+		WHERE network_id = $5 AND id = $6`, displayName, role, notes, at.UTC(), networkID, hostID, by)
 	if err != nil {
 		return err
 	}

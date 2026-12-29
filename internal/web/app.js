@@ -829,47 +829,99 @@
       ['Context version', `${host.context_version || 0}${host.context_updated_by ? ' · ' + host.context_updated_by : ''}${host.context_updated_at ? ' · ' + fmtRel(host.context_updated_at) : ''}`],
     ]);
   }
-  // Edit modal: resolves the PUT body or null when cancelled.
+  // Expected-egress target types (canonical); legacy "ip" is shown as raw_ip.
+  const CTX_TARGET_TYPES = ['domain', 'domain_suffix', 'raw_ip', 'cidr'];
+  const CTX_PROTOS = ['any', 'tcp', 'udp', 'icmp', 'icmpv6'];
+  const ctxSelect = (values, cur, cls) => {
+    const opts = values.includes(cur) || !cur ? values : [...values, cur]; // never drop an unknown stored value
+    const el = h('select', { class: cls }, opts.map(v => h('option', { value: v }, v)));
+    el.value = cur || values[0];
+    return el;
+  };
+  // Structured, row-based list editor: each row is a set of named inputs, so
+  // values may contain any character (including "|") and every field —
+  // notably expected_egress.target_type — round-trips exactly.
+  function ctxRowEditor(kind, items, max, mkRow) {
+    const list = h('div', { class: 'ctx-rows', dataset: { ctxRows: kind }, style: { display: 'grid', gap: '6px' } });
+    const rows = [];
+    const add = item => {
+      if (rows.length >= max) return;
+      const r = mkRow(item || {});
+      const row = h('div', { class: 'ctx-row', dataset: { ctxRow: kind }, style: { display: 'flex', gap: '6px', flexWrap: 'wrap', alignItems: 'center' } },
+        r.cells, h('button', { class: 'btn btn-sm', type: 'button', dataset: { ctxRemove: kind }, onclick: () => {
+          const i = rows.indexOf(entry);
+          if (i >= 0) rows.splice(i, 1);
+          row.remove();
+        } }, 'Remove'));
+      const entry = { row, read: r.read };
+      rows.push(entry);
+      list.appendChild(row);
+    };
+    (items || []).forEach(add);
+    const addBtn = h('button', { class: 'btn btn-sm', type: 'button', dataset: { ctxAdd: kind }, onclick: () => add() }, '+ Add');
+    return { el: h('div', { style: { display: 'grid', gap: '6px' } }, list, h('div', null, addBtn)), read: () => rows.map((r, i) => r.read(i)).filter(Boolean) };
+  }
+  function ctxServiceRow(sv) {
+    const name = h('input', { type: 'text', maxlength: 64, placeholder: 'name', dataset: { ctxField: 'name' } }); name.value = sv.name || '';
+    const ports = h('input', { type: 'text', maxlength: 128, placeholder: 'ports (e.g. 443, 8443)', dataset: { ctxField: 'ports' }, style: { width: '9em' } }); ports.value = ctxPorts(sv.ports);
+    const desc = h('input', { type: 'text', maxlength: 500, placeholder: 'description', dataset: { ctxField: 'description' }, style: { flex: '1' } }); desc.value = sv.description || '';
+    return { cells: [name, ports, desc], read: i => {
+      if (!name.value.trim() && !ports.value.trim() && !desc.value.trim()) return null;
+      return { name: name.value.trim(), ports: parsePorts(ports.value, `service ${i + 1}`), description: desc.value.trim() };
+    } };
+  }
+  function ctxEgressRow(e) {
+    const tt = e.target_type === 'ip' ? 'raw_ip' : (e.target_type || 'domain');
+    const target = h('input', { type: 'text', maxlength: 253, placeholder: 'target', dataset: { ctxField: 'target' } }); target.value = e.target || '';
+    const type = ctxSelect(CTX_TARGET_TYPES, tt, 'ctx-target-type'); type.dataset.ctxField = 'target_type';
+    const proto = ctxSelect(CTX_PROTOS, e.proto || 'any', 'ctx-proto'); proto.dataset.ctxField = 'proto';
+    const ports = h('input', { type: 'text', maxlength: 128, placeholder: 'ports', dataset: { ctxField: 'ports' }, style: { width: '8em' } }); ports.value = ctxPorts(e.ports);
+    const purpose = h('input', { type: 'text', maxlength: 500, placeholder: 'purpose', dataset: { ctxField: 'purpose' }, style: { flex: '1' } }); purpose.value = e.purpose || '';
+    return { cells: [target, type, proto, ports, purpose], read: i => {
+      if (!target.value.trim() && !ports.value.trim() && !purpose.value.trim()) return null;
+      return { target: target.value.trim(), target_type: type.value, proto: proto.value || 'any', ports: parsePorts(ports.value, `expected egress ${i + 1}`), purpose: purpose.value.trim() };
+    } };
+  }
+  // Edit modal: resolves the PUT body or null when cancelled. notes is sent
+  // only when edited, so a context-only save never touches the shared notes
+  // field (which update_host / the host profile also writes).
   function hostContextModal(host) {
     return new Promise(resolve => {
       const done = v => { closeModal(); resolve(v); };
       state.modalDone = done;
       const c = ctxObj(host);
-      const ta = (val, rows = 3, max = 2000) => { const el = h('textarea', { rows, maxlength: max }); el.value = val || ''; return el; };
-      const inp = (val, max = 128) => h('input', { type: 'text', value: val || '', maxlength: max });
+      const ta = (val, rows = 3, max = 2000, field) => { const el = h('textarea', { rows, maxlength: max, dataset: { ctxField: field } }); el.value = val || ''; return el; };
+      const inp = (val, max = 128, field) => { const el = h('input', { type: 'text', maxlength: max, dataset: { ctxField: field } }); el.value = val || ''; return el; };
+      const origNotes = host.notes || '';
       const f = {
-        summary: ta(c.summary, 3, 500), os: inp(c.os), owner: inp(c.owner), tags: inp((c.tags || []).join(', '), 1600),
-        services: ta((c.services || []).map(sv => [sv.name, ctxPorts(sv.ports), sv.description || ''].join(' | ')).join('\n'), 4, 12000),
-        egress: ta((c.expected_egress || []).map(e => [e.target, e.proto || 'any', ctxPorts(e.ports), e.purpose || ''].join(' | ')).join('\n'), 4, 16000),
-        guidance: ta(c.triage_guidance, 4, 2000), notes: ta(host.notes, 3, 2000), reason: inp('console host context update', 1000),
+        summary: ta(c.summary, 3, 500, 'summary'), os: inp(c.os, 128, 'os'), owner: inp(c.owner, 128, 'owner'), tags: inp((c.tags || []).join(', '), 1600, 'tags'),
+        services: ctxRowEditor('services', c.services, 32, ctxServiceRow),
+        egress: ctxRowEditor('expected_egress', c.expected_egress, 64, ctxEgressRow),
+        guidance: ta(c.triage_guidance, 4, 2000, 'triage_guidance'), notes: ta(origNotes, 3, 2000, 'notes'), reason: inp('console host context update', 1000, 'reason'),
       };
       const err = h('div', { class: 'error-box', hidden: true });
-      const form = h('form', { style: { display: 'grid', gap: '10px' }, onsubmit: e => {
+      const form = h('form', { style: { display: 'grid', gap: '10px' }, dataset: { ctxForm: '1' }, onsubmit: e => {
         e.preventDefault();
         try {
           const context = {
             summary: f.summary.value, os: f.os.value, owner: f.owner.value, triage_guidance: f.guidance.value,
             tags: f.tags.value.split(',').map(t => t.trim()).filter(Boolean),
-            services: f.services.value.split('\n').map(l => l.trim()).filter(Boolean).map((l, i) => {
-              const [name, ports, ...desc] = l.split('|').map(x => x.trim());
-              return { name, ports: parsePorts(ports, `service line ${i + 1}`), description: desc.join(' | ') };
-            }),
-            expected_egress: f.egress.value.split('\n').map(l => l.trim()).filter(Boolean).map((l, i) => {
-              const [target, proto, ports, ...purpose] = l.split('|').map(x => x.trim());
-              return { target, proto: proto || 'any', ports: parsePorts(ports, `egress line ${i + 1}`), purpose: purpose.join(' | ') };
-            }),
+            services: f.services.read(),
+            expected_egress: f.egress.read(),
           };
-          done({ context, notes: f.notes.value, expected_context_version: host.context_version || 0, reason: f.reason.value });
+          const body = { context, expected_context_version: host.context_version || 0, reason: f.reason.value };
+          if (f.notes.value !== origNotes) body.notes = f.notes.value;
+          done(body);
         } catch (ex) { err.hidden = false; err.textContent = ex.message; }
       } },
       h('label', { class: 'field' }, h('span', null, 'Summary (role / purpose)'), f.summary),
       h('div', { style: { display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px' } },
         h('label', { class: 'field' }, h('span', null, 'OS'), f.os), h('label', { class: 'field' }, h('span', null, 'Owner'), f.owner)),
       h('label', { class: 'field' }, h('span', null, 'Tags (comma-separated slugs)'), f.tags),
-      h('label', { class: 'field' }, h('span', null, 'Services — one per line: name | ports | description'), f.services),
-      h('label', { class: 'field' }, h('span', null, 'Expected egress (advisory) — one per line: target | proto | ports | purpose'), f.egress),
+      h('div', { class: 'field' }, h('span', null, 'Services (name, ports, description)'), f.services.el),
+      h('div', { class: 'field' }, h('span', null, 'Expected egress — advisory (target, type, proto, ports, purpose)'), f.egress.el),
       h('label', { class: 'field' }, h('span', null, 'Triage guidance'), f.guidance),
-      h('label', { class: 'field' }, h('span', null, 'Notes (legacy free text)'), f.notes),
+      h('label', { class: 'field' }, h('span', null, 'Notes (legacy free text; saved only when changed)'), f.notes),
       h('label', { class: 'field' }, h('span', null, 'Reason (audited)'), f.reason),
       err,
       h('div', { class: 'muted small' }, HOST_CTX_NOTE + ` Saving requires context version ${host.context_version || 0} to be current.`),
@@ -2037,6 +2089,12 @@
     else if (KEY_ROUTES[e.key]) go(KEY_ROUTES[e.key]);
   });
   setInterval(updateLastUpdated, 15000);
+
+  // Test hook: a headless harness (internal/web/hostctx_form_test.mjs) may
+  // pre-define this object to reach the host context editor; browsers never do.
+  if (globalThis.__exitwardConsoleTest && typeof globalThis.__exitwardConsoleTest === 'object') {
+    Object.assign(globalThis.__exitwardConsoleTest, { hostContextModal, hostContextView });
+  }
 
   // ------------------------------------------------------------------ boot
   state.route = parseHash().name;

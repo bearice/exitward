@@ -142,7 +142,7 @@ func scanPGHost(sc interface{ Scan(...any) error }) (*store.HostRecord, error) {
 
 func (p *policyTx) SetHostContext(ctx context.Context, networkID, hostID, contextJSON string, setNotes bool, notes string, expectedVersion int64, by string, at time.Time) (bool, error) {
 	tag, err := p.tx.Exec(ctx, `
-		UPDATE hosts SET context_json = $1, context_version = context_version + 1, context_updated_at = $2, context_updated_by = $3,
+		UPDATE hosts SET context_json = $1, context_version = context_version + 1, context_updated_at = $2, context_updated_by = $3, updated_at = $2,
 			notes = CASE WHEN $4::boolean THEN $5 ELSE notes END
 		WHERE network_id = $6 AND id = $7 AND context_version = $8`,
 		contextJSON, at.UTC(), by, setNotes, notes, networkID, hostID, expectedVersion)

@@ -108,8 +108,8 @@ func scanSQLiteHost(sc interface{ Scan(...any) error }) (*store.HostRecord, erro
 }
 
 func (p *policyTx) SetHostContext(ctx context.Context, networkID, hostID, contextJSON string, setNotes bool, notes string, expectedVersion int64, by string, at time.Time) (bool, error) {
-	q := `UPDATE hosts SET context_json = ?, context_version = context_version + 1, context_updated_at = ?, context_updated_by = ?`
-	args := []any{contextJSON, store.FormatTime(at), by}
+	q := `UPDATE hosts SET context_json = ?, context_version = context_version + 1, context_updated_at = ?, context_updated_by = ?, updated_at = ?`
+	args := []any{contextJSON, store.FormatTime(at), by, store.FormatTime(at)}
 	if setNotes {
 		q += `, notes = ?`
 		args = append(args, notes)
