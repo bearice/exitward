@@ -661,6 +661,43 @@
       h('div', { class: 'muted small', style: { marginTop: '8px' } }, DESIRED_NOTE));
   }
 
+  // Auto-created inventory hosts (unknown-<ip> / mac-<hex>) can be claimed
+  // (renamed / re-roled / annotated) or merged into another host.
+  const isObservedHost = id => /^(unknown|mac)-/.test(id || '');
+  const HOST_ROLES = ['unknown', 'workstation', 'server', 'infra', 'iot', 'container', 'vpn_client'];
+  function hostInventoryControl(netId, host) {
+    if (!can('mode_admin') || !canWrite() || !isObservedHost(host.id)) return null;
+    const base = `/api/v1/hosts/${encodeURIComponent(netId)}/${encodeURIComponent(host.id)}`;
+    const rename = h('button', { class: 'btn btn-sm', onclick: async () => {
+      const v = await promptModal({ title: `Claim ${host.id}`, submit: 'Save', fields: [
+        { key: 'display_name', label: 'Display name', value: host.display_name || '', required: true, max: 128 },
+        { key: 'role', label: 'Role', type: 'select', value: host.role || 'unknown', options: HOST_ROLES.map(r => [r, r]) },
+        { key: 'notes', label: 'Notes', value: host.notes || '' },
+      ], note: 'Operator names are never overwritten by DHCP lease hostnames.' });
+      if (!v) return;
+      const res = await policyWrite('POST', base + '/profile', { ...v, reason: 'console host claim' }, { success: 'Host updated' });
+      if (res) { render({ silent: true }); closeDrawer(); }
+    } }, 'Rename / claim…');
+    const merge = h('button', { class: 'btn btn-sm', onclick: async () => {
+      let hosts = [];
+      try {
+        hosts = ((await api('/api/v1/hosts', { limit: PAGE_MAX })).hosts || [])
+          .filter(x => x.network_id === netId && x.id !== host.id)
+          .sort((a, b) => Number(isObservedHost(a.id)) - Number(isObservedHost(b.id)) || a.id.localeCompare(b.id));
+      } catch (err) { if (err instanceof AuthError) return logout(err.message); return toast(err.message, true); }
+      if (!hosts.length) return toast('No other hosts in this network', true);
+      const v = await promptModal({ title: `Merge ${host.id} into…`, submit: 'Merge', fields: [
+        { key: 'target_host_id', label: 'Target host', type: 'select', value: hosts[0].id,
+          options: hosts.map(x => [x.id, x.display_name && x.display_name !== x.id ? `${x.display_name} (${x.id})` : x.id]) },
+        { key: 'reason', label: 'Reason', value: 'console host merge' },
+      ], note: 'Moves address bindings, baselines, reviews, flows, DNS and signals to the target, then deletes this host. Audited; cannot be undone.' });
+      if (!v) return;
+      const res = await policyWrite('POST', base + '/merge', v, { success: 'Host merged' });
+      if (res) { refreshMeta(); render({ silent: true }); closeDrawer(); }
+    } }, 'Merge into…');
+    return section('Inventory', h('div', { class: 'action-bar' }, rename, merge));
+  }
+
   async function showHost(netId, hostId, knownHost) {
     setParams({ host: netId + '/' + hostId });
     if (state.drawerController) state.drawerController.abort();
@@ -715,6 +752,7 @@
         ['Updated', fmtAbs(host.updated_at)],
       ])),
       hostModeControl(netId, host),
+      hostInventoryControl(netId, host),
       h('div', null, tabBar, tabBody));
     openDrawer(title, body);
     select('baselines');

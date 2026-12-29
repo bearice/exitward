@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -78,6 +79,34 @@ type HostBindingObservation struct {
 	// InitialDump marks entries from the agent's startup RTM_GETNEIGH dump.
 	// Their ObservedAt is backdated so pre-startup in-flight flows resolve.
 	InitialDump bool `json:"initial_dump,omitempty"`
+	// Hostname is an optional client-supplied name (e.g. from a DHCP lease).
+	// Servers must pass it through SanitizeHostname before use.
+	Hostname string `json:"hostname,omitempty"`
+}
+
+// MaxHostnameLen bounds DHCP/lease-derived hostnames.
+const MaxHostnameLen = 64
+
+// SanitizeHostname returns a trimmed, bounded hostname label, or ok=false when
+// raw is empty, the dnsmasq "*" wildcard, longer than MaxHostnameLen, or
+// contains anything other than ASCII letters, digits, '-', '_' and '.'.
+func SanitizeHostname(raw string) (string, bool) {
+	s := strings.TrimSuffix(strings.TrimSpace(raw), ".")
+	if s == "" || s == "*" || len(s) > MaxHostnameLen {
+		return "", false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9', c == '-', c == '_', c == '.':
+		default:
+			return "", false
+		}
+	}
+	if s[0] == '.' || s[0] == '-' {
+		return "", false
+	}
+	return s, true
 }
 
 type DNSObservation struct {
@@ -204,6 +233,11 @@ func (b *IngestBatch) Validate(maxEvents, maxDNSAnswers int) error {
 		case EventKindHostBinding:
 			if ev.HostBinding == nil || ev.HostBinding.IP == "" || ev.HostBinding.MAC == "" {
 				return fmt.Errorf("event[%d] invalid host_binding fields", i)
+			}
+			// Malformed hostnames are ignored server-side (SanitizeHostname); only
+			// bound the wire size here so a buggy agent cannot wedge its spool.
+			if len(ev.HostBinding.Hostname) > 255 {
+				return fmt.Errorf("event[%d] host_binding hostname too long", i)
 			}
 		default:
 			return fmt.Errorf("event[%d] unsupported kind %q", i, ev.Kind)

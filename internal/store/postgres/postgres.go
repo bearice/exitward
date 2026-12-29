@@ -208,9 +208,9 @@ func (s *Store) UpsertHost(ctx context.Context, h store.HostRecord) error {
 func (s *Store) GetHost(ctx context.Context, networkID, hostID string) (*store.HostRecord, error) {
 	var h store.HostRecord
 	err := s.pool.QueryRow(ctx, `
-		SELECT id, network_id, display_name, role, mode, protected, agent_autonomy, notes, created_at, updated_at
+		SELECT id, network_id, display_name, role, mode, protected, agent_autonomy, notes, name_source, created_at, updated_at
 		FROM hosts WHERE network_id = $1 AND id = $2`, networkID, hostID).
-		Scan(&h.ID, &h.NetworkID, &h.DisplayName, &h.Role, &h.Mode, &h.Protected, &h.AgentAutonomy, &h.Notes, &h.CreatedAt, &h.UpdatedAt)
+		Scan(&h.ID, &h.NetworkID, &h.DisplayName, &h.Role, &h.Mode, &h.Protected, &h.AgentAutonomy, &h.Notes, &h.NameSource, &h.CreatedAt, &h.UpdatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, store.ErrNotFound
 	}
@@ -226,7 +226,7 @@ func (s *Store) ListHosts(ctx context.Context, networkIDs []string, limit int) (
 	}
 	limit = store.NormalizeLimit(limit, 50, 200)
 	rows, err := s.pool.Query(ctx, `
-		SELECT h.id, h.network_id, h.display_name, h.role, h.mode, h.protected, h.agent_autonomy, h.notes, h.created_at, h.updated_at,
+		SELECT h.id, h.network_id, h.display_name, h.role, h.mode, h.protected, h.agent_autonomy, h.notes, h.name_source, h.created_at, h.updated_at,
 		       (SELECT COUNT(*) FROM egress_baselines b WHERE b.network_id = h.network_id AND b.host_id = h.id) AS baseline_cnt,
 		       (SELECT COUNT(*) FROM review_items r WHERE r.network_id = h.network_id AND r.host_id = h.id AND r.status IN ('new','enriching','agent_triaged','needs_human')) AS pending_cnt
 		FROM hosts h
@@ -240,7 +240,7 @@ func (s *Store) ListHosts(ctx context.Context, networkIDs []string, limit int) (
 	out := make([]store.HostSummary, 0)
 	for rows.Next() {
 		var hs store.HostSummary
-		if err := rows.Scan(&hs.ID, &hs.NetworkID, &hs.DisplayName, &hs.Role, &hs.Mode, &hs.Protected, &hs.AgentAutonomy, &hs.Notes, &hs.CreatedAt, &hs.UpdatedAt, &hs.BaselineCount, &hs.PendingReviews); err != nil {
+		if err := rows.Scan(&hs.ID, &hs.NetworkID, &hs.DisplayName, &hs.Role, &hs.Mode, &hs.Protected, &hs.AgentAutonomy, &hs.Notes, &hs.NameSource, &hs.CreatedAt, &hs.UpdatedAt, &hs.BaselineCount, &hs.PendingReviews); err != nil {
 			return nil, err
 		}
 		out = append(out, hs)
@@ -298,6 +298,23 @@ func (s *Store) BindHostAddress(ctx context.Context, b store.AddressBinding) err
 		return tx.Commit(ctx)
 	}
 
+	if b.SupersedeProvisional && b.ValidTo == nil {
+		// See sqlite.BindHostAddress: provisional unknown-* bindings fully
+		// covered by the new binding are dropped; straddling ones truncated.
+		if _, err := tx.Exec(ctx, `
+			DELETE FROM host_address_bindings
+			WHERE network_id = $1 AND ip = $2 AND host_id <> $3 AND host_id LIKE 'unknown-%' AND valid_from >= $4`,
+			b.NetworkID, b.IP, b.HostID, b.ValidFrom.UTC()); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `
+			UPDATE host_address_bindings SET valid_to = $4
+			WHERE network_id = $1 AND ip = $2 AND host_id <> $3 AND host_id LIKE 'unknown-%'
+			  AND valid_from < $4 AND valid_to IS NOT NULL AND valid_to > $4`,
+			b.NetworkID, b.IP, b.HostID, b.ValidFrom.UTC()); err != nil {
+			return err
+		}
+	}
 	if _, err := tx.Exec(ctx, `
 		UPDATE host_address_bindings SET valid_to = $1
 		WHERE network_id = $2 AND ip = $3 AND valid_to IS NULL AND valid_from < $1`,
@@ -1362,6 +1379,21 @@ func (s *Store) PruneRetention(ctx context.Context, cfg config.RetentionConfig, 
 		if chunksUsed >= maxChunks {
 			break
 		}
+	}
+
+	// Orphan unknown-* GC: provisional per-IP hosts that no longer hold an
+	// active address binding and are referenced by no baseline, flow, review,
+	// signal, DNS observation, or host-scoped policy rule (history included).
+	// Closed bindings are removed by ON DELETE CASCADE.
+	if stats.OrphanHostsDeleted, err = delChunked("hosts", `id LIKE 'unknown-%' AND updated_at < $1
+		AND NOT EXISTS (SELECT 1 FROM host_address_bindings b WHERE b.network_id = hosts.network_id AND b.host_id = hosts.id AND b.valid_to IS NULL)
+		AND NOT EXISTS (SELECT 1 FROM egress_baselines x WHERE x.network_id = hosts.network_id AND x.host_id = hosts.id)
+		AND NOT EXISTS (SELECT 1 FROM flow_summaries x WHERE x.network_id = hosts.network_id AND x.host_id = hosts.id)
+		AND NOT EXISTS (SELECT 1 FROM review_items x WHERE x.network_id = hosts.network_id AND x.host_id = hosts.id)
+		AND NOT EXISTS (SELECT 1 FROM external_signals x WHERE x.network_id = hosts.network_id AND x.host_id = hosts.id)
+		AND NOT EXISTS (SELECT 1 FROM dns_observations x WHERE x.network_id = hosts.network_id AND x.host_id = hosts.id)
+		AND NOT EXISTS (SELECT 1 FROM policy_rules x WHERE x.network_id = hosts.network_id AND x.scope_type = 'host' AND x.scope_id = hosts.id)`, nowUTC.AddDate(0, 0, -max(flowDays, 7))); err != nil {
+		return stats, err
 	}
 
 	alertCutoff := nowUTC.Add(-alertRetention)

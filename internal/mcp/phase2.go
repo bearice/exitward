@@ -19,7 +19,7 @@ func toolError(err error) *rpcError {
 	switch {
 	case errors.As(err, &cre):
 		return &rpcError{Code: -32010, Message: err.Error() + "; re-call with confirmation_token from data.confirmation_token", Data: cre.Preview}
-	case errors.Is(err, authz.ErrForbidden), errors.Is(err, authz.ErrUnauthenticated), errors.Is(err, policy.ErrProtectedHost):
+	case errors.Is(err, authz.ErrForbidden), errors.Is(err, authz.ErrUnauthenticated), errors.Is(err, policy.ErrProtectedHost), errors.Is(err, policy.ErrProtectedMerge):
 		return &rpcError{Code: -32003, Message: err.Error()}
 	case errors.Is(err, store.ErrIdempotencyConflict), errors.Is(err, store.ErrStaleReview), errors.Is(err, store.ErrStateConflict),
 		errors.Is(err, policy.ErrConfirmationInvalid), errors.Is(err, store.ErrNonceReused), errors.Is(err, policy.ErrDenyShadow):
@@ -143,6 +143,20 @@ func (s *Server) phase2Tools(p *authz.Principal) []map[string]any {
 				"protected":      map[string]any{"type": "boolean"},
 				"agent_autonomy": map[string]any{"type": "string", "enum": []string{"none", "suggest_only", "auto_low_risk"}},
 			}), []string{"network_id", "host_id"}))
+		tools = append(tools, toolDef("merge_host", "Merge an auto-created unknown-* or mac-* host (bindings, baselines, reviews, flows, DNS, signals, host-scoped rules) into another host in the same network, then delete it. Audited; protected source hosts are refused.",
+			withWriteProps(map[string]any{
+				"network_id":     map[string]any{"type": "string"},
+				"source_host_id": map[string]any{"type": "string", "description": "unknown-* or mac-* host to fold away"},
+				"target_host_id": map[string]any{"type": "string"},
+			}), []string{"network_id", "source_host_id", "target_host_id"}))
+		tools = append(tools, toolDef("update_host", "Rename / re-role / annotate (claim) an auto-created unknown-* or mac-* host. Static hosts are managed in the server config.",
+			withWriteProps(map[string]any{
+				"network_id":   map[string]any{"type": "string"},
+				"host_id":      map[string]any{"type": "string"},
+				"display_name": map[string]any{"type": "string"},
+				"role":         map[string]any{"type": "string", "enum": []string{"server", "workstation", "infra", "iot", "container", "vpn_client", "unknown"}},
+				"notes":        map[string]any{"type": "string"},
+			}), []string{"network_id", "host_id"}))
 	}
 	return tools
 }
@@ -171,7 +185,7 @@ func requireAnyCap(p *authz.Principal, caps ...authz.Capability) error {
 // argument parsing or store access so unauthorized calls are always rejected.
 func (s *Server) executePhase2Tool(ctx context.Context, p *authz.Principal, name string, raw json.RawMessage) (any, bool, error) {
 	switch name {
-	case "preview_policy_diff", "grant_temporary_allow", "resolve_review_item", "upsert_policy_rule", "revoke_policy_rule", "set_host_mode":
+	case "preview_policy_diff", "grant_temporary_allow", "resolve_review_item", "upsert_policy_rule", "revoke_policy_rule", "set_host_mode", "merge_host", "update_host":
 		if s.policy == nil {
 			return nil, true, fmt.Errorf("unknown or disabled tool %q", name)
 		}
@@ -316,6 +330,48 @@ func (s *Server) executePhase2Tool(ctx context.Context, p *authz.Principal, name
 		}
 		req := policy.Request{Operation: policy.OpSetHostMode, NetworkID: a.NetworkID, Host: &policy.HostPostureSpec{
 			HostID: a.HostID, Mode: a.Mode, Protected: a.Protected, AgentAutonomy: a.AgentAutonomy,
+		}}
+		a.writeArgs.apply(&req)
+		res, err := s.policy.Apply(ctx, p, req)
+		return res, true, err
+
+	case "merge_host":
+		if err := authz.RequireCap(p, authz.CapModeAdmin); err != nil {
+			return nil, true, err
+		}
+		var a struct {
+			NetworkID    string `json:"network_id"`
+			SourceHostID string `json:"source_host_id"`
+			TargetHostID string `json:"target_host_id"`
+			writeArgs
+		}
+		if err := strictUnmarshal(raw, &a); err != nil {
+			return nil, true, err
+		}
+		req := policy.Request{Operation: policy.OpMergeHost, NetworkID: a.NetworkID, Merge: &policy.HostMergeSpec{
+			SourceHostID: a.SourceHostID, TargetHostID: a.TargetHostID,
+		}}
+		a.writeArgs.apply(&req)
+		res, err := s.policy.Apply(ctx, p, req)
+		return res, true, err
+
+	case "update_host":
+		if err := authz.RequireCap(p, authz.CapModeAdmin); err != nil {
+			return nil, true, err
+		}
+		var a struct {
+			NetworkID   string  `json:"network_id"`
+			HostID      string  `json:"host_id"`
+			DisplayName *string `json:"display_name"`
+			Role        string  `json:"role"`
+			Notes       *string `json:"notes"`
+			writeArgs
+		}
+		if err := strictUnmarshal(raw, &a); err != nil {
+			return nil, true, err
+		}
+		req := policy.Request{Operation: policy.OpUpdateHost, NetworkID: a.NetworkID, Profile: &policy.HostProfileSpec{
+			HostID: a.HostID, DisplayName: a.DisplayName, Role: a.Role, Notes: a.Notes,
 		}}
 		a.writeArgs.apply(&req)
 		res, err := s.policy.Apply(ctx, p, req)

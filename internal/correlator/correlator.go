@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -66,11 +67,18 @@ type compiledExempt struct {
 	dstRanges []config.PortRange
 }
 
+// cidrHost maps a configured static_hosts[].cidrs prefix onto its logical host.
+type cidrHost struct {
+	prefix netip.Prefix
+	hostID string
+}
+
 type Engine struct {
 	store        store.Store
 	cfg          *config.ServerConfig
 	networkCIDRs map[string][]netip.Prefix
 	macToHost    map[string]map[string]string // network_id -> lowercase MAC -> host_id
+	cidrHosts    map[string][]cidrHost        // network_id -> cidr_map, most-specific first
 	ignoreSIDs   map[int]struct{}
 	exempt       []compiledExempt
 	beacon       config.BeaconConfig
@@ -93,13 +101,31 @@ func New(st store.Store, cfg *config.ServerConfig) *Engine {
 		}
 	}
 	macMap := make(map[string]map[string]string)
+	cidrHosts := make(map[string][]cidrHost)
 	for _, sh := range cfg.StaticHosts {
-		if m, ok := normalizeMAC(sh.MAC); ok {
-			if macMap[sh.NetworkID] == nil {
-				macMap[sh.NetworkID] = make(map[string]string)
+		for _, raw := range sh.AllMACs() {
+			if m, ok := normalizeMAC(raw); ok {
+				if macMap[sh.NetworkID] == nil {
+					macMap[sh.NetworkID] = make(map[string]string)
+				}
+				macMap[sh.NetworkID][m] = sh.ID
 			}
-			macMap[sh.NetworkID][m] = sh.ID
 		}
+		for _, raw := range sh.CIDRs {
+			// Config validation rejects malformed prefixes at load.
+			if p, err := netip.ParsePrefix(strings.TrimSpace(raw)); err == nil {
+				cidrHosts[sh.NetworkID] = append(cidrHosts[sh.NetworkID], cidrHost{prefix: p.Masked(), hostID: sh.ID})
+			}
+		}
+	}
+	for nid := range cidrHosts {
+		list := cidrHosts[nid]
+		sort.SliceStable(list, func(i, j int) bool {
+			if list[i].prefix.Bits() != list[j].prefix.Bits() {
+				return list[i].prefix.Bits() > list[j].prefix.Bits()
+			}
+			return list[i].prefix.String() < list[j].prefix.String()
+		})
 	}
 	ignoreSIDs := make(map[int]struct{}, len(cfg.Triage.IgnoreAlertSIDs))
 	for _, sid := range cfg.Triage.IgnoreAlertSIDs {
@@ -134,6 +160,7 @@ func New(st store.Store, cfg *config.ServerConfig) *Engine {
 		cfg:          cfg,
 		networkCIDRs: cidrs,
 		macToHost:    macMap,
+		cidrHosts:    cidrHosts,
 		ignoreSIDs:   ignoreSIDs,
 		exempt:       exempt,
 		beacon:       cfg.Triage.Beacon.WithDefaults(),
@@ -285,15 +312,24 @@ func (e *Engine) processEvent(ctx context.Context, agent *authz.AgentPrincipal, 
 		}
 		hostID := e.macToHost[agent.NetworkID][mac]
 		if hostID == "" {
-			return nil
+			// Operator-declared cidr_map ranges (pod / VPN pools) own their
+			// addresses; never fan them out into per-MAC hosts.
+			if _, mapped := e.matchCIDRHost(agent.NetworkID, addr); mapped {
+				return nil
+			}
+			var err error
+			if hostID, err = e.ensureMACHost(ctx, agent.NetworkID, mac, ev.HostBinding.Hostname, obsAt); err != nil || hostID == "" {
+				return err
+			}
 		}
 		err := e.store.BindHostAddress(ctx, store.AddressBinding{
-			NetworkID: agent.NetworkID,
-			IP:        addr.String(),
-			HostID:    hostID,
-			MAC:       mac,
-			Source:    "observed",
-			ValidFrom: obsAt,
+			NetworkID:            agent.NetworkID,
+			IP:                   addr.String(),
+			HostID:               hostID,
+			MAC:                  mac,
+			Source:               "observed",
+			ValidFrom:            obsAt,
+			SupersedeProvisional: true,
 		})
 		if err != nil && !errors.Is(err, store.ErrOverlapBinding) {
 			return err
@@ -702,6 +738,9 @@ func (e *Engine) resolveSignalHost(ctx context.Context, networkID, srcRaw, dstRa
 		if h, err := e.store.ResolveHostAt(ctx, networkID, addr.String(), at); err == nil {
 			return h
 		}
+		if h, err := e.resolveCIDRHost(ctx, networkID, addr); err == nil && h != nil {
+			return h
+		}
 		if len(prefixes) > 0 && domain.InAnyPrefix(addr, prefixes) {
 			if h, err := e.resolveOrRegisterHost(ctx, networkID, addr.String(), at); err == nil {
 				return h
@@ -882,6 +921,89 @@ func intSliceContains(list []int, target int) bool {
 		}
 	}
 	return false
+}
+
+// matchCIDRHost returns the most-specific static_hosts[].cidrs owner of addr.
+func (e *Engine) matchCIDRHost(networkID string, addr netip.Addr) (string, bool) {
+	for _, ch := range e.cidrHosts[networkID] {
+		if ch.prefix.Contains(addr) {
+			return ch.hostID, true
+		}
+	}
+	return "", false
+}
+
+// resolveCIDRHost attributes addr to its cidr_map host in memory (no per-IP
+// bindings). Returns nil, nil when no prefix matches.
+func (e *Engine) resolveCIDRHost(ctx context.Context, networkID string, addr netip.Addr) (*store.HostRecord, error) {
+	hostID, ok := e.matchCIDRHost(networkID, addr)
+	if !ok {
+		return nil, nil
+	}
+	h, err := e.store.GetHost(ctx, networkID, hostID)
+	if errors.Is(err, store.ErrNotFound) {
+		return nil, nil
+	}
+	return h, err
+}
+
+// MACHostID is the stable inventory host ID for an unconfigured LAN MAC.
+func MACHostID(mac string) string {
+	return config.MACHostPrefix + strings.ReplaceAll(strings.ToLower(mac), ":", "")
+}
+
+// DefaultMACHostName is the display name of a mac-* host without a DHCP name.
+func DefaultMACHostName(mac string) string { return "Device " + mac }
+
+// isAggregatableMAC accepts only 48-bit unicast, non-zero, non-broadcast MACs.
+func isAggregatableMAC(mac string) bool {
+	hw, err := net.ParseMAC(mac)
+	if err != nil || len(hw) != 6 {
+		return false
+	}
+	if hw[0]&0x01 != 0 { // multicast (includes broadcast)
+		return false
+	}
+	for _, b := range hw {
+		if b != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// ensureMACHost creates the mac-* host for an unconfigured MAC (or refreshes
+// its auto/DHCP-owned display name) and returns its ID ("" if mac is unusable).
+func (e *Engine) ensureMACHost(ctx context.Context, networkID, mac, rawHostname string, obsAt time.Time) (string, error) {
+	if !isAggregatableMAC(mac) {
+		return "", nil
+	}
+	id := MACHostID(mac)
+	hostname, hasName := protocol.SanitizeHostname(rawHostname)
+	rec := store.HostRecord{
+		ID:            id,
+		NetworkID:     networkID,
+		DisplayName:   DefaultMACHostName(mac),
+		Role:          "unknown",
+		Mode:          "observe",
+		AgentAutonomy: "suggest_only",
+		NameSource:    "auto",
+		CreatedAt:     obsAt,
+		UpdatedAt:     obsAt,
+	}
+	if hasName {
+		rec.DisplayName, rec.NameSource = hostname, "dhcp"
+	}
+	created, err := e.store.EnsureObservedHost(ctx, rec)
+	if err != nil {
+		return "", err
+	}
+	if !created && hasName {
+		if _, err := e.store.SetObservedHostName(ctx, networkID, id, hostname, time.Now().UTC()); err != nil {
+			return "", err
+		}
+	}
+	return id, nil
 }
 
 func normalizeMAC(raw string) (string, bool) {
@@ -1081,7 +1203,16 @@ func (e *Engine) resolveOrRegisterHost(ctx context.Context, networkID, ip string
 	if !errors.Is(err, store.ErrNotFound) {
 		return nil, err
 	}
-	safeID := "unknown-" + strings.NewReplacer(":", "_", ".", "_").Replace(ip)
+	if addr, ok := domain.CanonicalIP(ip); ok {
+		h, err := e.resolveCIDRHost(ctx, networkID, addr)
+		if err != nil {
+			return nil, err
+		}
+		if h != nil {
+			return h, nil
+		}
+	}
+	safeID := config.UnknownHostPrefix + strings.NewReplacer(":", "_", ".", "_").Replace(ip)
 	rec := store.HostRecord{
 		ID:            safeID,
 		NetworkID:     networkID,
@@ -1090,11 +1221,19 @@ func (e *Engine) resolveOrRegisterHost(ctx context.Context, networkID, ip string
 		Mode:          "observe",
 		Protected:     false,
 		AgentAutonomy: "suggest_only",
+		NameSource:    "auto",
 		CreatedAt:     at,
 		UpdatedAt:     at,
 	}
-	if err := e.store.UpsertHost(ctx, rec); err != nil {
+	// Insert-if-absent: never clobber an operator rename of a re-observed host.
+	created, err := e.store.EnsureObservedHost(ctx, rec)
+	if err != nil {
 		return nil, err
+	}
+	if !created {
+		if cur, err := e.store.GetHost(ctx, networkID, safeID); err == nil {
+			rec = *cur
+		}
 	}
 	if err := e.store.BindHostAddress(ctx, store.AddressBinding{
 		NetworkID: networkID,

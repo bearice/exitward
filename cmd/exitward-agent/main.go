@@ -20,6 +20,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/bearice/exitward/internal/adapters/leases"
 	"github.com/bearice/exitward/internal/adapters/neigh"
 	"github.com/bearice/exitward/internal/adapters/suricata"
 	"github.com/bearice/exitward/internal/config"
@@ -87,6 +88,22 @@ func main() {
 		}
 	}
 
+	var leaseWatcher *leases.Watcher
+	if cfg.Leases.Enabled {
+		leaseWatcher, err = leases.NewWatcher(
+			cfg.Leases.Path,
+			cfg.Leases.Format,
+			cfg.LocalCIDRs,
+			time.Duration(cfg.Leases.PollIntervalSec)*time.Second,
+			cfg.SensorInstanceID,
+			cfg.CapturePoint,
+		)
+		if err != nil {
+			logger.Error("init dhcp lease watcher failed", "err", err)
+			os.Exit(1)
+		}
+	}
+
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
@@ -105,6 +122,11 @@ func main() {
 		} else {
 			logger.Info("netlink neighbor watcher started", "initial_bindings", neighWatcher.EventsRead())
 		}
+	}
+	if leaseWatcher != nil {
+		leaseWatcher.Start(ctx, &wg)
+		logger.Info("dhcp lease watcher started", "path", cfg.Leases.Path, "format", cfg.Leases.Format,
+			"initial_leases", leaseWatcher.EventsRead(), "last_error", leaseWatcher.LastError())
 	}
 
 	// Collector loop: never blocked by network delivery.
@@ -138,6 +160,15 @@ func main() {
 		if halfSpool := cfg.Spool.MaxBytes / 2; halfSpool > 0 && halfSpool < collectMaxBytes {
 			collectMaxBytes = halfSpool
 		}
+		var bindingSources []interface {
+			Drain(int) []protocol.TelemetryEvent
+		}
+		if neighWatcher != nil {
+			bindingSources = append(bindingSources, neighWatcher)
+		}
+		if leaseWatcher != nil {
+			bindingSources = append(bindingSources, leaseWatcher)
+		}
 		var staged []protocol.TelemetryEvent
 		var stagedBytes int64
 		var stagedCur *suricata.Cursor
@@ -147,7 +178,7 @@ func main() {
 			if len(staged) == 0 && !needHB && stagedCur == nil {
 				return
 			}
-			health := buildHealth(sp, follower, lastReadErr, neighWatcher)
+			health := buildHealth(sp, follower, lastReadErr, neighWatcher, leaseWatcher)
 			remaining, committed, err := flushEventsToSpool(sp, staged, health, stagedCur, logger)
 			if err != nil {
 				logger.Error("append spool failed; retaining staged batch for retry", "events", len(remaining), "err", err)
@@ -188,22 +219,24 @@ func main() {
 				rotated := false
 
 				if !flushPending {
-					if neighWatcher != nil {
+					// Host-binding sources (netlink neighbors, DHCP leases) share
+					// the staged count + byte budget with the EVE follower.
+					for _, src := range bindingSources {
 						remEvents := cfg.Spool.MaxBatchEvents - len(staged)
 						remBytes := collectMaxBytes - stagedBytes
-						if remEvents > 0 && remBytes > 0 {
-							maxByBytes := int(remBytes / neighEventApproxBytes)
-							if maxByBytes <= 0 {
-								maxByBytes = 1
-							}
-							if maxByBytes < remEvents {
-								remEvents = maxByBytes
-							}
-							nEvs := neighWatcher.Drain(remEvents)
-							if len(nEvs) > 0 {
-								staged = append(staged, nEvs...)
-								stagedBytes += int64(len(nEvs)) * neighEventApproxBytes
-							}
+						if remEvents <= 0 || remBytes <= 0 {
+							break
+						}
+						maxByBytes := int(remBytes / neighEventApproxBytes)
+						if maxByBytes <= 0 {
+							maxByBytes = 1
+						}
+						if maxByBytes < remEvents {
+							remEvents = maxByBytes
+						}
+						if evs := src.Drain(remEvents); len(evs) > 0 {
+							staged = append(staged, evs...)
+							stagedBytes += int64(len(evs)) * neighEventApproxBytes
 						}
 					}
 					if follower != nil {
@@ -385,7 +418,7 @@ func flushEventsToSpool(
 	}
 }
 
-func buildHealth(sp *spool.Spool, f *suricata.Follower, lastErr string, nw *neigh.Watcher) *protocol.AgentHealth {
+func buildHealth(sp *spool.Spool, f *suricata.Follower, lastErr string, nw *neigh.Watcher, lw *leases.Watcher) *protocol.AgentHealth {
 	h := &protocol.AgentHealth{
 		AgentVersion:   agentVersion,
 		SpoolBytes:     sp.TotalBytes(),
@@ -420,6 +453,19 @@ func buildHealth(sp *spool.Spool, f *suricata.Follower, lastErr string, nw *neig
 			Status:     status,
 			LastError:  nErr,
 			EventsRead: nw.EventsRead(),
+		})
+	}
+	if lw != nil {
+		lErr := lw.LastError()
+		status := "ok"
+		if lErr != "" {
+			status = "error"
+		}
+		h.AdapterStatuses = append(h.AdapterStatuses, protocol.Adapter{
+			Name:       "dhcp_leases",
+			Status:     status,
+			LastError:  lErr,
+			EventsRead: lw.EventsRead(),
 		})
 	}
 	return h

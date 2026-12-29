@@ -85,13 +85,13 @@ func (p *policyTx) ConsumeNonce(ctx context.Context, nonce, principal, networkID
 	return nil
 }
 
-const sqliteHostCols = "id, network_id, display_name, role, mode, protected, agent_autonomy, notes, created_at, updated_at"
+const sqliteHostCols = "id, network_id, display_name, role, mode, protected, agent_autonomy, notes, name_source, created_at, updated_at"
 
 func scanSQLiteHost(sc interface{ Scan(...any) error }) (*store.HostRecord, error) {
 	var h store.HostRecord
 	var prot int
 	var cAt, uAt string
-	if err := sc.Scan(&h.ID, &h.NetworkID, &h.DisplayName, &h.Role, &h.Mode, &prot, &h.AgentAutonomy, &h.Notes, &cAt, &uAt); err != nil {
+	if err := sc.Scan(&h.ID, &h.NetworkID, &h.DisplayName, &h.Role, &h.Mode, &prot, &h.AgentAutonomy, &h.Notes, &h.NameSource, &cAt, &uAt); err != nil {
 		return nil, err
 	}
 	h.Protected = prot == 1

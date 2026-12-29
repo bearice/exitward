@@ -58,21 +58,23 @@ type PreviewResult struct {
 
 // Result is the committed outcome of a mutation (cached for idempotent replay).
 type Result struct {
-	NetworkID      string    `json:"network_id"`
-	Operation      string    `json:"operation"`
-	Replayed       bool      `json:"replayed"`
-	PolicyChanged  bool      `json:"policy_changed"`
-	StateVersion   int64     `json:"state_version"`
-	Revision       int64     `json:"revision"`
-	RevisionSHA256 string    `json:"revision_sha256,omitempty"`
-	RuleID         string    `json:"rule_id,omitempty"`
-	RevokedRuleIDs []string  `json:"revoked_rule_ids,omitempty"`
-	ReviewID       string    `json:"review_id,omitempty"`
-	ReviewStatus   string    `json:"review_status,omitempty"`
-	AuditID        string    `json:"audit_id"`
-	Summary        string    `json:"summary"`
-	CommittedAt    time.Time `json:"committed_at"`
-	Note           string    `json:"note"`
+	NetworkID      string                `json:"network_id"`
+	Operation      string                `json:"operation"`
+	Replayed       bool                  `json:"replayed"`
+	PolicyChanged  bool                  `json:"policy_changed"`
+	StateVersion   int64                 `json:"state_version"`
+	Revision       int64                 `json:"revision"`
+	RevisionSHA256 string                `json:"revision_sha256,omitempty"`
+	RuleID         string                `json:"rule_id,omitempty"`
+	RevokedRuleIDs []string              `json:"revoked_rule_ids,omitempty"`
+	ReviewID       string                `json:"review_id,omitempty"`
+	ReviewStatus   string                `json:"review_status,omitempty"`
+	HostID         string                `json:"host_id,omitempty"`
+	Merge          *store.MergeHostStats `json:"merge,omitempty"`
+	AuditID        string                `json:"audit_id"`
+	Summary        string                `json:"summary"`
+	CommittedAt    time.Time             `json:"committed_at"`
+	Note           string                `json:"note"`
 }
 
 // RequiredCapabilities returns the capability alternatives (any-of) for req.
@@ -87,7 +89,7 @@ func RequiredCapabilities(req Request) [][]authz.Capability {
 		return [][]authz.Capability{{authz.CapGrantTemp}, {authz.CapPolicyAdmin}}
 	case OpRevokeRule:
 		return [][]authz.Capability{{authz.CapPolicyAdmin}}
-	case OpSetHostMode:
+	case OpSetHostMode, OpMergeHost, OpUpdateHost:
 		return [][]authz.Capability{{authz.CapModeAdmin}}
 	case OpResolveReview:
 		action := ""
@@ -148,6 +150,8 @@ type plan struct {
 	insert     []store.PolicyRuleRecord
 	revoke     []string
 	hostChange *store.HostRecord
+	profile    *store.HostRecord
+	merge      *HostMergeSpec
 	review     *store.ReviewItemRecord
 	reviewTo   string
 	resultRule string
@@ -327,6 +331,16 @@ func (s *Service) buildPlan(ctx context.Context, tx store.PolicyTx, p *authz.Pri
 
 	case OpResolveReview:
 		if err := s.planReview(ctx, tx, p, req, pl, now); err != nil {
+			return nil, err
+		}
+
+	case OpMergeHost:
+		if err := planMergeHost(req, pl); err != nil {
+			return nil, err
+		}
+
+	case OpUpdateHost:
+		if err := planUpdateHost(req, pl, now); err != nil {
 			return nil, err
 		}
 
@@ -671,6 +685,20 @@ func (s *Service) Apply(ctx context.Context, p *authz.Principal, req Request) (*
 			if err := tx.SetHostPosture(ctx, req.NetworkID, h.ID, h.Mode, h.Protected, h.AgentAutonomy, now); err != nil {
 				return err
 			}
+		}
+		if h := pl.profile; h != nil {
+			if err := tx.SetHostProfile(ctx, req.NetworkID, h.ID, h.DisplayName, h.Role, h.Notes, now); err != nil {
+				return err
+			}
+			res.HostID = h.ID
+		}
+		if m := pl.merge; m != nil {
+			stats, err := tx.MergeHost(ctx, req.NetworkID, m.SourceHostID, m.TargetHostID, now)
+			if err != nil {
+				return err
+			}
+			res.HostID, res.Merge = m.TargetHostID, &stats
+			pl.newValue = map[string]any{"target_host_id": m.TargetHostID, "source_host_id": m.SourceHostID, "stats": stats}
 		}
 
 		rev, err := s.publishIfChanged(ctx, tx, req.NetworkID, sv, pv.PolicyChanged, pl.after, now)

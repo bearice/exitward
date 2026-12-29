@@ -23,6 +23,8 @@ const (
 	OpRevokeRule    = "revoke_rule"
 	OpSetHostMode   = "set_host_mode"
 	OpResolveReview = "resolve_review"
+	OpMergeHost     = "merge_host"
+	OpUpdateHost    = "update_host"
 )
 
 // Review resolution actions.
@@ -39,6 +41,7 @@ var (
 	ErrInvalid              = errors.New("invalid policy request")
 	ErrDenyShadow           = errors.New("temporary grant would shadow an active mandatory deny")
 	ErrProtectedHost        = errors.New("temporary grants are forbidden on protected hosts")
+	ErrProtectedMerge       = errors.New("protected hosts cannot be merged into another host")
 	ErrRenewalCap           = errors.New("temporary grant exceeds the aggregate renewal window")
 	ErrConfirmationRequired = errors.New("change affects protected hosts and requires two-step confirmation")
 	ErrConfirmationInvalid  = errors.New("confirmation token is invalid, expired, or bound to a different principal/operation/state")
@@ -64,6 +67,8 @@ type Request struct {
 	RuleID       string                `json:"rule_id,omitempty"`
 	Host         *HostPostureSpec      `json:"host,omitempty"`
 	Review       *ReviewResolutionSpec `json:"review,omitempty"`
+	Merge        *HostMergeSpec        `json:"merge,omitempty"`
+	Profile      *HostProfileSpec      `json:"profile,omitempty"`
 	Reason       string                `json:"reason,omitempty"`
 	AssessmentID string                `json:"assessment_id,omitempty"`
 
@@ -89,6 +94,21 @@ type HostPostureSpec struct {
 	Mode          string `json:"mode,omitempty"`
 	Protected     *bool  `json:"protected,omitempty"`
 	AgentAutonomy string `json:"agent_autonomy,omitempty"`
+}
+
+// HostMergeSpec folds an observed (unknown-* / mac-*) host into another host.
+type HostMergeSpec struct {
+	SourceHostID string `json:"source_host_id"`
+	TargetHostID string `json:"target_host_id"`
+}
+
+// HostProfileSpec renames / re-roles / annotates (claims) an observed host.
+// Nil fields are left unchanged.
+type HostProfileSpec struct {
+	HostID      string  `json:"host_id"`
+	DisplayName *string `json:"display_name,omitempty"`
+	Role        string  `json:"role,omitempty"`
+	Notes       *string `json:"notes,omitempty"`
 }
 
 type ReviewResolutionSpec struct {

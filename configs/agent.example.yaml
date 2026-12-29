@@ -6,6 +6,9 @@ capture_point: "lan-pre-nat"
 local_cidrs:
   - "192.0.2.0/24"
   - "2001:db8:1::/64"
+  - "198.51.100.0/24"
+  - "203.0.113.0/26"
+  - "fd00:db8:7::/64"
 
 spool:
   dir: "/var/lib/exitward-agent/spool"
@@ -27,3 +30,13 @@ neighbors:
   interfaces:
     - "lan0"
   resync_interval_sec: 300
+
+# Optional DHCP lease-file adapter (pure Go, stat-polled). Emits IP -> MAC
+# bindings with the client hostname so unconfigured devices aggregate into one
+# mac-* host named after their DHCP hostname. Expired leases are skipped and
+# unchanged (ip, mac, hostname) tuples are deduplicated.
+leases:
+  enabled: false
+  format: "auto"            # "auto" | "dnsmasq" | "kea" (Kea DHCPv4 memfile CSV)
+  path: "/var/lib/misc/dnsmasq.leases"
+  poll_interval_sec: 30

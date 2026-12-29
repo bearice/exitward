@@ -137,3 +137,30 @@ func AccumulateBeacon(st BeaconStats, flowStart time.Time, minIntervalSec int) B
 	st.LastStart = &fs
 	return st
 }
+
+// NormalizeObservedHost fills defaults for an auto-created inventory host.
+func NormalizeObservedHost(h HostRecord) HostRecord {
+	now := time.Now().UTC()
+	if h.CreatedAt.IsZero() {
+		h.CreatedAt = now
+	}
+	if h.UpdatedAt.IsZero() {
+		h.UpdatedAt = h.CreatedAt
+	}
+	if h.Role == "" {
+		h.Role = "unknown"
+	}
+	if h.Mode == "" {
+		h.Mode = "observe"
+	}
+	if h.AgentAutonomy == "" {
+		h.AgentAutonomy = "suggest_only"
+	}
+	if h.DisplayName == "" {
+		h.DisplayName = h.ID
+	}
+	if h.NameSource == "" {
+		h.NameSource = "auto"
+	}
+	return h
+}
