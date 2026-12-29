@@ -27,7 +27,7 @@ import (
 	"github.com/bearice/exitward/internal/spool"
 )
 
-const agentVersion = "0.2.1"
+const agentVersion = "0.2.2"
 
 var errPermanentReject = errors.New("permanent server rejection")
 
@@ -69,6 +69,7 @@ func main() {
 			os.Exit(1)
 		}
 		follower.SetStartAtEnd(cfg.Suricata.StartAtEnd)
+		defer follower.Close()
 	}
 
 	var neighWatcher *neigh.Watcher
@@ -107,55 +108,143 @@ func main() {
 	}
 
 	// Collector loop: never blocked by network delivery.
+	// Polls EVE continuously at poll_interval_ms on a persistent FD (so rotated tails
+	// are drained to EOF without loss) while staging events in memory and flushing
+	// coalesced batches to spool every flush_interval_ms (or immediately on count/byte
+	// saturation, rotation, or heartbeat). Failed spool appends retain staged events
+	// without advancing the committed cursor.
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		pollTicker := time.NewTicker(time.Duration(cfg.Suricata.PollIntervalMs) * time.Millisecond)
+		pollInterval := time.Duration(cfg.Suricata.PollIntervalMs) * time.Millisecond
+		if pollInterval <= 0 {
+			pollInterval = 250 * time.Millisecond
+		}
+		flushInterval := time.Duration(cfg.Spool.FlushIntervalMs) * time.Millisecond
+		if flushInterval < pollInterval {
+			flushInterval = pollInterval
+		}
+		pollTicker := time.NewTicker(pollInterval)
 		defer pollTicker.Stop()
 		hbInterval := time.Duration(cfg.Spool.HeartbeatIntervalSec) * time.Second
 		lastHeartbeat := time.Time{}
+		lastFlush := time.Now()
 		lastReadErr := ""
+
+		const neighEventApproxBytes int64 = 256
+		// Keep staged batch bytes comfortably within spool.max_bytes so normal
+		// collection never exceeds a tight spool budget.
+		collectMaxBytes := cfg.Spool.MaxBatchBytes
+		if halfSpool := cfg.Spool.MaxBytes / 2; halfSpool > 0 && halfSpool < collectMaxBytes {
+			collectMaxBytes = halfSpool
+		}
+		var staged []protocol.TelemetryEvent
+		var stagedBytes int64
+		var stagedCur *suricata.Cursor
+		flushPending := false
+
+		flushStaged := func(now time.Time, needHB bool) {
+			if len(staged) == 0 && !needHB && stagedCur == nil {
+				return
+			}
+			health := buildHealth(sp, follower, lastReadErr, neighWatcher)
+			remaining, committed, err := flushEventsToSpool(sp, staged, health, stagedCur, logger)
+			if err != nil {
+				logger.Error("append spool failed; retaining staged batch for retry", "events", len(remaining), "err", err)
+				staged = remaining
+				flushPending = true
+				return
+			}
+			if committed && follower != nil && stagedCur != nil {
+				follower.CommitCursor(*stagedCur)
+			}
+			if len(remaining) > 0 {
+				staged = remaining
+				if len(staged) > 0 {
+					stagedBytes = int64(len(staged)) * neighEventApproxBytes
+				}
+				flushPending = true
+				return
+			}
+			staged = nil
+			stagedBytes = 0
+			stagedCur = nil
+			flushPending = false
+			lastFlush = now
+			if needHB {
+				lastHeartbeat = now
+			}
+		}
 
 		for {
 			select {
 			case <-ctx.Done():
+				flushStaged(time.Now(), false)
 				return
 			case <-pollTicker.C:
-				var events []protocol.TelemetryEvent
-				var nextCur *suricata.Cursor
-				if neighWatcher != nil {
-					events = append(events, neighWatcher.Drain(cfg.Spool.MaxBatchEvents)...)
-				}
-				if follower != nil {
-					remaining := cfg.Spool.MaxBatchEvents - len(events)
-					if remaining > 0 {
-						evs, cur, err := follower.ReadBatch(remaining, cfg.Spool.MaxBatchBytes)
-						if err != nil {
-							lastReadErr = err.Error()
-							logger.Warn("read suricata eve batch failed", "err", err)
-						} else {
-							lastReadErr = ""
-							events = append(events, evs...)
-							if cur != follower.Cursor() {
-								c := cur
-								nextCur = &c
+				now := time.Now()
+				needHB := now.Sub(lastHeartbeat) >= hbInterval
+				hasMore := false
+				rotated := false
+
+				if !flushPending {
+					if neighWatcher != nil {
+						remEvents := cfg.Spool.MaxBatchEvents - len(staged)
+						remBytes := collectMaxBytes - stagedBytes
+						if remEvents > 0 && remBytes > 0 {
+							maxByBytes := int(remBytes / neighEventApproxBytes)
+							if maxByBytes <= 0 {
+								maxByBytes = 1
+							}
+							if maxByBytes < remEvents {
+								remEvents = maxByBytes
+							}
+							nEvs := neighWatcher.Drain(remEvents)
+							if len(nEvs) > 0 {
+								staged = append(staged, nEvs...)
+								stagedBytes += int64(len(nEvs)) * neighEventApproxBytes
+							}
+						}
+					}
+					if follower != nil {
+						remEvents := cfg.Spool.MaxBatchEvents - len(staged)
+						remBytes := collectMaxBytes - stagedBytes
+						if remEvents > 0 && remBytes > 0 {
+							readStart := follower.Cursor()
+							if stagedCur != nil {
+								readStart = *stagedCur
+							}
+							res, err := follower.ReadBatchFrom(readStart, remEvents, remBytes)
+							if err != nil {
+								lastReadErr = err.Error()
+								logger.Warn("read suricata eve batch failed", "err", err)
+							} else {
+								lastReadErr = ""
+								if len(res.Events) > 0 {
+									staged = append(staged, res.Events...)
+									stagedBytes += res.ApproxBytes
+								}
+								if res.Cursor != readStart {
+									c := res.Cursor
+									stagedCur = &c
+								}
+								hasMore = res.HasMore
+								rotated = res.Rotated
 							}
 						}
 					}
 				}
-				needHB := time.Since(lastHeartbeat) >= hbInterval
-				if len(events) > 0 || needHB || nextCur != nil {
-					health := buildHealth(sp, follower, lastReadErr, neighWatcher)
-					if _, err := sp.Append(events, health, nextCur); err != nil {
-						logger.Error("append spool failed", "err", err)
-					} else {
-						if follower != nil && nextCur != nil {
-							follower.CommitCursor(*nextCur)
-						}
-						if needHB {
-							lastHeartbeat = time.Now()
-						}
-					}
+
+				shouldFlush := flushPending ||
+					needHB ||
+					hasMore ||
+					rotated ||
+					len(staged) >= cfg.Spool.MaxBatchEvents ||
+					stagedBytes >= collectMaxBytes ||
+					((len(staged) > 0 || stagedCur != nil) && now.Sub(lastFlush) >= flushInterval)
+
+				if shouldFlush {
+					flushStaged(now, needHB)
 				}
 			}
 		}
@@ -212,6 +301,88 @@ func main() {
 	<-ctx.Done()
 	wg.Wait()
 	logger.Info("exitward-agent stopped")
+}
+
+// flushEventsToSpool persists staged events to sp. If the full slice exceeds
+// spool.max_bytes (ErrBatchTooLarge), it repeatedly halves the prefix until it
+// fits and returns the remaining tail without dropping events. Any transient
+// (non-ErrBatchTooLarge) error preserves all unpersisted events intact. Only a
+// single event that individually exceeds spool.max_bytes is skipped so the
+// collector can never wedge permanently.
+func flushEventsToSpool(
+	sp *spool.Spool,
+	staged []protocol.TelemetryEvent,
+	health *protocol.AgentHealth,
+	stagedCur *suricata.Cursor,
+	logger *slog.Logger,
+) (remaining []protocol.TelemetryEvent, cursorCommitted bool, err error) {
+	if _, err := sp.Append(staged, health, stagedCur); err == nil {
+		return nil, stagedCur != nil, nil
+	} else if !errors.Is(err, spool.ErrBatchTooLarge) {
+		return staged, false, err
+	}
+
+	if len(staged) == 0 {
+		// Even an empty heartbeat + health exceeds spool.max_bytes; retry without health.
+		if _, err := sp.Append(nil, nil, stagedCur); err != nil {
+			return nil, false, err
+		}
+		return nil, stagedCur != nil, nil
+	}
+
+	// Shrink prefix repeatedly until it fits inside spool.max_bytes.
+	prefixLen := len(staged) / 2
+	if prefixLen < 1 {
+		prefixLen = 1
+	}
+	for {
+		var cur *suricata.Cursor
+		if prefixLen == len(staged) {
+			cur = stagedCur
+		}
+		_, subErr := sp.Append(staged[:prefixLen], health, cur)
+		if subErr == nil {
+			rest := append([]protocol.TelemetryEvent(nil), staged[prefixLen:]...)
+			return rest, cur != nil, nil
+		}
+		if !errors.Is(subErr, spool.ErrBatchTooLarge) {
+			// Transient error: never drop events!
+			return staged, false, subErr
+		}
+		if prefixLen > 1 {
+			prefixLen = prefixLen / 2
+			continue
+		}
+		// Even staged[0:1] + health failed ErrBatchTooLarge; try without health first.
+		if health != nil {
+			_, noHealthErr := sp.Append(staged[:1], nil, cur)
+			if noHealthErr == nil {
+				rest := append([]protocol.TelemetryEvent(nil), staged[1:]...)
+				return rest, cur != nil, nil
+			}
+			if !errors.Is(noHealthErr, spool.ErrBatchTooLarge) {
+				return staged, false, noHealthErr
+			}
+		}
+		// Confirmed: staged[0] individually exceeds spool.max_bytes. Skip only staged[0].
+		if logger != nil {
+			logger.Error("dropping single un-spoolable oversize event", "event_id", staged[0].EventID, "remaining", len(staged)-1, "err", subErr)
+		}
+		rest := append([]protocol.TelemetryEvent(nil), staged[1:]...)
+		if len(rest) == 0 && stagedCur != nil {
+			if _, curErr := sp.Append(nil, health, stagedCur); curErr != nil {
+				if errors.Is(curErr, spool.ErrBatchTooLarge) {
+					if _, curErr2 := sp.Append(nil, nil, stagedCur); curErr2 != nil {
+						return nil, false, curErr2
+					}
+					return nil, true, nil
+				}
+				return nil, false, curErr
+			}
+			return nil, true, nil
+		}
+		return rest, false, nil
+	}
 }
 
 func buildHealth(sp *spool.Spool, f *suricata.Follower, lastErr string, nw *neigh.Watcher) *protocol.AgentHealth {

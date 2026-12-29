@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -27,6 +28,7 @@ import (
 	"github.com/bearice/exitward/internal/correlator"
 	"github.com/bearice/exitward/internal/mcp"
 	"github.com/bearice/exitward/internal/notify"
+	"github.com/bearice/exitward/internal/policy"
 	"github.com/bearice/exitward/internal/protocol"
 	"github.com/bearice/exitward/internal/spool"
 	"github.com/bearice/exitward/internal/store"
@@ -557,6 +559,249 @@ func TestNoiseReductionAndNeighborSync(t *testing.T) {
 			revs, err := st.ListReviewItems(ctx, store.ReviewQuery{NetworkIDs: []string{"net-a"}, Limit: 20})
 			if err != nil || len(revs) != 1 || revs[0].Target != "203.0.113.99" {
 				t.Fatalf("expected exactly 1 review (203.0.113.99), got %+v err=%v", revs, err)
+			}
+
+			// Paired L7 + sub-second 0-reply closed TCP summary must close the active flow and account bytes.
+			pairEvents := []protocol.TelemetryEvent{
+				{
+					Kind: protocol.EventKindL7Observation, EventID: "pair-l7", SensorInstanceID: "s1", SensorRunID: "r1", SensorFlowID: "f-pair", ObservedAt: now,
+					L7: &protocol.L7Observation{SrcIP: "192.0.2.13", SrcPort: 54000, DstIP: "203.0.113.77", DstPort: 443, L4Proto: "tcp", AppProto: "tls", SNI: "paired.example.org"},
+				},
+				{
+					Kind: protocol.EventKindFlowSummary, EventID: "pair-close", SensorInstanceID: "s1", SensorRunID: "r1", SensorFlowID: "f-pair", ObservedAt: now.Add(500 * time.Millisecond),
+					Flow: &protocol.FlowSummary{SrcIP: "192.0.2.13", SrcPort: 54000, DstIP: "203.0.113.77", DstPort: 443, L4Proto: "tcp", AppProto: "", BytesOut: 512, BytesIn: 0, DurationSec: 0, StartedAt: now, EndedAt: now.Add(500 * time.Millisecond), State: "closed"},
+				},
+			}
+			pairHash, _ := protocol.ComputeEventsHash(pairEvents)
+			if _, err := cor.ProcessBatch(ctx, principal, &protocol.IngestBatch{
+				SchemaVersion: protocol.SchemaVersionV1, BootEpoch: "ep-1", BatchSeq: 2, PayloadSHA256: pairHash, SentAt: now, Events: pairEvents,
+			}); err != nil {
+				t.Fatalf("ProcessBatch paired L7/close: %v", err)
+			}
+			pairFlows, err := st.ListFlowTimeline(ctx, store.FlowTimelineQuery{NetworkIDs: []string{"net-a"}, HostID: "p2p-srv", Target: "paired.example.org"})
+			if err != nil || len(pairFlows) != 1 || pairFlows[0].State != "closed" || pairFlows[0].BytesOut != 512 {
+				t.Fatalf("expected paired L7 flow closed with 512 bytes out, got %+v err=%v", pairFlows, err)
+			}
+		})
+	}
+}
+
+func TestStorageOptimizationAndRetention(t *testing.T) {
+	for _, st := range openTestStores(t) {
+		t.Run(st.Driver(), func(t *testing.T) {
+			ctx := context.Background()
+			t0 := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+			now := t0.Add(15 * time.Minute)
+
+			if err := st.UpsertHost(ctx, store.HostRecord{
+				ID: "srv-1", NetworkID: "net-s", DisplayName: "Srv 1", Role: "server", Mode: "observe",
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			// 1a. DNS validity gap accuracy: two 1s-TTL answers at T and T+540s MUST NOT
+			// fabricate a match in the dead gap at T+240s.
+			for _, rec := range []store.DNSObservationRecord{
+				{AgentID: "a1", NetworkID: "net-s", HostID: "srv-1", ClientIP: "192.0.2.10", SensorSource: "s1", QName: "gap.example.org", RRType: "A", RCode: "NOERROR", ResolvedIP: "203.0.113.10", DNSTTLSec: 1, ObservedAt: t0, ExpiresAt: t0.Add(time.Second)},
+				{AgentID: "a1", NetworkID: "net-s", HostID: "srv-1", ClientIP: "192.0.2.10", SensorSource: "s1", QName: "gap.example.org", RRType: "A", RCode: "NOERROR", ResolvedIP: "203.0.113.10", DNSTTLSec: 1, ObservedAt: t0.Add(540 * time.Second), ExpiresAt: t0.Add(541 * time.Second)},
+			} {
+				if err := st.InsertDNSObservation(ctx, rec); err != nil {
+					t.Fatalf("InsertDNSObservation gap: %v", err)
+				}
+			}
+			gapRecs, err := st.LookupRecentDNS(ctx, "net-s", "srv-1", "203.0.113.10", t0.Add(240*time.Second), 2*time.Hour)
+			if err != nil || len(gapRecs) != 0 {
+				t.Fatalf("expected 0 matches inside DNS validity gap at T+240s, got %+v err=%v", gapRecs, err)
+			}
+
+			// 1b. Shared-IP historical ranking: A@T, B@+120s, A@+180s, A@+540s (all TTL 600s);
+			// lookup at T+200s MUST still pick A (from +180s), not regress to B (+120s).
+			for _, rec := range []store.DNSObservationRecord{
+				{AgentID: "a1", NetworkID: "net-s", HostID: "srv-1", ClientIP: "192.0.2.10", SensorSource: "s1", QName: "a.example.org", RRType: "A", RCode: "NOERROR", ResolvedIP: "203.0.113.11", DNSTTLSec: 600, ObservedAt: t0, ExpiresAt: t0.Add(600 * time.Second)},
+				{AgentID: "a1", NetworkID: "net-s", HostID: "srv-1", ClientIP: "192.0.2.10", SensorSource: "s1", QName: "b.example.org", RRType: "A", RCode: "NOERROR", ResolvedIP: "203.0.113.11", DNSTTLSec: 600, ObservedAt: t0.Add(120 * time.Second), ExpiresAt: t0.Add(720 * time.Second)},
+				{AgentID: "a1", NetworkID: "net-s", HostID: "srv-1", ClientIP: "192.0.2.10", SensorSource: "s1", QName: "a.example.org", RRType: "A", RCode: "NOERROR", ResolvedIP: "203.0.113.11", DNSTTLSec: 600, ObservedAt: t0.Add(180 * time.Second), ExpiresAt: t0.Add(780 * time.Second)},
+				{AgentID: "a1", NetworkID: "net-s", HostID: "srv-1", ClientIP: "192.0.2.10", SensorSource: "s1", QName: "a.example.org", RRType: "A", RCode: "NOERROR", ResolvedIP: "203.0.113.11", DNSTTLSec: 600, ObservedAt: t0.Add(540 * time.Second), ExpiresAt: t0.Add(1140 * time.Second)},
+			} {
+				if err := st.InsertDNSObservation(ctx, rec); err != nil {
+					t.Fatalf("InsertDNSObservation rank: %v", err)
+				}
+			}
+			rankRecs, err := st.LookupRecentDNS(ctx, "net-s", "srv-1", "203.0.113.11", t0.Add(200*time.Second), 2*time.Hour)
+			if err != nil || len(rankRecs) == 0 || rankRecs[0].QName != "a.example.org" {
+				t.Fatalf("expected a.example.org ranked first at T+200s, got %+v err=%v", rankRecs, err)
+			}
+
+			// 1c. Sub-day DNSHours retention: 8h-old DNS row is pruned when DNSHours=6 while recent rows survive.
+			if err := st.InsertDNSObservation(ctx, store.DNSObservationRecord{
+				AgentID: "a1", NetworkID: "net-s", HostID: "srv-1", ClientIP: "192.0.2.10", SensorSource: "s1",
+				QName: "old8h.example.org", RRType: "A", RCode: "NOERROR", ResolvedIP: "203.0.113.99",
+				DNSTTLSec: 60, ObservedAt: now.Add(-8 * time.Hour), ExpiresAt: now.Add(-8*time.Hour + time.Minute),
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			// 2. Policy idempotency_ledger MUST survive retention pruning (replay & conflict preserved).
+			signer, err := policy.GenerateSigner()
+			if err != nil {
+				t.Fatal(err)
+			}
+			policyCfg := config.PolicyConfig{}.WithDefaults()
+			polSvc := policy.NewService(st, signer, policyCfg)
+			curClock := now
+			polSvc.SetClock(func() time.Time { return curClock })
+			admin := &authz.Principal{
+				TokenID:      "tok-admin",
+				Name:         "admin",
+				NetworkIDs:   map[string]struct{}{"net-s": {}},
+				Capabilities: map[authz.Capability]struct{}{authz.CapRead: {}, authz.CapGrantTemp: {}, authz.CapPolicyAdmin: {}},
+			}
+			grantReq := policy.Request{
+				Operation:      policy.OpGrantTemp,
+				NetworkID:      "net-s",
+				IdempotencyKey: "retain-idem-1",
+				Reason:         "retention regression",
+				Rule: &policy.RuleSpec{
+					ScopeType: "host", ScopeID: "srv-1", Action: "allow",
+					MatchType: "exact_domain", Pattern: "temp.example.org", L4Proto: "tcp", DstPort: 443, TTLSec: 600,
+				},
+			}
+			res1, err := polSvc.Apply(ctx, admin, grantReq)
+			if err != nil || res1.Replayed || res1.Revision != 1 {
+				t.Fatalf("first temp grant failed: %+v err=%v", res1, err)
+			}
+
+			// 3. Seed old/fresh telemetry, active vs closed flows, alerts, nonces, and ingest batches.
+			oldTime := now.AddDate(0, 0, -45)
+			midAge := now.AddDate(0, 0, -20)
+			for _, fl := range []store.FlowSummaryRecord{
+				// Closed 20d old (> flowDays=14): must be pruned.
+				{AgentID: "a1", SensorInstanceID: "s1", SensorRunID: "r1", SensorFlowID: "old-closed", NetworkID: "net-s", HostID: "srv-1", SrcIP: "192.0.2.10", DstIP: "203.0.113.99", L4Proto: "tcp", DstPort: 443, StartedAt: midAge, EndedAt: midAge, State: "closed"},
+				// Active 20d old (< staleActive=30d): must SURVIVE.
+				{AgentID: "a1", SensorInstanceID: "s1", SensorRunID: "r1", SensorFlowID: "mid-active", NetworkID: "net-s", HostID: "srv-1", SrcIP: "192.0.2.10", DstIP: "203.0.113.98", L4Proto: "tcp", DstPort: 443, StartedAt: midAge, EndedAt: midAge, State: "active"},
+				// Abandoned active 45d old (> staleActive=30d): must be pruned.
+				{AgentID: "a1", SensorInstanceID: "s1", SensorRunID: "r1", SensorFlowID: "abandoned-active", NetworkID: "net-s", HostID: "srv-1", SrcIP: "192.0.2.10", DstIP: "203.0.113.97", L4Proto: "tcp", DstPort: 443, StartedAt: oldTime, EndedAt: oldTime, State: "active"},
+				// Fresh closed flow: must SURVIVE.
+				{AgentID: "a1", SensorInstanceID: "s1", SensorRunID: "r1", SensorFlowID: "fresh-flow", NetworkID: "net-s", HostID: "srv-1", SrcIP: "192.0.2.10", DstIP: "203.0.113.10", L4Proto: "tcp", DstPort: 443, StartedAt: t0, EndedAt: t0, State: "closed"},
+			} {
+				if _, err := st.UpsertFlowSummary(ctx, fl); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := st.InsertExternalSignal(ctx, store.ExternalSignalRecord{
+				AgentID: "a1", SensorInstanceID: "s1", SensorRunID: "r1", SourceEventID: "old-sig",
+				NetworkID: "net-s", HostID: "srv-1", Source: "suricata", SignalType: "ids_alert",
+				Indicator: "203.0.113.99", Severity: "high", SignatureOrScenario: "OLD", ObservedAt: oldTime,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := st.EnqueueAlert(ctx, store.AlertOutboxRecord{
+				NetworkID: "net-s", ReviewItemID: "rev-pending", DedupKey: "dk-pending",
+				Severity: "high", Title: "Pending", Body: "keep", NextAttempt: now, CreatedAt: oldTime,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := st.WithPolicyTx(ctx, func(tx store.PolicyTx) error {
+				return tx.ConsumeNonce(ctx, "old-nonce", "admin", "net-s", oldTime.Add(5*time.Minute), oldTime)
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			// Commit ingest batches 1 & 2 on ep-wm, plus 25 blocked epochs (seq=1 in_progress,
+			// seq=2 committed) sorting BEFORE ep-wm to verify blocked epochs never starve eligible cleanup.
+			for i := 0; i < 25; i++ {
+				ep := fmt.Sprintf("ep-blk-%02d", i)
+				if _, err := st.BeginIngestBatch(ctx, "a1", ep, 1, "blk-1", 1); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := st.BeginIngestBatch(ctx, "a1", ep, 2, "blk-2", 1); err != nil {
+					t.Fatal(err)
+				}
+				if err := st.CommitIngestBatch(ctx, "a1", ep, 2); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, seq := range []int64{1, 2} {
+				dup, err := st.BeginIngestBatch(ctx, "a1", "ep-wm", seq, fmt.Sprintf("hash-%d", seq), 1)
+				if err != nil || dup {
+					t.Fatalf("BeginIngestBatch seq=%d: dup=%v err=%v", seq, dup, err)
+				}
+				if err := st.CommitIngestBatch(ctx, "a1", "ep-wm", seq); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			// Prune at `now` with DNSHours=6 (prunes 8h-old DNS row, closed/abandoned flows, signals, nonces).
+			stats, err := st.PruneRetention(ctx, config.RetentionConfig{
+				DNSHours:            6,
+				FlowDays:            14,
+				ExternalSignalsDays: 30,
+				ResolvedReviewsDays: 90,
+			}, time.Hour, now)
+			if err != nil {
+				t.Fatalf("PruneRetention: %v", err)
+			}
+			if stats.DNSDeleted != 1 || stats.FlowsDeleted != 2 || stats.ExternalSignalsDeleted != 1 || stats.NoncesDeleted != 1 {
+				t.Fatalf("unexpected retention stats: %+v", stats)
+			}
+			flows, err := st.ListFlowTimeline(ctx, store.FlowTimelineQuery{NetworkIDs: []string{"net-s"}, HostID: "srv-1", Limit: 10})
+			if err != nil || len(flows) != 2 {
+				t.Fatalf("expected fresh-flow + mid-active to survive prune, got %+v err=%v", flows, err)
+			}
+			pendingAlerts, err := st.ClaimPendingAlerts(ctx, 10, now.Add(time.Minute), time.Minute)
+			if err != nil || len(pendingAlerts) != 1 || pendingAlerts[0].DedupKey != "dk-pending" {
+				t.Fatalf("expected pending alert preserved, got %+v err=%v", pendingAlerts, err)
+			}
+
+			// Advance clock 40 days, run PruneRetention, then verify:
+			// (a) Policy idempotency key STILL replays without issuing revision 2 AND rejects changed digest!
+			// (b) ep-wm batches 1 & 2 are pruned; ep-blocked seq=2 is NOT pruned (blocked by seq=1 in_progress)!
+			// (c) Pruned batch_seq=2 rejects BOTH same-digest and changed-digest replays with ErrBatchPruned!
+			// (d) Delayed first delivery of batch_seq=3 STILL succeeds!
+			futureNow := time.Now().UTC().AddDate(0, 0, 40)
+			curClock = futureNow
+			statsFuture, err := st.PruneRetention(ctx, config.RetentionConfig{
+				DNSDays:             7,
+				FlowDays:            14,
+				ExternalSignalsDays: 30,
+				ResolvedReviewsDays: 90,
+			}, time.Hour, futureNow)
+			if err != nil {
+				t.Fatalf("future PruneRetention: %v", err)
+			}
+			if statsFuture.IngestBatchesDeleted != 2 {
+				t.Fatalf("expected exactly 2 old committed ingest batches pruned (ep-blocked skipped), got %+v", statsFuture)
+			}
+
+			// (a) Policy retry after pruning must replay revision 1, not issue revision 2.
+			resReplay, err := polSvc.Apply(ctx, admin, grantReq)
+			if err != nil || !resReplay.Replayed || resReplay.Revision != 1 {
+				t.Fatalf("expected durable idempotency replay after prune, got %+v err=%v", resReplay, err)
+			}
+			changedReq := grantReq
+			changedRule := *grantReq.Rule
+			changedRule.Pattern = "other.example.org"
+			changedReq.Rule = &changedRule
+			if _, err := polSvc.Apply(ctx, admin, changedReq); !errors.Is(err, store.ErrIdempotencyConflict) {
+				t.Fatalf("expected ErrIdempotencyConflict for changed digest after prune, got %v", err)
+			}
+
+			// (b) ep-blk-00 seq=2 must still report duplicate=true (not pruned past in_progress seq=1).
+			dupBlk, err := st.BeginIngestBatch(ctx, "a1", "ep-blk-00", 2, "blk-2", 1)
+			if err != nil || !dupBlk {
+				t.Fatalf("expected ep-blk-00 seq=2 preserved as duplicate=true, dup=%v err=%v", dupBlk, err)
+			}
+
+			// (c) Pruned batch_seq=2 must reject same and changed digests with ErrBatchPruned.
+			if _, err := st.BeginIngestBatch(ctx, "a1", "ep-wm", 2, "hash-2", 1); !errors.Is(err, store.ErrBatchPruned) {
+				t.Fatalf("expected ErrBatchPruned on same-digest replay of pruned batch, got %v", err)
+			}
+			if _, err := st.BeginIngestBatch(ctx, "a1", "ep-wm", 2, "tampered-hash", 1); !errors.Is(err, store.ErrBatchPruned) {
+				t.Fatalf("expected ErrBatchPruned on changed-digest replay of pruned batch, got %v", err)
+			}
+			// (d) Delayed first delivery of batch_seq=3 (> watermark 2) must succeed.
+			dup3, err := st.BeginIngestBatch(ctx, "a1", "ep-wm", 3, "hash-3", 1)
+			if err != nil || dup3 {
+				t.Fatalf("expected delayed first delivery of batch_seq=3 to succeed, dup=%v err=%v", dup3, err)
 			}
 		})
 	}

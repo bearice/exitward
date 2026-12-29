@@ -520,6 +520,17 @@ func (s *Store) ResolveHostAt(ctx context.Context, networkID, ip string, at time
 func (s *Store) BeginIngestBatch(ctx context.Context, agentID, bootEpoch string, batchSeq int64, payloadSHA256 string, recordCount int) (bool, error) {
 	var dup bool
 	err := s.withWriteTx(ctx, func(tx *sql.Tx) error {
+		var prunedThrough int64
+		wmErr := tx.QueryRowContext(ctx, `
+			SELECT pruned_through_seq FROM ingest_batch_watermarks
+			WHERE agent_id = ? AND boot_epoch = ?`,
+			agentID, bootEpoch).Scan(&prunedThrough)
+		if wmErr == nil && batchSeq <= prunedThrough {
+			return store.ErrBatchPruned
+		}
+		if wmErr != nil && !errors.Is(wmErr, sql.ErrNoRows) {
+			return wmErr
+		}
 		var existingHash, status string
 		err := tx.QueryRowContext(ctx, `
 			SELECT payload_sha256, status FROM ingest_batches
@@ -598,7 +609,7 @@ func (s *Store) LookupRecentDNS(ctx context.Context, networkID, hostID, resolved
 		WHERE network_id = ? AND host_id = ? AND resolved_ip = ?
 		  AND observed_at >= ? AND observed_at <= ?
 		  AND expires_at >= ?
-		ORDER BY observed_at DESC
+		ORDER BY observed_at DESC, id DESC
 		LIMIT 10`, networkID, hostID, resolvedIP, since, until, expiryGrace)
 	if err != nil {
 		return nil, err
@@ -1347,10 +1358,237 @@ func (s *Store) MarkAlertResult(ctx context.Context, id string, sent bool, errMs
 			return err
 		}
 		_, err := tx.ExecContext(ctx, `
-			UPDATE alert_outbox SET status = 'failed', attempts = attempts + 1, last_error = ?
-			WHERE id = ? AND status = 'pending'`, errMsg, id)
+			UPDATE alert_outbox SET status = 'failed', attempts = attempts + 1, last_error = ?, next_attempt = ?
+			WHERE id = ? AND status = 'pending'`, errMsg, store.FormatTime(now), id)
 		return err
 	})
+}
+
+func (s *Store) PruneRetention(ctx context.Context, cfg config.RetentionConfig, alertDedupWindow time.Duration, now time.Time) (store.RetentionStats, error) {
+	var stats store.RetentionStats
+	nowUTC := now.UTC()
+	var dnsCutoff time.Time
+	if cfg.DNSHours > 0 {
+		dnsCutoff = nowUTC.Add(-time.Duration(cfg.DNSHours) * time.Hour)
+	} else {
+		dnsDays := cfg.DNSDays
+		if dnsDays <= 0 {
+			dnsDays = 7
+		}
+		dnsCutoff = nowUTC.AddDate(0, 0, -dnsDays)
+	}
+	flowDays := cfg.FlowDays
+	if flowDays <= 0 {
+		flowDays = 14
+	}
+	staleActiveFlowDays := max(flowDays*2, 30)
+	sigDays := cfg.ExternalSignalsDays
+	if sigDays <= 0 {
+		sigDays = 30
+	}
+	revDays := cfg.ResolvedReviewsDays
+	if revDays <= 0 {
+		revDays = 90
+	}
+	batchDays := max(flowDays, 30)
+	alertRetention := 30 * 24 * time.Hour
+	if alertDedupWindow > 0 && 2*alertDedupWindow > alertRetention {
+		alertRetention = 2 * alertDedupWindow
+	}
+
+	const (
+		chunkSize      = 5000
+		batchChunkSize = 2000
+		maxChunks      = 20
+	)
+	delChunked := func(table, where string, args ...any) (int64, error) {
+		var total int64
+		q := fmt.Sprintf(`DELETE FROM %s WHERE rowid IN (SELECT rowid FROM %s WHERE %s LIMIT %d)`, table, table, where, chunkSize)
+		for chunk := 0; chunk < maxChunks; chunk++ {
+			if err := ctx.Err(); err != nil {
+				return total, err
+			}
+			var n int64
+			err := s.withWriteTx(ctx, func(tx *sql.Tx) error {
+				res, err := tx.ExecContext(ctx, q, args...)
+				if err != nil {
+					return err
+				}
+				n, _ = res.RowsAffected()
+				return nil
+			})
+			if err != nil {
+				return total, err
+			}
+			total += n
+			if n < chunkSize {
+				return total, nil
+			}
+		}
+		return total, nil
+	}
+
+	var err error
+	if stats.DNSDeleted, err = delChunked("dns_observations", `observed_at < ?`, store.FormatTime(dnsCutoff)); err != nil {
+		return stats, err
+	}
+	closedFlows, err := delChunked("flow_summaries", `state = 'closed' AND ended_at < ?`, store.FormatTime(nowUTC.AddDate(0, 0, -flowDays)))
+	if err != nil {
+		return stats, err
+	}
+	staleActiveFlows, err := delChunked("flow_summaries", `state = 'active' AND ended_at < ?`, store.FormatTime(nowUTC.AddDate(0, 0, -staleActiveFlowDays)))
+	if err != nil {
+		return stats, err
+	}
+	stats.FlowsDeleted = closedFlows + staleActiveFlows
+	if stats.ExternalSignalsDeleted, err = delChunked("external_signals", `observed_at < ?`, store.FormatTime(nowUTC.AddDate(0, 0, -sigDays))); err != nil {
+		return stats, err
+	}
+	if stats.ResolvedReviewsDeleted, err = delChunked("review_items", `status IN ('approved','denied','suppressed') AND resolved_at IS NOT NULL AND resolved_at < ?`, store.FormatTime(nowUTC.AddDate(0, 0, -revDays))); err != nil {
+		return stats, err
+	}
+
+	// Prune old committed ingest_batches per (agent_id, boot_epoch) using an indexed
+	// primary-key prefix scan (ORDER BY batch_seq ASC LIMIT batchChunkSize). Stopping
+	// at the first non-committed or recent row guarantees bounded O(K) lock duration
+	// and never advances the watermark past an active or recent sequence. Any never-seen
+	// gaps below the committed prefix are rejected by the watermark by design.
+	batchCutoff := store.FormatTime(nowUTC.AddDate(0, 0, -batchDays))
+	nowStr := store.FormatTime(nowUTC)
+	type epochKey struct {
+		agentID   string
+		bootEpoch string
+	}
+	// Select only epochs whose earliest extant sequence (MIN(batch_seq)) is actually
+	// eligible for pruning so blocked epochs never starve unrelated epochs.
+	var epochs []epochKey
+	epRows, err := s.reader.QueryContext(ctx, `
+		SELECT b.agent_id, b.boot_epoch
+		FROM ingest_batches b
+		JOIN (
+			SELECT agent_id, boot_epoch, MIN(batch_seq) AS min_seq
+			FROM ingest_batches
+			GROUP BY agent_id, boot_epoch
+		) first_row
+		  ON b.agent_id = first_row.agent_id
+		 AND b.boot_epoch = first_row.boot_epoch
+		 AND b.batch_seq = first_row.min_seq
+		WHERE b.status = 'committed' AND b.received_at < ?
+		ORDER BY b.agent_id ASC, b.boot_epoch ASC
+		LIMIT 64`, batchCutoff)
+	if err != nil {
+		return stats, err
+	}
+	for epRows.Next() {
+		var ek epochKey
+		if err := epRows.Scan(&ek.agentID, &ek.bootEpoch); err != nil {
+			epRows.Close()
+			return stats, err
+		}
+		epochs = append(epochs, ek)
+	}
+	if err := epRows.Err(); err != nil {
+		epRows.Close()
+		return stats, err
+	}
+	epRows.Close()
+
+	chunksUsed := 0
+	for _, ek := range epochs {
+		for chunksUsed < maxChunks {
+			if err := ctx.Err(); err != nil {
+				return stats, err
+			}
+			var deleted int64
+			var scannedFullSafe bool
+			err := s.withWriteTx(ctx, func(tx *sql.Tx) error {
+				rows, err := tx.QueryContext(ctx, `
+					SELECT batch_seq, status, received_at
+					FROM ingest_batches
+					WHERE agent_id = ? AND boot_epoch = ?
+					ORDER BY batch_seq ASC
+					LIMIT ?`, ek.agentID, ek.bootEpoch, batchChunkSize)
+				if err != nil {
+					return err
+				}
+				var lastSafeSeq int64
+				var safeCount int
+				for rows.Next() {
+					var seq int64
+					var status, recvAt string
+					if err := rows.Scan(&seq, &status, &recvAt); err != nil {
+						rows.Close()
+						return err
+					}
+					if status != "committed" || recvAt >= batchCutoff {
+						break
+					}
+					lastSafeSeq = seq
+					safeCount++
+				}
+				if err := rows.Err(); err != nil {
+					rows.Close()
+					return err
+				}
+				rows.Close()
+				if safeCount == 0 {
+					return nil
+				}
+				if _, err := tx.ExecContext(ctx, `
+					INSERT INTO ingest_batch_watermarks (agent_id, boot_epoch, pruned_through_seq, updated_at)
+					VALUES (?, ?, ?, ?)
+					ON CONFLICT (agent_id, boot_epoch) DO UPDATE SET
+						pruned_through_seq = CASE WHEN excluded.pruned_through_seq > ingest_batch_watermarks.pruned_through_seq THEN excluded.pruned_through_seq ELSE ingest_batch_watermarks.pruned_through_seq END,
+						updated_at = excluded.updated_at`,
+					ek.agentID, ek.bootEpoch, lastSafeSeq, nowStr); err != nil {
+					return err
+				}
+				res, err := tx.ExecContext(ctx, `
+					DELETE FROM ingest_batches
+					WHERE agent_id = ? AND boot_epoch = ? AND batch_seq <= ?`,
+					ek.agentID, ek.bootEpoch, lastSafeSeq)
+				if err != nil {
+					return err
+				}
+				deleted, _ = res.RowsAffected()
+				scannedFullSafe = safeCount == batchChunkSize
+				return nil
+			})
+			if err != nil {
+				return stats, err
+			}
+			chunksUsed++
+			stats.IngestBatchesDeleted += deleted
+			if !scannedFullSafe {
+				break
+			}
+		}
+		if chunksUsed >= maxChunks {
+			break
+		}
+	}
+
+	alertCutoff := store.FormatTime(nowUTC.Add(-alertRetention))
+	sentDeleted, err := delChunked("alert_outbox", `status = 'sent' AND sent_at IS NOT NULL AND sent_at < ?`, alertCutoff)
+	if err != nil {
+		return stats, err
+	}
+	failedDeleted, err := delChunked("alert_outbox", `status = 'failed' AND next_attempt < ?`, alertCutoff)
+	if err != nil {
+		return stats, err
+	}
+	stats.AlertsDeleted = sentDeleted + failedDeleted
+	if stats.NoncesDeleted, err = delChunked("confirmation_nonces", `expires_at < ?`, store.FormatTime(nowUTC.Add(-24*time.Hour))); err != nil {
+		return stats, err
+	}
+	// Note: idempotency_ledger is intentionally NOT pruned so policy write
+	// replay and digest-mismatch guarantees remain durable across time.
+	if stats.TotalDeleted() > 0 && s.writer != nil {
+		// PASSIVE checkpoints frames without blocking readers or writers.
+		_, _ = s.writer.ExecContext(ctx, `PRAGMA wal_checkpoint(PASSIVE)`)
+		_, _ = s.writer.ExecContext(ctx, `PRAGMA optimize`)
+	}
+	return stats, nil
 }
 
 func inClause(vals []string) (string, []any) {

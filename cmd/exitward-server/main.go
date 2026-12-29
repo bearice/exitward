@@ -177,6 +177,55 @@ func main() {
 		}
 	}()
 
+	// Retention pruner: enforces database.retention.* limits and cleans
+	// old committed ingest batches (with durable replay watermarks), old alerts,
+	// and expired nonces without touching policy idempotency_ledger.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		dedupWindow := time.Duration(cfg.Notifications.DedupWindowSec) * time.Second
+		runPrune := func() bool {
+			pruneCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+			defer cancel()
+			stats, err := st.PruneRetention(pruneCtx, cfg.Database.Retention, dedupWindow, time.Now().UTC())
+			if err != nil {
+				if !errors.Is(err, context.Canceled) {
+					logger.Warn("database retention prune failed", "err", err)
+				}
+				return false
+			}
+			if stats.TotalDeleted() > 0 {
+				logger.Info("database retention prune completed",
+					"dns", stats.DNSDeleted,
+					"flows", stats.FlowsDeleted,
+					"signals", stats.ExternalSignalsDeleted,
+					"reviews", stats.ResolvedReviewsDeleted,
+					"batches", stats.IngestBatchesDeleted,
+					"alerts", stats.AlertsDeleted,
+					"nonces", stats.NoncesDeleted,
+				)
+			}
+			// Signal caller to schedule a bounded catch-up pass if any table hit its per-run cap.
+			return stats.DNSDeleted >= 100000 || stats.FlowsDeleted >= 100000 || stats.IngestBatchesDeleted >= 40000
+		}
+
+		nextDelay := 1 * time.Minute
+		for {
+			timer := time.NewTimer(nextDelay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+				if runPrune() {
+					nextDelay = 30 * time.Second
+				} else {
+					nextDelay = 1 * time.Hour
+				}
+			}
+		}
+	}()
+
 	// Recommendation-only LLM triage worker (auto_approve/auto_deny unreachable).
 	if cfg.LLM.Enabled {
 		client := triage.NewClient(cfg.LLM)

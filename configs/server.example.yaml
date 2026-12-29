@@ -12,6 +12,7 @@ database:
   sqlite_sync_mode: "FULL" # "FULL" (crash-durable) or "NORMAL"
   max_open_conns: 16
   retention:
+    # dns_hours: 6 # optional sub-day DNS retention (overrides dns_days when > 0; correlation looks back 2h)
     dns_days: 7
     flow_days: 14
     external_signals_days: 30

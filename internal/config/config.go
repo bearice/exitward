@@ -197,6 +197,7 @@ type DatabaseConfig struct {
 }
 
 type RetentionConfig struct {
+	DNSHours            int `yaml:"dns_hours"` // optional sub-day DNS retention; overrides dns_days when > 0
 	DNSDays             int `yaml:"dns_days"`
 	FlowDays            int `yaml:"flow_days"`
 	ExternalSignalsDays int `yaml:"external_signals_days"`

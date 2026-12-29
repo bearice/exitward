@@ -120,7 +120,7 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 	resp, err := s.correlator.ProcessBatch(r.Context(), agent, &batch)
 	if err != nil {
 		switch {
-		case errors.Is(err, store.ErrPayloadMismatch):
+		case errors.Is(err, store.ErrPayloadMismatch), errors.Is(err, store.ErrBatchPruned):
 			writeError(w, http.StatusConflict, err.Error())
 		case errors.Is(err, store.ErrBatchInProgress):
 			writeError(w, http.StatusServiceUnavailable, err.Error())

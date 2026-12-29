@@ -4,6 +4,8 @@ import (
 	"context"
 	"embed"
 	"time"
+
+	"github.com/bearice/exitward/internal/config"
 )
 
 //go:embed migrations/sqlite/*.sql migrations/postgres/*.sql
@@ -63,6 +65,8 @@ type Store interface {
 	EnqueueAlert(ctx context.Context, a AlertOutboxRecord) (enqueued bool, err error)
 	ClaimPendingAlerts(ctx context.Context, limit int, now time.Time, lease time.Duration) ([]AlertOutboxRecord, error)
 	MarkAlertResult(ctx context.Context, id string, sent bool, errMsg string, nextRetry *time.Time) error
+
+	PruneRetention(ctx context.Context, cfg config.RetentionConfig, alertDedupWindow time.Duration, now time.Time) (RetentionStats, error)
 
 	// ---- Phase 2 ----
 

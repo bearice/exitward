@@ -22,8 +22,9 @@ func TestFollowerHandlesPartialLinesRotationAndCopytruncate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer f.Close()
 
-	evs, cur1, err := f.ReadBatch(10, 1<<20)
+	evs, cur1, _, err := f.ReadBatch(10, 1<<20)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -50,7 +51,7 @@ func TestFollowerHandlesPartialLinesRotationAndCopytruncate(t *testing.T) {
 	_, _ = fh.WriteString(rest)
 	_ = fh.Close()
 
-	evs, cur2, err := f.ReadBatch(10, 1<<20)
+	evs, cur2, _, err := f.ReadBatch(10, 1<<20)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -64,7 +65,7 @@ func TestFollowerHandlesPartialLinesRotationAndCopytruncate(t *testing.T) {
 	if err := os.WriteFile(evePath, []byte(line3), 0o640); err != nil {
 		t.Fatal(err)
 	}
-	evs, cur3, err := f.ReadBatch(10, 1<<20)
+	evs, cur3, _, err := f.ReadBatch(10, 1<<20)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -73,20 +74,66 @@ func TestFollowerHandlesPartialLinesRotationAndCopytruncate(t *testing.T) {
 	}
 	f.CommitCursor(cur3)
 
-	// Simulate rename rotation + Suricata 8 DNS v3 detailed response (type="response") with queries[].rrname.
+	// Simulate copytruncate + regrowth BEYOND saved offset (prefix fingerprint must detect it!).
+	regrown1 := `{"timestamp":"2026-12-28T10:00:06.000000+0000","flow_id":43,"event_type":"tls","src_ip":"192.0.2.10","src_port":51236,"dest_ip":"198.51.100.74","dest_port":443,"proto":"TCP","tls":{"sni":"regrown1.example.org"}}` + "\n"
+	regrown2 := `{"timestamp":"2026-12-28T10:00:07.000000+0000","flow_id":44,"event_type":"tls","src_ip":"192.0.2.10","src_port":51237,"dest_ip":"198.51.100.75","dest_port":443,"proto":"TCP","tls":{"sni":"regrown2.example.org"}}` + "\n"
+	if err := os.WriteFile(evePath, []byte(regrown1+regrown2), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	evs, cur3b, _, err := f.ReadBatch(10, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(evs) != 2 || evs[0].L7.SNI != "regrown1.example.org" || evs[1].L7.SNI != "regrown2.example.org" {
+		t.Fatalf("expected rapid copytruncate+regrowth recovery of 2 events, got %+v", evs)
+	}
+	f.CommitCursor(cur3b)
+
+	// Simulate unread tail appended to old inode BEFORE rename rotation + new file created.
+	tail1 := `{"timestamp":"2026-12-28T10:00:08.000000+0000","flow_id":45,"event_type":"tls","src_ip":"192.0.2.10","src_port":51238,"dest_ip":"198.51.100.76","dest_port":443,"proto":"TCP","tls":{"sni":"old-tail.example.org"}}` + "\n"
+	fhTail, err := os.OpenFile(evePath, os.O_APPEND|os.O_WRONLY, 0o640)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = fhTail.WriteString(tail1)
+	_ = fhTail.Close()
+
 	_ = os.Rename(evePath, evePath+".1")
 	line4 := `{"timestamp":"2026-12-28T10:00:09.000000+0000","flow_id":99,"event_type":"dns","src_ip":"192.0.2.1","src_port":53,"dest_ip":"192.0.2.10","dest_port":54321,"proto":"UDP","dns":{"version":3,"type":"response","rcode":"NOERROR","queries":[{"rrname":"v3.example.org","rrtype":"A"}],"answers":[{"rrname":"v3.example.org","rrtype":"A","ttl":120,"rdata":"198.51.100.88"}]}}` + "\n"
 	line5 := `{"timestamp":"2026-12-28T10:00:10.000000+0000","flow_id":100,"event_type":"dns","src_ip":"192.0.2.1","src_port":53,"dest_ip":"192.0.2.10","dest_port":54322,"proto":"UDP","dns":{"version":2,"type":"answer","rrname":"v2.example.org","rrtype":"A","rcode":"NOERROR","answers":[{"rrname":"v2.example.org","rrtype":"A","ttl":60,"rdata":"198.51.100.89"}]}}` + "\n"
 	if err := os.WriteFile(evePath, []byte(line4+line5), 0o640); err != nil {
 		t.Fatal(err)
 	}
-	evs, cur4, err := f.ReadBatch(10, 1<<20)
+
+	// First ReadBatch must drain unread tail from old FD and report hasMore=true!
+	evsTail, curTail, hasMoreTail, err := f.ReadBatch(10, 1<<20)
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.CommitCursor(cur4)
-	if len(evs) != 2 || evs[0].Kind != protocol.EventKindDNSObservation || evs[0].DNS.QName != "v3.example.org" || evs[0].DNS.ClientIP != "192.0.2.10" || len(evs[0].DNS.Answers) != 1 || evs[1].DNS.QName != "v2.example.org" {
-		t.Fatalf("expected Suricata DNS v3 (response) and v2 (answer) parse, got %+v", evs)
+	if len(evsTail) != 1 || evsTail[0].L7.SNI != "old-tail.example.org" || !hasMoreTail {
+		t.Fatalf("expected old-tail drained before rotation switch with hasMore=true, got %+v hasMore=%v", evsTail, hasMoreTail)
+	}
+	// Simulate failed append (do NOT commit yet): retry must re-read old-tail cleanly!
+	evsRetry, curRetry, _, err := f.ReadBatch(10, 1<<20)
+	if err != nil || len(evsRetry) != 1 || evsRetry[0].L7.SNI != "old-tail.example.org" || curRetry != curTail {
+		t.Fatalf("expected uncommitted retry to re-read old-tail, got %+v err=%v", evsRetry, err)
+	}
+	f.CommitCursor(curTail)
+
+	// Next ReadBatch switches to new inode and reads line4 + line5 (and tests byte-limit hasMore).
+	evsSmall, curSmall, hasMoreSmall, err := f.ReadBatch(10, 200)
+	if err != nil || len(evsSmall) != 1 || !hasMoreSmall {
+		t.Fatalf("expected byte-limited batch to return 1 event with hasMore=true, got %d hasMore=%v err=%v", len(evsSmall), hasMoreSmall, err)
+	}
+	f.CommitCursor(curSmall)
+
+	evsRest, curRest, hasMoreRest, err := f.ReadBatch(10, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.CommitCursor(curRest)
+	if hasMoreRest || len(evsRest) != 1 || evsSmall[0].Kind != protocol.EventKindDNSObservation || evsSmall[0].DNS.QName != "v3.example.org" || evsSmall[0].DNS.ClientIP != "192.0.2.10" || len(evsSmall[0].DNS.Answers) != 1 || evsRest[0].DNS.QName != "v2.example.org" {
+		t.Fatalf("expected Suricata DNS v3 (response) and v2 (answer) parse, got small=%+v rest=%+v hasMore=%v", evsSmall, evsRest, hasMoreRest)
 	}
 }
 
@@ -102,10 +149,11 @@ func TestFollowerStartAtEndAndAlertEgressFiltering(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer f.Close()
 	f.SetStartAtEnd(true)
 
 	// First read must skip oldLine and seek to EOF.
-	evs, cur, err := f.ReadBatch(10, 1<<20)
+	evs, cur, _, err := f.ReadBatch(10, 1<<20)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -125,7 +173,7 @@ func TestFollowerStartAtEndAndAlertEgressFiltering(t *testing.T) {
 	_, _ = fh.WriteString(eastWestAlert + mcastAlert + extAlert)
 	_ = fh.Close()
 
-	evs, cur2, err := f.ReadBatch(10, 1<<20)
+	evs, cur2, _, err := f.ReadBatch(10, 1<<20)
 	if err != nil {
 		t.Fatal(err)
 	}

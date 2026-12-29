@@ -360,11 +360,34 @@ func (s *Store) BeginIngestBatch(ctx context.Context, agentID, bootEpoch string,
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	now := time.Now().UTC()
+	// Ensure the per-epoch watermark row exists and lock it with FOR UPDATE so
+	// concurrent PruneRetention cannot delete & advance pruned_through_seq while
+	// a READ COMMITTED claim is in flight.
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO ingest_batch_watermarks (agent_id, boot_epoch, pruned_through_seq, updated_at)
+		VALUES ($1, $2, 0, $3)
+		ON CONFLICT (agent_id, boot_epoch) DO NOTHING`,
+		agentID, bootEpoch, now); err != nil {
+		return false, err
+	}
+	var prunedThrough int64
+	if err := tx.QueryRow(ctx, `
+		SELECT pruned_through_seq FROM ingest_batch_watermarks
+		WHERE agent_id = $1 AND boot_epoch = $2
+		FOR UPDATE`,
+		agentID, bootEpoch).Scan(&prunedThrough); err != nil {
+		return false, err
+	}
+	if batchSeq <= prunedThrough {
+		return false, store.ErrBatchPruned
+	}
+
 	tag, err := tx.Exec(ctx, `
 		INSERT INTO ingest_batches (agent_id, boot_epoch, batch_seq, payload_sha256, record_count, status, received_at)
 		VALUES ($1, $2, $3, $4, $5, 'in_progress', $6)
 		ON CONFLICT (agent_id, boot_epoch, batch_seq) DO NOTHING`,
-		agentID, bootEpoch, batchSeq, payloadSHA256, recordCount, time.Now().UTC())
+		agentID, bootEpoch, batchSeq, payloadSHA256, recordCount, now)
 	if err != nil {
 		return false, err
 	}
@@ -427,7 +450,7 @@ func (s *Store) LookupRecentDNS(ctx context.Context, networkID, hostID, resolved
 		WHERE network_id = $1 AND host_id = $2 AND resolved_ip = $3
 		  AND observed_at >= $4 AND observed_at <= $5
 		  AND expires_at >= $6
-		ORDER BY observed_at DESC
+		ORDER BY observed_at DESC, id DESC
 		LIMIT 10`,
 		networkID, hostID, resolvedIP,
 		atUTC.Add(-maxLookback), atUTC.Add(5*time.Second),
@@ -1101,7 +1124,260 @@ func (s *Store) MarkAlertResult(ctx context.Context, id string, sent bool, errMs
 		return err
 	}
 	_, err := s.pool.Exec(ctx, `
-		UPDATE alert_outbox SET status = 'failed', attempts = attempts + 1, last_error = $1
-		WHERE id = $2 AND status = 'pending'`, errMsg, id)
+		UPDATE alert_outbox SET status = 'failed', attempts = attempts + 1, last_error = $1, next_attempt = $2
+		WHERE id = $3 AND status = 'pending'`, errMsg, now, id)
 	return err
+}
+
+func (s *Store) PruneRetention(ctx context.Context, cfg config.RetentionConfig, alertDedupWindow time.Duration, now time.Time) (store.RetentionStats, error) {
+	var stats store.RetentionStats
+	nowUTC := now.UTC()
+	var dnsCutoff time.Time
+	if cfg.DNSHours > 0 {
+		dnsCutoff = nowUTC.Add(-time.Duration(cfg.DNSHours) * time.Hour)
+	} else {
+		dnsDays := cfg.DNSDays
+		if dnsDays <= 0 {
+			dnsDays = 7
+		}
+		dnsCutoff = nowUTC.AddDate(0, 0, -dnsDays)
+	}
+	flowDays := cfg.FlowDays
+	if flowDays <= 0 {
+		flowDays = 14
+	}
+	staleActiveFlowDays := max(flowDays*2, 30)
+	sigDays := cfg.ExternalSignalsDays
+	if sigDays <= 0 {
+		sigDays = 30
+	}
+	revDays := cfg.ResolvedReviewsDays
+	if revDays <= 0 {
+		revDays = 90
+	}
+	batchDays := max(flowDays, 30)
+	alertRetention := 30 * 24 * time.Hour
+	if alertDedupWindow > 0 && 2*alertDedupWindow > alertRetention {
+		alertRetention = 2 * alertDedupWindow
+	}
+
+	// Coordinate across replicas with a session-level advisory lock on a dedicated conn.
+	conn, err := s.pool.Acquire(ctx)
+	if err != nil {
+		return stats, err
+	}
+	defer conn.Release()
+
+	const pruneLockID int64 = 0x6578697477617265 // "exitware"
+	var locked bool
+	if err := conn.QueryRow(ctx, `SELECT pg_try_advisory_lock($1)`, pruneLockID).Scan(&locked); err != nil {
+		return stats, err
+	}
+	if !locked {
+		return stats, nil
+	}
+	defer func() {
+		_, _ = conn.Exec(context.Background(), `SELECT pg_advisory_unlock($1)`, pruneLockID)
+	}()
+
+	const (
+		chunkSize      = 5000
+		batchChunkSize = 2000
+		maxChunks      = 20
+	)
+	delChunked := func(table, where string, arg any) (int64, error) {
+		var total int64
+		q := fmt.Sprintf(`DELETE FROM %s WHERE ctid IN (SELECT ctid FROM %s WHERE %s LIMIT %d)`, table, table, where, chunkSize)
+		for chunk := 0; chunk < maxChunks; chunk++ {
+			if err := ctx.Err(); err != nil {
+				return total, err
+			}
+			tag, err := conn.Exec(ctx, q, arg)
+			if err != nil {
+				return total, err
+			}
+			n := tag.RowsAffected()
+			total += n
+			if n < chunkSize {
+				return total, nil
+			}
+		}
+		return total, nil
+	}
+
+	if stats.DNSDeleted, err = delChunked("dns_observations", `observed_at < $1`, dnsCutoff); err != nil {
+		return stats, err
+	}
+	closedFlows, err := delChunked("flow_summaries", `state = 'closed' AND ended_at < $1`, nowUTC.AddDate(0, 0, -flowDays))
+	if err != nil {
+		return stats, err
+	}
+	staleActiveFlows, err := delChunked("flow_summaries", `state = 'active' AND ended_at < $1`, nowUTC.AddDate(0, 0, -staleActiveFlowDays))
+	if err != nil {
+		return stats, err
+	}
+	stats.FlowsDeleted = closedFlows + staleActiveFlows
+	if stats.ExternalSignalsDeleted, err = delChunked("external_signals", `observed_at < $1`, nowUTC.AddDate(0, 0, -sigDays)); err != nil {
+		return stats, err
+	}
+	if stats.ResolvedReviewsDeleted, err = delChunked("review_items", `status IN ('approved','denied','suppressed') AND resolved_at IS NOT NULL AND resolved_at < $1`, nowUTC.AddDate(0, 0, -revDays)); err != nil {
+		return stats, err
+	}
+
+	// Prune old committed ingest_batches per (agent_id, boot_epoch) in deterministic
+	// sorted order while locking the epoch's watermark row with FOR UPDATE so concurrent
+	// BeginIngestBatch claims serialize against watermark advancement and deletion.
+	// Any never-seen gaps below the committed prefix are rejected by the watermark by design.
+	batchCutoff := nowUTC.AddDate(0, 0, -batchDays)
+	type epochKey struct {
+		agentID   string
+		bootEpoch string
+	}
+	// Select only epochs whose earliest extant sequence (MIN(batch_seq)) is actually
+	// eligible for pruning so blocked epochs never starve unrelated epochs.
+	var epochs []epochKey
+	epRows, err := conn.Query(ctx, `
+		SELECT b.agent_id, b.boot_epoch
+		FROM ingest_batches b
+		JOIN (
+			SELECT agent_id, boot_epoch, MIN(batch_seq) AS min_seq
+			FROM ingest_batches
+			GROUP BY agent_id, boot_epoch
+		) first_row
+		  ON b.agent_id = first_row.agent_id
+		 AND b.boot_epoch = first_row.boot_epoch
+		 AND b.batch_seq = first_row.min_seq
+		WHERE b.status = 'committed' AND b.received_at < $1
+		ORDER BY b.agent_id ASC, b.boot_epoch ASC
+		LIMIT 64`, batchCutoff)
+	if err != nil {
+		return stats, err
+	}
+	for epRows.Next() {
+		var ek epochKey
+		if err := epRows.Scan(&ek.agentID, &ek.bootEpoch); err != nil {
+			epRows.Close()
+			return stats, err
+		}
+		epochs = append(epochs, ek)
+	}
+	if err := epRows.Err(); err != nil {
+		epRows.Close()
+		return stats, err
+	}
+	epRows.Close()
+
+	chunksUsed := 0
+	for _, ek := range epochs {
+		for chunksUsed < maxChunks {
+			if err := ctx.Err(); err != nil {
+				return stats, err
+			}
+			tx, err := conn.Begin(ctx)
+			if err != nil {
+				return stats, err
+			}
+			// Create zero watermark row if absent, then lock it before reading prefix.
+			if _, err := tx.Exec(ctx, `
+				INSERT INTO ingest_batch_watermarks (agent_id, boot_epoch, pruned_through_seq, updated_at)
+				VALUES ($1, $2, 0, $3)
+				ON CONFLICT (agent_id, boot_epoch) DO NOTHING`,
+				ek.agentID, ek.bootEpoch, nowUTC); err != nil {
+				_ = tx.Rollback(ctx)
+				return stats, err
+			}
+			var existingWM int64
+			if err := tx.QueryRow(ctx, `
+				SELECT pruned_through_seq FROM ingest_batch_watermarks
+				WHERE agent_id = $1 AND boot_epoch = $2
+				FOR UPDATE`,
+				ek.agentID, ek.bootEpoch).Scan(&existingWM); err != nil {
+				_ = tx.Rollback(ctx)
+				return stats, err
+			}
+			rows, err := tx.Query(ctx, `
+				SELECT batch_seq, status, received_at
+				FROM ingest_batches
+				WHERE agent_id = $1 AND boot_epoch = $2
+				ORDER BY batch_seq ASC
+				LIMIT $3`, ek.agentID, ek.bootEpoch, batchChunkSize)
+			if err != nil {
+				_ = tx.Rollback(ctx)
+				return stats, err
+			}
+			var lastSafeSeq int64
+			var safeCount int
+			for rows.Next() {
+				var seq int64
+				var status string
+				var recvAt time.Time
+				if err := rows.Scan(&seq, &status, &recvAt); err != nil {
+					rows.Close()
+					_ = tx.Rollback(ctx)
+					return stats, err
+				}
+				if status != "committed" || !recvAt.Before(batchCutoff) {
+					break
+				}
+				lastSafeSeq = seq
+				safeCount++
+			}
+			if err := rows.Err(); err != nil {
+				rows.Close()
+				_ = tx.Rollback(ctx)
+				return stats, err
+			}
+			rows.Close()
+
+			var deleted int64
+			if safeCount > 0 {
+				if _, err := tx.Exec(ctx, `
+					UPDATE ingest_batch_watermarks
+					SET pruned_through_seq = GREATEST(pruned_through_seq, $3),
+					    updated_at = $4
+					WHERE agent_id = $1 AND boot_epoch = $2`,
+					ek.agentID, ek.bootEpoch, lastSafeSeq, nowUTC); err != nil {
+					_ = tx.Rollback(ctx)
+					return stats, err
+				}
+				tag, err := tx.Exec(ctx, `
+					DELETE FROM ingest_batches
+					WHERE agent_id = $1 AND boot_epoch = $2 AND batch_seq <= $3`,
+					ek.agentID, ek.bootEpoch, lastSafeSeq)
+				if err != nil {
+					_ = tx.Rollback(ctx)
+					return stats, err
+				}
+				deleted = tag.RowsAffected()
+			}
+			if err := tx.Commit(ctx); err != nil {
+				return stats, err
+			}
+			chunksUsed++
+			stats.IngestBatchesDeleted += deleted
+			if safeCount < batchChunkSize {
+				break
+			}
+		}
+		if chunksUsed >= maxChunks {
+			break
+		}
+	}
+
+	alertCutoff := nowUTC.Add(-alertRetention)
+	sentDeleted, err := delChunked("alert_outbox", `status = 'sent' AND sent_at IS NOT NULL AND sent_at < $1`, alertCutoff)
+	if err != nil {
+		return stats, err
+	}
+	failedDeleted, err := delChunked("alert_outbox", `status = 'failed' AND next_attempt < $1`, alertCutoff)
+	if err != nil {
+		return stats, err
+	}
+	stats.AlertsDeleted = sentDeleted + failedDeleted
+	if stats.NoncesDeleted, err = delChunked("confirmation_nonces", `expires_at < $1`, nowUTC.Add(-24*time.Hour)); err != nil {
+		return stats, err
+	}
+	// Note: idempotency_ledger is intentionally NOT pruned so policy write
+	// replay and digest-mismatch guarantees remain durable across time.
+	return stats, nil
 }

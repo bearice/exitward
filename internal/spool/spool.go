@@ -18,12 +18,22 @@ import (
 	"github.com/bearice/exitward/internal/protocol"
 )
 
+var ErrBatchTooLarge = errors.New("single batch size exceeds spool max_bytes")
+
 type State struct {
 	BootEpoch   string          `json:"boot_epoch"`
 	NextSeq     int64           `json:"next_seq"`
 	Cursor      suricata.Cursor `json:"cursor"`
 	Evictions   int64           `json:"evictions"`
 	Quarantined int64           `json:"quarantined"`
+}
+
+type pendingAppend struct {
+	batch          *protocol.IngestBatch
+	pendingPath    string
+	batchPath      string
+	nextState      State
+	stateCommitted bool
 }
 
 // Spool provides a bounded, crash-safe on-disk queue of immutable IngestBatches
@@ -34,6 +44,7 @@ type Spool struct {
 	dir      string
 	maxBytes int64
 	state    State
+	pending  *pendingAppend
 }
 
 func Open(dir string, maxBytes int64) (*Spool, error) {
@@ -70,17 +81,59 @@ func (s *Spool) loadAndRecover() error {
 		s.state.NextSeq = 1
 	}
 
-	// Recover NextSeq above any batch file already on disk (protects against crash between batch write & state rename).
+	// Recover any pending staged batch from a crash between state.json commit and publish:
+	// - seq < state.NextSeq means state.json already committed this batch & cursor, so
+	//   promote pending-<seq>.json -> batch-<seq>.json before delivery or sequence reuse.
+	// - seq >= state.NextSeq means state.json never committed, so remove the orphan file
+	//   and let the collector re-read from the intact checkpoint cursor.
+	if err := s.recoverPendingFilesLocked(); err != nil {
+		return err
+	}
+
+	// Recover NextSeq above any batch file already on disk.
 	files, _, maxSeq := s.scanBatchFilesLocked()
 	if maxSeq >= s.state.NextSeq {
 		s.state.NextSeq = maxSeq + 1
 	}
 	_ = files
-	return s.saveStateLocked()
+	return s.saveStateLocked(s.state)
 }
 
-func (s *Spool) saveStateLocked() error {
-	b, err := json.MarshalIndent(s.state, "", "  ")
+func (s *Spool) recoverPendingFilesLocked() error {
+	entries, err := os.ReadDir(s.dir)
+	if err != nil {
+		return err
+	}
+	changed := false
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasPrefix(e.Name(), "pending-") || !strings.HasSuffix(e.Name(), ".json") {
+			continue
+		}
+		numStr := strings.TrimSuffix(strings.TrimPrefix(e.Name(), "pending-"), ".json")
+		seq, err := strconv.ParseInt(numStr, 10, 64)
+		if err != nil {
+			continue
+		}
+		pPath := filepath.Join(s.dir, e.Name())
+		if seq < s.state.NextSeq {
+			bPath := filepath.Join(s.dir, fmt.Sprintf("batch-%020d.json", seq))
+			if err := os.Rename(pPath, bPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return fmt.Errorf("promote recovered pending batch %d: %w", seq, err)
+			}
+			changed = true
+		} else {
+			_ = os.Remove(pPath)
+			changed = true
+		}
+	}
+	if changed {
+		return syncDir(s.dir)
+	}
+	return nil
+}
+
+func (s *Spool) saveStateLocked(st State) error {
+	b, err := json.MarshalIndent(st, "", "  ")
 	if err != nil {
 		return err
 	}
@@ -112,8 +165,14 @@ func (s *Spool) TotalBytes() int64 {
 	return total
 }
 
-// Append persists an immutable batch file first, then atomically advances NextSeq and optional Cursor.
-// Pass updateCursor=false when appending heartbeat-only batches so an existing file cursor is never overwritten.
+// Append persists an immutable batch using a 3-step crash-safe commit:
+//  1. Write & fsync pending-<seq>.json (invisible to PeekOldest).
+//  2. Atomically checkpoint state.json with NextSeq=seq+1 and optional Cursor.
+//  3. Rename pending-<seq>.json -> batch-<seq>.json and fsync the spool dir.
+//
+// If step 2 or 3 fails, Append retains the single pending sequence in memory so
+// retrying with the same staged events completes that exact sequence instead of
+// publishing duplicate sequence numbers.
 func (s *Spool) Append(events []protocol.TelemetryEvent, health *protocol.AgentHealth, newCursor *suricata.Cursor) (*protocol.IngestBatch, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -122,6 +181,24 @@ func (s *Spool) Append(events []protocol.TelemetryEvent, health *protocol.AgentH
 	if err != nil {
 		return nil, err
 	}
+
+	if s.pending != nil {
+		if s.pending.batch.PayloadSHA256 == hash && cursorMatches(s.pending.nextState.Cursor, s.state.Cursor, newCursor) {
+			return s.finishPendingLocked()
+		}
+		// Different payload while a previous append failed before state commit:
+		// clean up uncommitted pending file before starting fresh.
+		if !s.pending.stateCommitted {
+			_ = os.Remove(s.pending.pendingPath)
+			s.pending = nil
+		} else {
+			// Prior state already committed; finish promoting it first.
+			if _, err := s.finishPendingLocked(); err != nil {
+				return nil, err
+			}
+		}
+	}
+
 	seq := s.state.NextSeq
 	batch := &protocol.IngestBatch{
 		SchemaVersion: protocol.SchemaVersionV1,
@@ -137,23 +214,59 @@ func (s *Spool) Append(events []protocol.TelemetryEvent, health *protocol.AgentH
 		return nil, err
 	}
 	if int64(len(data)) > s.maxBytes {
-		return nil, fmt.Errorf("single batch size %d exceeds spool max_bytes %d", len(data), s.maxBytes)
+		return nil, fmt.Errorf("%w (%d > %d)", ErrBatchTooLarge, len(data), s.maxBytes)
 	}
 
+	pendingPath := filepath.Join(s.dir, fmt.Sprintf("pending-%020d.json", seq))
 	batchPath := filepath.Join(s.dir, fmt.Sprintf("batch-%020d.json", seq))
-	if err := atomicWriteFile(batchPath, data); err != nil {
+	if err := atomicWriteFile(pendingPath, data); err != nil {
 		return nil, err
 	}
 
-	s.state.NextSeq = seq + 1
+	nextState := s.state
+	nextState.NextSeq = seq + 1
 	if newCursor != nil {
-		s.state.Cursor = *newCursor
+		nextState.Cursor = *newCursor
 	}
-	if err := s.enforceBudgetLocked(batchPath); err != nil {
+	s.pending = &pendingAppend{
+		batch:       batch,
+		pendingPath: pendingPath,
+		batchPath:   batchPath,
+		nextState:   nextState,
+	}
+	return s.finishPendingLocked()
+}
+
+func cursorMatches(planned, current suricata.Cursor, incoming *suricata.Cursor) bool {
+	if incoming == nil {
+		return planned == current
+	}
+	return planned == *incoming
+}
+
+func (s *Spool) finishPendingLocked() (*protocol.IngestBatch, error) {
+	p := s.pending
+	if !p.stateCommitted {
+		if err := s.saveStateLocked(p.nextState); err != nil {
+			return nil, err
+		}
+		s.state = p.nextState
+		p.stateCommitted = true
+	}
+	if err := os.Rename(p.pendingPath, p.batchPath); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
-	if err := s.saveStateLocked(); err != nil {
+	if err := syncDir(s.dir); err != nil {
 		return nil, err
+	}
+	batch := p.batch
+	batchPath := p.batchPath
+	s.pending = nil
+
+	prevEvictions := s.state.Evictions
+	_ = s.enforceBudgetLocked(batchPath)
+	if s.state.Evictions != prevEvictions {
+		_ = s.saveStateLocked(s.state)
 	}
 	return batch, nil
 }
@@ -209,7 +322,7 @@ func (s *Spool) Quarantine(batchPath string) error {
 	}
 	s.state.Quarantined++
 	_ = syncDir(s.dir)
-	return s.saveStateLocked()
+	return s.saveStateLocked(s.state)
 }
 
 func (s *Spool) enforceBudgetLocked(keepPath string) error {

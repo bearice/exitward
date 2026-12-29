@@ -9,6 +9,7 @@ var (
 	ErrNotFound        = errors.New("record not found")
 	ErrPayloadMismatch = errors.New("ingest batch sequence reused with different payload hash")
 	ErrBatchInProgress = errors.New("ingest batch is already in progress")
+	ErrBatchPruned     = errors.New("ingest batch sequence already finalized and pruned beyond replay window")
 	ErrOverlapBinding  = errors.New("overlapping host address binding interval")
 	ErrMigrationDrift  = errors.New("migration checksum mismatch")
 
@@ -372,4 +373,20 @@ type ReviewQuery struct {
 	MinRisk       int
 	Limit         int
 	Offset        int
+}
+
+type RetentionStats struct {
+	DNSDeleted             int64 `json:"dns_deleted"`
+	FlowsDeleted           int64 `json:"flows_deleted"`
+	ExternalSignalsDeleted int64 `json:"external_signals_deleted"`
+	ResolvedReviewsDeleted int64 `json:"resolved_reviews_deleted"`
+	IngestBatchesDeleted   int64 `json:"ingest_batches_deleted"`
+	AlertsDeleted          int64 `json:"alerts_deleted"`
+	NoncesDeleted          int64 `json:"nonces_deleted"`
+}
+
+func (r RetentionStats) TotalDeleted() int64 {
+	return r.DNSDeleted + r.FlowsDeleted + r.ExternalSignalsDeleted +
+		r.ResolvedReviewsDeleted + r.IngestBatchesDeleted + r.AlertsDeleted +
+		r.NoncesDeleted
 }

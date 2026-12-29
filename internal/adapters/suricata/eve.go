@@ -25,6 +25,18 @@ type Cursor struct {
 	Offset int64  `json:"offset"`
 }
 
+// BatchResult holds one incremental read from the EVE log along with explicit
+// backpressure/rotation signals for the caller.
+type BatchResult struct {
+	Events      []protocol.TelemetryEvent
+	Cursor      Cursor
+	ApproxBytes int64
+	HasMore     bool
+	Rotated     bool
+}
+
+const headSigBytes = 64
+
 type Follower struct {
 	path             string
 	sensorInstanceID string
@@ -33,6 +45,10 @@ type Follower struct {
 	localPrefixes    []netip.Prefix
 	maxLineBytes     int
 	startAtEnd       bool
+
+	file    *os.File
+	fileIno uint64
+	headSig []byte
 
 	cursor       Cursor
 	parseErrors  int64
@@ -70,91 +86,205 @@ func (f *Follower) ParseErrors() int64    { return f.parseErrors }
 func (f *Follower) CaptureDrops() int64   { return f.captureDrops }
 func (f *Follower) EventsRead() int64     { return f.eventsRead }
 
-// ReadBatch reads up to maxEvents (and maxBatchBytes estimated JSON) complete JSON lines.
-// It returns nextCursor without committing f.cursor until the caller calls CommitCursor
-// after durably persisting the batch in the spool.
-func (f *Follower) ReadBatch(maxEvents int, maxBatchBytes int64) ([]protocol.TelemetryEvent, Cursor, error) {
+// Close releases any retained EVE file descriptor.
+func (f *Follower) Close() error {
+	if f.file != nil {
+		err := f.file.Close()
+		f.file = nil
+		f.fileIno = 0
+		f.headSig = nil
+		return err
+	}
+	return nil
+}
+
+func readHeadSig(file *os.File) []byte {
+	var buf [headSigBytes]byte
+	n, _ := file.ReadAt(buf[:], 0)
+	if n <= 0 {
+		return nil
+	}
+	out := make([]byte, n)
+	copy(out, buf[:n])
+	return out
+}
+
+// ReadBatch reads from the committed cursor up to maxEvents / maxBatchBytes.
+// It returns nextCursor without mutating f.cursor until the caller calls CommitCursor.
+func (f *Follower) ReadBatch(maxEvents int, maxBatchBytes int64) ([]protocol.TelemetryEvent, Cursor, bool, error) {
+	res, err := f.ReadBatchFrom(f.cursor, maxEvents, maxBatchBytes)
+	return res.Events, res.Cursor, res.HasMore, err
+}
+
+// ReadBatchFrom reads complete JSON lines starting from start, keeping an open
+// file descriptor across polls so lines appended before a rename rotation are
+// drained to EOF before switching to the new file. It never closes or switches
+// away from the old descriptor while start != f.cursor (uncommitted staged data).
+func (f *Follower) ReadBatchFrom(start Cursor, maxEvents int, maxBatchBytes int64) (BatchResult, error) {
 	if maxEvents <= 0 {
 		maxEvents = 500
 	}
 	if maxBatchBytes <= 0 {
 		maxBatchBytes = 2 << 20
 	}
-	file, err := os.Open(f.path)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, f.cursor, nil
-		}
-		return nil, f.cursor, err
-	}
-	defer file.Close()
 
-	st, err := file.Stat()
-	if err != nil {
-		return nil, f.cursor, err
-	}
-	ino := fileInode(st)
-	cur := f.cursor
-	if cur.Inode != 0 && cur.Inode != ino {
-		cur.Inode = ino
-		cur.Offset = 0
-	} else if cur.Inode == 0 {
-		cur.Inode = ino
-		if f.startAtEnd && cur.Offset == 0 {
-			cur.Offset = st.Size()
-			return nil, cur, nil
+	// Allow at most one switch to a rotated file per call.
+	for attempt := 0; attempt < 2; attempt++ {
+		if f.file == nil {
+			file, err := os.Open(f.path)
+			if err != nil {
+				if errors.Is(err, os.ErrNotExist) {
+					return BatchResult{Cursor: start}, nil
+				}
+				return BatchResult{Cursor: start}, err
+			}
+			st, err := file.Stat()
+			if err != nil {
+				_ = file.Close()
+				return BatchResult{Cursor: start}, err
+			}
+			ino := fileInode(st)
+			f.file = file
+			f.fileIno = ino
+			f.headSig = readHeadSig(file)
+			if start.Inode == 0 {
+				start.Inode = ino
+				if f.startAtEnd && start.Offset == 0 {
+					start.Offset = st.Size()
+					return BatchResult{Cursor: start}, nil
+				}
+			} else if start.Inode != ino {
+				start.Inode = ino
+				start.Offset = 0
+			}
+		} else if start.Inode == 0 {
+			start.Inode = f.fileIno
+		} else if start.Inode != f.fileIno {
+			start.Inode = f.fileIno
+			start.Offset = 0
 		}
-	}
-	if st.Size() < cur.Offset {
-		// copytruncate detected.
-		cur.Offset = 0
-	}
-	if _, err := file.Seek(cur.Offset, io.SeekStart); err != nil {
-		return nil, f.cursor, err
+
+		st, err := f.file.Stat()
+		if err != nil {
+			_ = f.Close()
+			return BatchResult{Cursor: start}, err
+		}
+
+		cur := start
+		// Detect copytruncate: either file shrank below offset OR prefix bytes changed
+		// (handles rapid truncate + regrowth beyond the previous offset).
+		if st.Size() < cur.Offset {
+			cur.Offset = 0
+			f.headSig = readHeadSig(f.file)
+		} else if cur.Offset > 0 && len(f.headSig) > 0 {
+			curHead := readHeadSig(f.file)
+			if len(curHead) < len(f.headSig) || !bytes.Equal(curHead[:len(f.headSig)], f.headSig) {
+				cur.Offset = 0
+				f.headSig = curHead
+			}
+		} else if len(f.headSig) == 0 && st.Size() > 0 {
+			f.headSig = readHeadSig(f.file)
+		}
+
+		if _, err := f.file.Seek(cur.Offset, io.SeekStart); err != nil {
+			return BatchResult{Cursor: start}, err
+		}
+
+		reader := bufio.NewReaderSize(f.file, 64*1024)
+		events := make([]protocol.TelemetryEvent, 0, min(maxEvents, 64))
+		var approxBytes int64
+		hitLimit := false
+
+		for len(events) < maxEvents && approxBytes < maxBatchBytes {
+			line, complete, oversized, rerr := readBoundedLine(reader, f.maxLineBytes)
+			if rerr != nil && !errors.Is(rerr, io.EOF) {
+				return BatchResult{Events: events, Cursor: cur, ApproxBytes: approxBytes}, rerr
+			}
+			if !complete {
+				// Incomplete trailing line (no newline yet): do not advance offset.
+				break
+			}
+			cur.Offset += int64(len(line))
+			if len(f.headSig) < headSigBytes {
+				f.headSig = readHeadSig(f.file)
+			}
+			if oversized {
+				f.parseErrors++
+				continue
+			}
+			trimmed := bytes.TrimSpace(line)
+			if len(trimmed) == 0 {
+				continue
+			}
+			ev, ok, perr := ParseEveLine(trimmed, f.sensorInstanceID, f.sensorRunID, f.capturePoint, f.localPrefixes)
+			if perr != nil {
+				f.parseErrors++
+				continue
+			}
+			if !ok {
+				continue
+			}
+			f.eventsRead++
+			if ev.Kind == protocol.EventKindSensorStats && ev.Stats != nil {
+				f.captureDrops = ev.Stats.CaptureDrops
+			}
+			events = append(events, ev)
+			approxBytes += int64(len(trimmed)) + 128
+			if errors.Is(rerr, io.EOF) {
+				break
+			}
+		}
+
+		if len(events) >= maxEvents || approxBytes >= maxBatchBytes {
+			hitLimit = true
+		}
+
+		pathRotated := false
+		if pathSt, statErr := os.Stat(f.path); statErr == nil && fileInode(pathSt) != f.fileIno {
+			pathRotated = true
+		}
+
+		if len(events) > 0 || cur.Offset != start.Offset || hitLimit {
+			return BatchResult{
+				Events:      events,
+				Cursor:      cur,
+				ApproxBytes: approxBytes,
+				HasMore:     hitLimit || pathRotated,
+				Rotated:     pathRotated,
+			}, nil
+		}
+
+		if !pathRotated {
+			return BatchResult{Cursor: cur}, nil
+		}
+
+		// Old FD is completely drained to EOF and a new file exists at f.path.
+		// Never close the old FD until all staged events from it are committed.
+		if start != f.cursor {
+			return BatchResult{Cursor: cur, HasMore: true, Rotated: true}, nil
+		}
+
+		newFile, err := os.Open(f.path)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return BatchResult{Cursor: cur}, nil
+			}
+			return BatchResult{Cursor: cur}, err
+		}
+		newSt, err := newFile.Stat()
+		if err != nil {
+			_ = newFile.Close()
+			return BatchResult{Cursor: cur}, err
+		}
+		newIno := fileInode(newSt)
+		_ = f.file.Close()
+		f.file = newFile
+		f.fileIno = newIno
+		f.headSig = readHeadSig(newFile)
+		start = Cursor{Inode: newIno, Offset: 0}
 	}
 
-	reader := bufio.NewReaderSize(file, 64*1024)
-	events := make([]protocol.TelemetryEvent, 0, min(maxEvents, 64))
-	var approxBytes int64
-
-	for len(events) < maxEvents && approxBytes < maxBatchBytes {
-		line, complete, oversized, err := readBoundedLine(reader, f.maxLineBytes)
-		if err != nil && !errors.Is(err, io.EOF) {
-			return events, cur, err
-		}
-		if !complete {
-			// Incomplete trailing line (no newline yet): do not advance offset.
-			break
-		}
-		cur.Offset += int64(len(line))
-		if oversized {
-			f.parseErrors++
-			continue
-		}
-		trimmed := bytes.TrimSpace(line)
-		if len(trimmed) == 0 {
-			continue
-		}
-		ev, ok, perr := ParseEveLine(trimmed, f.sensorInstanceID, f.sensorRunID, f.capturePoint, f.localPrefixes)
-		if perr != nil {
-			f.parseErrors++
-			continue
-		}
-		if !ok {
-			continue
-		}
-		f.eventsRead++
-		if ev.Kind == protocol.EventKindSensorStats && ev.Stats != nil {
-			f.captureDrops = ev.Stats.CaptureDrops
-		}
-		events = append(events, ev)
-		approxBytes += int64(len(trimmed)) + 128
-		if errors.Is(err, io.EOF) {
-			break
-		}
-	}
-
-	return events, cur, nil
+	return BatchResult{Cursor: start}, nil
 }
 
 // readBoundedLine reads one '\n'-terminated line while capping allocation at maxBytes.
