@@ -158,27 +158,44 @@ func (e *Engine) afterReviewCreated(ctx context.Context, host *store.HostRecord,
 		e.enqueueEnrichment(ctx, targetType, target)
 	}
 	if e.exporter != nil {
-		_ = e.exporter.ExportAnomaly(ctx, ExportedAnomaly{
+		a := ExportedAnomaly{
 			NetworkID: host.NetworkID, HostID: host.ID, TargetType: targetType, Target: target, L4Proto: proto, DstPort: port,
 			Reasons: trig.reasons, Severity: trig.severity, Risk: trig.risk, ReviewID: item.ID, ObservedAt: obsAt, Evidence: trig.evidence,
-		})
+		}
+		// Inside a batch the export is staged and published only after the
+		// transaction commits, so a rolled-back (or retried) attempt never
+		// exports a review that does not exist.
+		if p, ok := ctx.Value(pendingEnrichKey{}).(*pendingEnrichments); ok && p != nil {
+			p.addExport(a)
+			return
+		}
+		_ = e.exporter.ExportAnomaly(ctx, a)
 	}
 }
 
 type pendingEnrichKey struct{}
 type noEnrichEnqueueKey struct{}
 
-// pendingEnrichments collects enrichment requests raised inside an ingest
-// transaction; they are enqueued only after the transaction commits.
+// pendingEnrichments collects post-commit side effects raised inside an
+// ingest transaction (enrichment requests and external anomaly exports);
+// they are published only after the transaction commits and discarded with
+// a rolled-back attempt (reset at the start of every attempt).
 type pendingEnrichments struct {
-	mu    sync.Mutex
-	seen  map[string]bool
-	items [][2]string
+	mu      sync.Mutex
+	seen    map[string]bool
+	items   [][2]string
+	exports []ExportedAnomaly
 }
 
 func (p *pendingEnrichments) reset() {
 	p.mu.Lock()
-	p.seen, p.items = nil, nil
+	p.seen, p.items, p.exports = nil, nil, nil
+	p.mu.Unlock()
+}
+
+func (p *pendingEnrichments) addExport(a ExportedAnomaly) {
+	p.mu.Lock()
+	p.exports = append(p.exports, a)
 	p.mu.Unlock()
 }
 
@@ -213,16 +230,24 @@ func (e *Engine) enqueueEnrichment(ctx context.Context, targetType, target strin
 	e.enricher.Enqueue(targetType, target, false)
 }
 
-func (e *Engine) flushEnrichments(p *pendingEnrichments) {
-	if e.enricher == nil || p == nil {
+// flushEnrichments publishes the committed side effects staged in p.
+func (e *Engine) flushEnrichments(ctx context.Context, p *pendingEnrichments) {
+	if p == nil {
 		return
 	}
 	p.mu.Lock()
-	items := p.items
-	p.seen, p.items = nil, nil
+	items, exports := p.items, p.exports
+	p.seen, p.items, p.exports = nil, nil, nil
 	p.mu.Unlock()
-	for _, it := range items {
-		e.enricher.Enqueue(it[0], it[1], false)
+	if e.enricher != nil {
+		for _, it := range items {
+			e.enricher.Enqueue(it[0], it[1], false)
+		}
+	}
+	if e.exporter != nil {
+		for _, a := range exports {
+			_ = e.exporter.ExportAnomaly(ctx, a)
+		}
 	}
 }
 

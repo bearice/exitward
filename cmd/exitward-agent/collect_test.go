@@ -56,21 +56,22 @@ func testEvent(id string, pad int) protocol.TelemetryEvent {
 // (an event that does not fit stays unread for the next call).
 func fakeEVE(count *int) readFunc {
 	seq := 0
-	return func(maxEvents int, maxBytes int64, allowOversizeFirst bool) ([]protocol.TelemetryEvent, bool) {
+	return func(maxEvents int, maxBytes int64, allowOversizeFirst bool) ([]protocol.TelemetryEvent, bool, bool) {
 		var out []protocol.TelemetryEvent
 		var used int64
 		for len(out) < maxEvents {
 			ev := testEvent(fmt.Sprintf("eve-%d", seq+1), 10)
 			sz, _ := eventSize(&ev)
 			if used+sz > maxBytes && (len(out) > 0 || !allowOversizeFirst) {
-				break
+				*count += len(out)
+				return out, true, true
 			}
 			seq++
 			used += sz
 			out = append(out, ev)
 		}
 		*count += len(out)
-		return out, true
+		return out, true, false
 	}
 }
 
@@ -190,12 +191,12 @@ func TestUnencodableEventIsolated(t *testing.T) {
 	bad.ObservedAt = time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC)
 	q := &listQueue{evs: []protocol.TelemetryEvent{bad, testEvent("dns-ok", 3)}}
 	eve := 0
-	fc := &fairCollector{sources: []*fairSource{{name: "dnstap", queue: q, estBytes: 4096}, {name: "eve", read: func(n int, b int64, _ bool) ([]protocol.TelemetryEvent, bool) {
+	fc := &fairCollector{sources: []*fairSource{{name: "dnstap", queue: q, estBytes: 4096}, {name: "eve", read: func(n int, b int64, _ bool) ([]protocol.TelemetryEvent, bool, bool) {
 		if eve > 0 {
-			return nil, false
+			return nil, false, false
 		}
 		eve++
-		return []protocol.TelemetryEvent{testEvent("eve-ok", 3)}, false
+		return []protocol.TelemetryEvent{testEvent("eve-ok", 3)}, false, false
 	}}}}
 	evs, _, _ := fc.fill(100, 1<<20, 0)
 	if len(evs) != 2 || fc.unencodableTotal() != 1 {

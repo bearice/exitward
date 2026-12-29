@@ -37,8 +37,9 @@ type pendingRawFlow struct {
 	prevDurSec       int
 
 	// claimed marks an entry a ReconcilePending pass is currently finalizing;
-	// it stays in Engine.pendingRaw until that pass commits. failures counts
-	// rolled-back reconcile attempts (bounded by maxPendingRawFailures).
+	// it stays in Engine.pendingRaw until its transaction commits. failures
+	// counts this entry's own failed reconcile transactions (bounded by
+	// maxPendingRawFailures; a deliberate drop is returned as an error).
 	claimed  bool
 	failures int
 }
@@ -106,8 +107,9 @@ type Engine struct {
 	enricher EnrichmentEnqueuer
 	exporter AnomalyExporter
 
-	mu         sync.Mutex
-	pendingRaw []*pendingRawFlow
+	mu             sync.Mutex
+	pendingRaw     []*pendingRawFlow
+	pendingDropped int64 // buffered flows dropped after repeated reconcile failures
 }
 
 func New(st store.Store, cfg *config.ServerConfig) *Engine {
@@ -318,7 +320,7 @@ func (e *Engine) ProcessBatch(ctx context.Context, agent *authz.AgentPrincipal, 
 
 	if !resp.Duplicate {
 		e.publishPendingRaw(staged.items)
-		e.flushEnrichments(pend)
+		e.flushEnrichments(ctx, pend)
 		_ = e.ReconcilePending(ctx, time.Now().UTC())
 	}
 
@@ -990,31 +992,44 @@ func (e *Engine) ReconcilePending(ctx context.Context, now time.Time) error {
 		return nil
 	}
 
-	pend := &pendingEnrichments{}
-	txErr := e.store.WithBatchTx(ctx, func(txCtx context.Context) error {
-		txCtx = withBatchTriage(txCtx)
-		pend.reset()
-		txCtx = context.WithValue(txCtx, pendingEnrichKey{}, pend)
+	// Fast path: all due entries in one transaction. If it fails, fall back
+	// to one transaction per entry so only an entry that actually fails is
+	// charged a failure; healthy peers commit independently.
+	var done, dropped []*pendingRawFlow
+	var errs []error
+	if err := e.reconcileTx(ctx, due); err == nil {
+		done = due
+	} else {
 		for _, entry := range due {
-			if err := e.reconcileOne(txCtx, *entry); err != nil {
-				return fmt.Errorf("reconcile flow %s: %w", entry.sensorFlowID, err)
+			if err := e.reconcileTx(ctx, []*pendingRawFlow{entry}); err != nil {
+				entry.failures++
+				if entry.failures >= maxPendingRawFailures {
+					dropped = append(dropped, entry)
+					errs = append(errs, fmt.Errorf("reconcile: dropped buffered flow %s after %d failed attempts: %w", entry.sensorFlowID, entry.failures, err))
+				} else {
+					errs = append(errs, err)
+				}
+				continue
 			}
+			done = append(done, entry)
 		}
-		return nil
-	})
+	}
 
 	e.mu.Lock()
-	claimed := make(map[*pendingRawFlow]struct{}, len(due))
+	remove := make(map[*pendingRawFlow]struct{}, len(done)+len(dropped))
+	for _, p := range done {
+		remove[p] = struct{}{}
+	}
+	for _, p := range dropped {
+		remove[p] = struct{}{}
+	}
+	e.pendingDropped += int64(len(dropped))
 	for _, p := range due {
-		claimed[p] = struct{}{}
 		p.claimed = false
-		if txErr != nil {
-			p.failures++
-		}
 	}
 	kept := e.pendingRaw[:0]
 	for _, p := range e.pendingRaw {
-		if _, ok := claimed[p]; ok && (txErr == nil || p.failures >= maxPendingRawFailures) {
+		if _, ok := remove[p]; ok {
 			continue
 		}
 		kept = append(kept, p)
@@ -1025,10 +1040,36 @@ func (e *Engine) ReconcilePending(ctx context.Context, now time.Time) error {
 	e.pendingRaw = kept
 	e.mu.Unlock()
 
-	if txErr != nil {
-		return txErr
+	return errors.Join(errs...)
+}
+
+// PendingDropped is the number of buffered DNS-grace flows deliberately
+// dropped after repeated reconcile failures.
+func (e *Engine) PendingDropped() int64 {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.pendingDropped
+}
+
+// reconcileTx finalizes entries in one batch transaction and publishes the
+// committed side effects only after it commits.
+func (e *Engine) reconcileTx(ctx context.Context, entries []*pendingRawFlow) error {
+	pend := &pendingEnrichments{}
+	err := e.store.WithBatchTx(ctx, func(txCtx context.Context) error {
+		txCtx = withBatchTriage(txCtx)
+		pend.reset()
+		txCtx = context.WithValue(txCtx, pendingEnrichKey{}, pend)
+		for _, entry := range entries {
+			if err := e.reconcileOne(txCtx, *entry); err != nil {
+				return fmt.Errorf("reconcile flow %s: %w", entry.sensorFlowID, err)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return err
 	}
-	e.flushEnrichments(pend)
+	e.flushEnrichments(ctx, pend)
 	return nil
 }
 
@@ -1445,8 +1486,10 @@ func (e *Engine) raiseReviewAndAlert(ctx context.Context, host *store.HostRecord
 // activeReviewExists reports whether host already has an active review for
 // the exact (target_type, target, l4_proto, dst_port) key.
 func (e *Engine) activeReviewExists(ctx context.Context, host *store.HostRecord, targetType, target, proto string, port int) (bool, error) {
+	// Query the complete active-review key so the check can never be
+	// truncated by a page limit (at most one active review per key).
 	items, err := e.store.ListReviewItems(ctx, store.ReviewQuery{NetworkIDs: []string{host.NetworkID}, HostID: host.ID,
-		Target: target, TargetType: targetType, ActiveOnly: true, Limit: 200})
+		Target: target, TargetType: targetType, L4Proto: proto, DstPort: &port, ActiveOnly: true, Limit: 10})
 	if err != nil {
 		return false, err
 	}

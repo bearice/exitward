@@ -268,7 +268,7 @@ func main() {
 			fc.sources = append(fc.sources, &fairSource{name: "dnstap", queue: dnstapRecv, estBytes: dnsEventMaxBytes})
 		}
 		if follower != nil {
-			fc.sources = append(fc.sources, &fairSource{name: "suricata_eve", read: func(maxEvents int, maxBytes int64, allowOversizeFirst bool) ([]protocol.TelemetryEvent, bool) {
+			fc.sources = append(fc.sources, &fairSource{name: "suricata_eve", read: func(maxEvents int, maxBytes int64, allowOversizeFirst bool) ([]protocol.TelemetryEvent, bool, bool) {
 				readStart := follower.Cursor()
 				if stagedCur != nil {
 					readStart = *stagedCur
@@ -278,7 +278,7 @@ func main() {
 				if err != nil {
 					lastReadErr = err.Error()
 					logger.Warn("read suricata eve batch failed", "err", err)
-					return nil, false
+					return nil, false, false
 				}
 				lastReadErr = ""
 				// L2 alert control: drop/coalesce noisy external_signal
@@ -290,7 +290,7 @@ func main() {
 					stagedCur = &c
 				}
 				rotated = rotated || res.Rotated
-				return kept, res.HasMore
+				return kept, res.HasMore, res.Refused
 			}})
 		}
 		lastUnencodable := int64(0)

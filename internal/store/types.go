@@ -443,10 +443,13 @@ type FlowTimelineQuery struct {
 }
 
 type ReviewQuery struct {
-	NetworkIDs    []string
-	HostID        string
-	Target        string
-	TargetType    string
+	NetworkIDs []string
+	HostID     string
+	Target     string
+	TargetType string
+	// L4Proto / DstPort (when non-nil) restrict to the exact review key.
+	L4Proto       string
+	DstPort       *int
 	Status        string
 	TriggerReason string
 	MinRisk       int

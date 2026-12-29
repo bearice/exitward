@@ -21,7 +21,9 @@ type queueSource interface {
 // (charging eventSize and never advancing its cursor past an event that does
 // not fit). allowOversizeFirst is true only when nothing is staged yet, so a
 // single event larger than the whole budget cannot wedge the reader.
-type readFunc func(maxEvents int, maxBytes int64, allowOversizeFirst bool) (events []protocol.TelemetryEvent, more bool)
+// refused reports that the reader left its next event unread because it did
+// not fit maxBytes; the collector then gives that head priority next fill.
+type readFunc func(maxEvents int, maxBytes int64, allowOversizeFirst bool) (events []protocol.TelemetryEvent, more, refused bool)
 
 // fairSource is one collector input with its carry-over buffer.
 type fairSource struct {
@@ -38,6 +40,10 @@ type fairSource struct {
 	// the end of a fill; the next fill serves such heads first (rotating),
 	// so a large event can never be starved by sources with small events.
 	headWaiting bool
+	// readRefused is set when a cursor-backed reader refused its next event
+	// for lack of byte budget during this fill (its "deferred head" lives in
+	// the file, unread, so the cursor never moves past it).
+	readRefused bool
 
 	staged      int64 // cumulative staged events (lag/fairness monitoring)
 	unencodable int64 // events dropped because they cannot be serialized
@@ -100,7 +106,8 @@ func (c *fairCollector) fill(maxEvents int, maxBytes int64, stagedNow int) ([]pr
 			return s.backlog()
 		}
 		if s.read != nil {
-			evs, rmore := s.read(evLimit, byteLimit, stagedNow+len(out) == 0)
+			evs, rmore, refused := s.read(evLimit, byteLimit, stagedNow+len(out) == 0)
+			s.readRefused = refused
 			for i := range evs {
 				size, ok := eventSize(&evs[i])
 				if !ok {
@@ -165,8 +172,11 @@ func (c *fairCollector) fill(maxEvents int, maxBytes int64, stagedNow int) ([]pr
 	}
 
 	// Pass 0: previously deferred heads first, in rotating order.
+	for _, s := range c.sources {
+		s.readRefused = false
+	}
 	for _, s := range order {
-		if s.headWaiting && len(s.deferred) > 0 {
+		if s.headWaiting && (len(s.deferred) > 0 || s.read != nil) {
 			take(s, 1, remBytes)
 		}
 		s.headWaiting = false
@@ -217,7 +227,7 @@ func (c *fairCollector) fill(maxEvents int, maxBytes int64, stagedNow int) ([]pr
 		if s.backlog() {
 			more = true
 		}
-		s.headWaiting = len(s.deferred) > 0
+		s.headWaiting = len(s.deferred) > 0 || s.readRefused
 	}
 	return out, outBytes, more
 }

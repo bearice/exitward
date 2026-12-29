@@ -1185,6 +1185,14 @@ func (s *Store) ListReviewItems(ctx context.Context, q store.ReviewQuery) ([]sto
 		where = append(where, "target_type = ?")
 		args = append(args, q.TargetType)
 	}
+	if q.L4Proto != "" {
+		where = append(where, "l4_proto = ?")
+		args = append(args, q.L4Proto)
+	}
+	if q.DstPort != nil {
+		where = append(where, "dst_port = ?")
+		args = append(args, *q.DstPort)
+	}
 	if q.MinRisk > 0 {
 		where = append(where, "risk_score >= ?")
 		args = append(args, q.MinRisk)

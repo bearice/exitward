@@ -829,8 +829,6 @@ func (s *Store) UpsertBaseline(ctx context.Context, b store.BaselineRecord) (boo
 	}
 	normSources := store.MergeCSV("", b.SignalSources)
 
-	var isNew bool
-	var existingID, existingSources string
 	tx, err := s.db(ctx).Begin(ctx)
 	if err != nil {
 		return false, err
@@ -839,40 +837,69 @@ func (s *Store) UpsertBaseline(ctx context.Context, b store.BaselineRecord) (boo
 	if b.HostID, err = lockWriteHost(ctx, tx, b.NetworkID, b.HostID); err != nil {
 		return false, err
 	}
-	// Lock any existing row to observe the exempt_only -> eligible
-	// transition (the first eligible sighting is reported as new).
-	var prevExempt bool
-	if !b.ExemptOnly {
+
+	const keyWhere = `network_id = $1 AND host_id = $2 AND target_type = $3 AND target = $4 AND l4_proto = $5 AND dst_port = $6`
+	// accumulate is the aggregate update shared by both update paths; it
+	// matches the insert's ON CONFLICT semantics (first_seen unchanged).
+	const accumulate = `
+		last_seen = GREATEST(last_seen, $7),
+		hit_count = hit_count + $8,
+		bytes_out_total = bytes_out_total + $9,
+		bytes_in_total = bytes_in_total + $10,
+		max_flow_duration_sec = GREATEST(max_flow_duration_sec, $11),
+		beacon_score = GREATEST(beacon_score, $12)`
+	key := []any{b.NetworkID, b.HostID, b.TargetType, b.Target, b.L4Proto, b.DstPort}
+	upd := append(append([]any{}, key...), b.LastSeen.UTC(), inc, b.BytesOutTotal, b.BytesInTotal, b.MaxFlowDurationSec, b.BeaconScore)
+
+	var isNew, inserted bool
+	var existingID, existingSources string
+	for attempt := 0; ; attempt++ {
+		// 1. Insert a new key. ON CONFLICT DO NOTHING waits for a concurrent
+		// uncommitted insert of the same key, then reports the conflict.
 		err = tx.QueryRow(ctx, `
-			SELECT exempt_only FROM egress_baselines
-			WHERE network_id = $1 AND host_id = $2 AND target_type = $3 AND target = $4 AND l4_proto = $5 AND dst_port = $6
-			FOR UPDATE`, b.NetworkID, b.HostID, b.TargetType, b.Target, b.L4Proto, b.DstPort).Scan(&prevExempt)
-		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			INSERT INTO egress_baselines (id, network_id, host_id, target_type, target, etld_plus_one, l4_proto, dst_port, signal_sources, first_seen, last_seen, hit_count, bytes_out_total, bytes_in_total, max_flow_duration_sec, beacon_score, exempt_only)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
+			ON CONFLICT (network_id, host_id, target_type, target, l4_proto, dst_port) DO NOTHING
+			RETURNING id`,
+			b.ID, b.NetworkID, b.HostID, b.TargetType, b.Target, b.ETLDPlusOne, b.L4Proto, b.DstPort,
+			normSources, b.FirstSeen.UTC(), b.LastSeen.UTC(),
+			inc, b.BytesOutTotal, b.BytesInTotal, b.MaxFlowDurationSec, b.BeaconScore, b.ExemptOnly).Scan(&existingID)
+		if err == nil {
+			isNew, inserted = true, true
+			break
+		}
+		if !errors.Is(err, pgx.ErrNoRows) {
 			return false, err
 		}
+		// 2. An eligible sighting of an exempt-only row flips the flag in
+		// the same row-locked UPDATE that records it: the first eligible
+		// sighting is reported as new, exactly once, even under concurrency.
+		if !b.ExemptOnly {
+			err = tx.QueryRow(ctx, `UPDATE egress_baselines SET exempt_only = FALSE,`+accumulate+`
+				WHERE `+keyWhere+` AND exempt_only RETURNING id, signal_sources`, upd...).Scan(&existingID, &existingSources)
+			if err == nil {
+				isNew = true
+				break
+			}
+			if !errors.Is(err, pgx.ErrNoRows) {
+				return false, err
+			}
+		}
+		// 3. Plain accumulate (an exempt sighting keeps exempt_only as is:
+		// old AND true == old).
+		err = tx.QueryRow(ctx, `UPDATE egress_baselines SET`+accumulate+`
+			WHERE `+keyWhere+` RETURNING id, signal_sources`, upd...).Scan(&existingID, &existingSources)
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, pgx.ErrNoRows) {
+			return false, err
+		}
+		// The row vanished between steps (e.g. pruned): start over.
+		if attempt >= 2 {
+			return false, fmt.Errorf("upsert baseline: key kept disappearing concurrently")
+		}
 	}
-
-	err = tx.QueryRow(ctx, `
-		INSERT INTO egress_baselines (id, network_id, host_id, target_type, target, etld_plus_one, l4_proto, dst_port, signal_sources, first_seen, last_seen, hit_count, bytes_out_total, bytes_in_total, max_flow_duration_sec, beacon_score, exempt_only)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
-		ON CONFLICT (network_id, host_id, target_type, target, l4_proto, dst_port) DO UPDATE SET
-			exempt_only = egress_baselines.exempt_only AND EXCLUDED.exempt_only,
-			last_seen = GREATEST(egress_baselines.last_seen, EXCLUDED.last_seen),
-			hit_count = egress_baselines.hit_count + EXCLUDED.hit_count,
-			bytes_out_total = egress_baselines.bytes_out_total + EXCLUDED.bytes_out_total,
-			bytes_in_total = egress_baselines.bytes_in_total + EXCLUDED.bytes_in_total,
-			max_flow_duration_sec = GREATEST(egress_baselines.max_flow_duration_sec, EXCLUDED.max_flow_duration_sec),
-			beacon_score = GREATEST(egress_baselines.beacon_score, EXCLUDED.beacon_score)
-		RETURNING id, signal_sources, (xmax = 0) AS inserted`,
-		b.ID, b.NetworkID, b.HostID, b.TargetType, b.Target, b.ETLDPlusOne, b.L4Proto, b.DstPort,
-		normSources, b.FirstSeen.UTC(), b.LastSeen.UTC(),
-		inc, b.BytesOutTotal, b.BytesInTotal, b.MaxFlowDurationSec, b.BeaconScore, b.ExemptOnly).
-		Scan(&existingID, &existingSources, &isNew)
-	if err != nil {
-		return false, err
-	}
-	inserted := isNew
-	isNew = isNew || prevExempt
 	if !inserted && normSources != "" {
 		merged := store.MergeCSV(existingSources, normSources)
 		if merged != existingSources {
@@ -1066,6 +1093,16 @@ func (s *Store) ListReviewItems(ctx context.Context, q store.ReviewQuery) ([]sto
 	if q.TargetType != "" {
 		where = append(where, fmt.Sprintf("target_type = $%d", idx))
 		args = append(args, q.TargetType)
+		idx++
+	}
+	if q.L4Proto != "" {
+		where = append(where, fmt.Sprintf("l4_proto = $%d", idx))
+		args = append(args, q.L4Proto)
+		idx++
+	}
+	if q.DstPort != nil {
+		where = append(where, fmt.Sprintf("dst_port = $%d", idx))
+		args = append(args, *q.DstPort)
 		idx++
 	}
 	if q.MinRisk > 0 {

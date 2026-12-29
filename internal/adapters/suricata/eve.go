@@ -33,6 +33,10 @@ type BatchResult struct {
 	ApproxBytes int64
 	HasMore     bool
 	Rotated     bool
+	// Refused reports that the next complete event was left unread because
+	// its encoded size did not fit the remaining byte budget (ReadLimits
+	// with EventSize); the cursor stops before it.
+	Refused bool
 }
 
 const headSigBytes = 64
@@ -216,7 +220,7 @@ func (f *Follower) ReadBatchLimited(start Cursor, lim ReadLimits) (BatchResult, 
 		reader := bufio.NewReaderSize(f.file, 64*1024)
 		events := make([]protocol.TelemetryEvent, 0, min(maxEvents, 64))
 		var approxBytes, encBytes int64
-		hitLimit := false
+		hitLimit, refused := false, false
 		budgetUsed := func() int64 {
 			if lim.EventSize != nil {
 				return encBytes
@@ -260,6 +264,7 @@ func (f *Follower) ReadBatchLimited(start Cursor, lim ReadLimits) (BatchResult, 
 						// next batch instead of overshooting the budget.
 						cur.Offset -= int64(len(line))
 						hitLimit = true
+						refused = true
 						break
 					}
 					encBytes += size
@@ -292,6 +297,7 @@ func (f *Follower) ReadBatchLimited(start Cursor, lim ReadLimits) (BatchResult, 
 				ApproxBytes: approxBytes,
 				HasMore:     hitLimit || pathRotated,
 				Rotated:     pathRotated,
+				Refused:     refused,
 			}, nil
 		}
 

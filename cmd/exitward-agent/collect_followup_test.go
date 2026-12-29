@@ -68,13 +68,13 @@ func TestFairCollectorLargeHeadNotStarved(t *testing.T) {
 // eveReader adapts a real follower the way the agent does: the read starts
 // at the staged cursor and only advances it past events actually returned.
 func eveReader(f *suricata.Follower, cur *suricata.Cursor) readFunc {
-	return func(maxEvents int, maxBytes int64, allow bool) ([]protocol.TelemetryEvent, bool) {
+	return func(maxEvents int, maxBytes int64, allow bool) ([]protocol.TelemetryEvent, bool, bool) {
 		res, err := f.ReadBatchLimited(*cur, suricata.ReadLimits{MaxEvents: maxEvents, MaxBytes: maxBytes, EventSize: eventSize, AllowOversizeFirst: allow})
 		if err != nil {
 			panic(err)
 		}
 		*cur = res.Cursor
-		return res.Events, res.HasMore
+		return res.Events, res.HasMore, res.Refused
 	}
 }
 
@@ -137,5 +137,91 @@ func TestEVEStrictByteBudget(t *testing.T) {
 	evs, _, _ = fc.fill(100, 10, 0)
 	if len(evs) != 1 {
 		t.Fatalf("oversize-alone: %d events", len(evs))
+	}
+}
+
+// bigEVELines builds a DNS response with n A answers and an alert with a
+// long signature (both real Suricata EVE lines).
+func bigDNSLine(flow, n int) string {
+	ans := ""
+	for i := 0; i < n; i++ {
+		if i > 0 {
+			ans += ","
+		}
+		ans += fmt.Sprintf(`{"rrname":"big.example.org","rrtype":"A","ttl":120,"rdata":"198.51.100.%d"}`, i%250+1)
+	}
+	return fmt.Sprintf(`{"timestamp":"2026-12-28T10:00:09.000000+0000","flow_id":%d,"event_type":"dns","src_ip":"192.0.2.1","src_port":53,"dest_ip":"192.0.2.10","dest_port":54321,"proto":"UDP","dns":{"version":3,"type":"response","rcode":"NOERROR","queries":[{"rrname":"big.example.org","rrtype":"A"}],"answers":[%s]}}`, flow, ans) + "\n"
+}
+
+func bigAlertLine(flow, sigLen int) string {
+	sig := ""
+	for len(sig) < sigLen {
+		sig += "Large Signature Text "
+	}
+	sig = sig[:sigLen]
+	return fmt.Sprintf(`{"timestamp":"2026-12-28T10:01:02.000000+0000","flow_id":%d,"event_type":"alert","src_ip":"192.0.2.10","src_port":51000,"dest_ip":"203.0.113.50","dest_port":443,"proto":"TCP","alert":{"signature_id":900123,"signature":"%s","category":"Malware","severity":1}}`, flow, sig) + "\n"
+}
+
+// TestEVELargeEventNotStarvedByConntrack covers H5: a cursor-backed EVE
+// line larger than its share (but fitting a fresh 8,192-byte batch) gets
+// the same rotating deferred-head priority as queue sources. With a real
+// file follower and a continuously backlogged conntrack source, a large DNS
+// response, a large alert and a small event behind them all advance
+// promptly, no fill overshoots the budget, and the cursor reaches EOF.
+func TestEVELargeEventNotStarvedByConntrack(t *testing.T) {
+	const budget = 8192
+	path := filepath.Join(t.TempDir(), "eve.json")
+	dns := bigDNSLine(201, 64)
+	alert := bigAlertLine(202, 4700)
+	small := bigAlertLine(203, 20)
+	if err := os.WriteFile(path, []byte(dns+alert+small), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f, err := suricata.NewFollower(path, "sensor-a", "run-1", "lan-pre-nat", []string{"192.0.2.0/24"}, 1<<20, suricata.Cursor{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	// Measure the encoded sizes of the parsed events.
+	probe, err := f.ReadBatchLimited(suricata.Cursor{}, suricata.ReadLimits{MaxEvents: 3, MaxBytes: 1 << 20, EventSize: eventSize})
+	if err != nil || len(probe.Events) != 3 {
+		t.Fatalf("probe: %v %d", err, len(probe.Events))
+	}
+	for i, ev := range probe.Events[:2] {
+		sz, _ := eventSize(&ev)
+		if sz <= budget/2 || sz >= budget {
+			t.Fatalf("event %d is %d bytes; want between share %d and budget %d", i, sz, budget/2, budget)
+		}
+		t.Logf("large EVE event %d: %d bytes", i, sz)
+	}
+
+	cur := suricata.Cursor{}
+	ct := &fakeQueue{name: "ct", backlog: -1, pad: 5}
+	fc := &fairCollector{sources: []*fairSource{
+		{name: "conntrack", queue: ct, estBytes: 200},
+		{name: "suricata_eve", read: eveReader(f, &cur)},
+	}}
+	seen := map[string]int{}
+	for tick := 1; tick <= 100; tick++ {
+		evs, by, _ := fc.fill(1000, budget, 0) // flushed every tick
+		if by > budget {
+			t.Fatalf("tick %d staged %d bytes > %d", tick, by, budget)
+		}
+		for _, ev := range evs {
+			if ev.SensorFlowID != "" && ev.SensorFlowID[0] == '2' {
+				seen[ev.SensorFlowID] = tick
+			}
+		}
+	}
+	for _, id := range []string{"201", "202", "203"} {
+		if tk, ok := seen[id]; !ok || tk > 6 {
+			t.Fatalf("EVE flow %s staged at tick %d (seen=%v, cursor=%d), want within 6 ticks", id, tk, seen, cur.Offset)
+		}
+	}
+	if want := int64(len(dns + alert + small)); cur.Offset != want {
+		t.Fatalf("cursor %d, want EOF %d", cur.Offset, want)
+	}
+	if ct.drained == 0 {
+		t.Fatal("conntrack starved")
 	}
 }
