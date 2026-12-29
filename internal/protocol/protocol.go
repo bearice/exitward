@@ -36,15 +36,19 @@ type IngestBatch struct {
 }
 
 type AgentHealth struct {
-	AgentVersion    string    `json:"agent_version"`
-	SpoolBytes      int64     `json:"spool_bytes"`
-	SpoolEvictions  int64     `json:"spool_evictions"`
-	Quarantined     int64     `json:"quarantined_batches"`
-	ParseErrors     int64     `json:"parse_errors"`
-	CaptureDrops    int64     `json:"capture_drops"`
-	CollectorLagMs  int64     `json:"collector_lag_ms"`
-	AdapterStatuses []Adapter `json:"adapters,omitempty"`
-	ReportedAt      time.Time `json:"reported_at"`
+	AgentVersion   string `json:"agent_version"`
+	SpoolBytes     int64  `json:"spool_bytes"`
+	SpoolEvictions int64  `json:"spool_evictions"`
+	Quarantined    int64  `json:"quarantined_batches"`
+	ParseErrors    int64  `json:"parse_errors"`
+	CaptureDrops   int64  `json:"capture_drops"`
+	CollectorLagMs int64  `json:"collector_lag_ms"`
+	// Cumulative (since agent start) L2 alert control counters.
+	DroppedAlerts    int64     `json:"dropped_alerts,omitempty"`
+	CoalescedAlerts  int64     `json:"coalesced_alerts,omitempty"`
+	EvictedAlertKeys int64     `json:"evicted_alert_keys,omitempty"`
+	AdapterStatuses  []Adapter `json:"adapters,omitempty"`
+	ReportedAt       time.Time `json:"reported_at"`
 }
 
 type Adapter struct {
