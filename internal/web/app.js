@@ -543,6 +543,7 @@
           ['Agent autonomy', d.host.agent_autonomy || '—'],
           d.host.notes && ['Notes', d.host.notes],
         ])),
+        d.host && hostContextSection(it.network_id, d.host, ctrl, () => { if (!ctrl.signal.aborted) showReview(id); }),
         section(`Assessments (${(d.assessments || []).length})`,
           (d.assessments || []).length ? h('div', { style: { display: 'grid', gap: '10px' } }, d.assessments.map(a => h('div', { class: 'assessment' },
             h('div', { class: 'row' },
@@ -555,8 +556,10 @@
             a.evidence_digest && a.evidence_digest !== it.evidence_digest ? badge('stale: evidence changed since assessment', 'b-med') : null,
           ))) : h('div', { class: 'muted' }, 'No assessments yet. LLM / human triage notes are recommendation-only and never change live policy.')),
         section(`External signals (${(d.external_signals || []).length})`,
+          d.external_signals_match && d.external_signals_match !== 'none'
+            ? h('div', { class: 'muted small', style: { marginBottom: '8px' } }, `Correlated by ${d.external_signals_match === 'target' ? 'review target' : 'protocol/port'} within the review window.`) : null,
           (d.external_signals || []).length ? h('div', { style: { display: 'grid', gap: '10px' } }, d.external_signals.map(signalCard))
-            : h('div', { class: 'muted' }, 'No IDS / TI signals linked.')),
+            : h('div', { class: 'muted' }, 'No IDS / TI signals correlated with this review (host-wide signals are on the host Signals tab).')),
         section('Evidence', evidence || it.evidence_json ? jsonView(it.evidence_json) : h('div', { class: 'muted' }, 'No evidence payload.')),
       );
       if (ctrl.signal.aborted) return;
@@ -789,11 +792,111 @@
     return section('Inventory', h('div', { class: 'action-bar' }, rename, merge));
   }
 
+  // ------------------------------------------------------------------ host context
+  // Structured, advisory host context (summary, os, owner, tags, services,
+  // expected_egress, triage_guidance). Editable on static and observed hosts
+  // alike by triage / policy_admin tokens; never changes egress policy.
+  const HOST_CTX_NOTE = 'Advisory documentation only: host context never creates or changes egress policy, state_version, or signed revisions.';
+  const canEditHostContext = () => canWrite() && (can('triage') || can('policy_admin'));
+  const ctxObj = host => (host && host.context && typeof host.context === 'object') ? host.context : {};
+  const ctxEmpty = c => !c.summary && !c.os && !c.owner && !(c.tags || []).length && !(c.services || []).length && !(c.expected_egress || []).length && !c.triage_guidance;
+  const ctxPorts = ports => (ports || []).join(',');
+  function parsePorts(raw, where) {
+    const out = [];
+    for (const p of String(raw || '').split(/[\s,]+/).filter(Boolean)) {
+      const n = Number(p);
+      if (!Number.isInteger(n) || n < 1 || n > 65535) throw new Error(`${where}: invalid port "${p}"`);
+      out.push(n);
+    }
+    return out;
+  }
+  function hostContextView(host) {
+    const c = ctxObj(host);
+    if (ctxEmpty(c)) return h('div', { class: 'muted' }, 'No structured context documented yet.');
+    return kv([
+      c.summary && ['Summary', h('div', { style: { whiteSpace: 'pre-wrap' } }, c.summary)],
+      c.os && ['OS', c.os],
+      c.owner && ['Owner', c.owner],
+      (c.tags || []).length && ['Tags', h('div', null, c.tags.map(tag))],
+      (c.services || []).length && ['Services', h('div', { style: { display: 'grid', gap: '4px' } }, c.services.map(sv =>
+        h('div', null, h('b', null, sv.name), (sv.ports || []).length ? h('span', { class: 'mono muted' }, ' :' + ctxPorts(sv.ports)) : null,
+          sv.description ? h('span', { class: 'muted' }, ' — ' + sv.description) : null)))],
+      (c.expected_egress || []).length && ['Expected egress', h('div', { style: { display: 'grid', gap: '4px' } }, c.expected_egress.map(e =>
+        h('div', null, h('span', { class: 'mono' }, e.target), ' ', badge(e.target_type || 'domain', 'b-mute'), ' ',
+          h('span', { class: 'mono muted' }, `${e.proto || 'any'}${(e.ports || []).length ? '/' + ctxPorts(e.ports) : ''}`),
+          e.purpose ? h('span', { class: 'muted' }, ' — ' + e.purpose) : null))), ],
+      c.triage_guidance && ['Triage guidance', h('div', { style: { whiteSpace: 'pre-wrap' } }, c.triage_guidance)],
+      ['Context version', `${host.context_version || 0}${host.context_updated_by ? ' · ' + host.context_updated_by : ''}${host.context_updated_at ? ' · ' + fmtRel(host.context_updated_at) : ''}`],
+    ]);
+  }
+  // Edit modal: resolves the PUT body or null when cancelled.
+  function hostContextModal(host) {
+    return new Promise(resolve => {
+      const done = v => { closeModal(); resolve(v); };
+      state.modalDone = done;
+      const c = ctxObj(host);
+      const ta = (val, rows = 3, max = 2000) => { const el = h('textarea', { rows, maxlength: max }); el.value = val || ''; return el; };
+      const inp = (val, max = 128) => h('input', { type: 'text', value: val || '', maxlength: max });
+      const f = {
+        summary: ta(c.summary, 3, 500), os: inp(c.os), owner: inp(c.owner), tags: inp((c.tags || []).join(', '), 1600),
+        services: ta((c.services || []).map(sv => [sv.name, ctxPorts(sv.ports), sv.description || ''].join(' | ')).join('\n'), 4, 12000),
+        egress: ta((c.expected_egress || []).map(e => [e.target, e.proto || 'any', ctxPorts(e.ports), e.purpose || ''].join(' | ')).join('\n'), 4, 16000),
+        guidance: ta(c.triage_guidance, 4, 2000), notes: ta(host.notes, 3, 2000), reason: inp('console host context update', 1000),
+      };
+      const err = h('div', { class: 'error-box', hidden: true });
+      const form = h('form', { style: { display: 'grid', gap: '10px' }, onsubmit: e => {
+        e.preventDefault();
+        try {
+          const context = {
+            summary: f.summary.value, os: f.os.value, owner: f.owner.value, triage_guidance: f.guidance.value,
+            tags: f.tags.value.split(',').map(t => t.trim()).filter(Boolean),
+            services: f.services.value.split('\n').map(l => l.trim()).filter(Boolean).map((l, i) => {
+              const [name, ports, ...desc] = l.split('|').map(x => x.trim());
+              return { name, ports: parsePorts(ports, `service line ${i + 1}`), description: desc.join(' | ') };
+            }),
+            expected_egress: f.egress.value.split('\n').map(l => l.trim()).filter(Boolean).map((l, i) => {
+              const [target, proto, ports, ...purpose] = l.split('|').map(x => x.trim());
+              return { target, proto: proto || 'any', ports: parsePorts(ports, `egress line ${i + 1}`), purpose: purpose.join(' | ') };
+            }),
+          };
+          done({ context, notes: f.notes.value, expected_context_version: host.context_version || 0, reason: f.reason.value });
+        } catch (ex) { err.hidden = false; err.textContent = ex.message; }
+      } },
+      h('label', { class: 'field' }, h('span', null, 'Summary (role / purpose)'), f.summary),
+      h('div', { style: { display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px' } },
+        h('label', { class: 'field' }, h('span', null, 'OS'), f.os), h('label', { class: 'field' }, h('span', null, 'Owner'), f.owner)),
+      h('label', { class: 'field' }, h('span', null, 'Tags (comma-separated slugs)'), f.tags),
+      h('label', { class: 'field' }, h('span', null, 'Services — one per line: name | ports | description'), f.services),
+      h('label', { class: 'field' }, h('span', null, 'Expected egress (advisory) — one per line: target | proto | ports | purpose'), f.egress),
+      h('label', { class: 'field' }, h('span', null, 'Triage guidance'), f.guidance),
+      h('label', { class: 'field' }, h('span', null, 'Notes (legacy free text)'), f.notes),
+      h('label', { class: 'field' }, h('span', null, 'Reason (audited)'), f.reason),
+      err,
+      h('div', { class: 'muted small' }, HOST_CTX_NOTE + ` Saving requires context version ${host.context_version || 0} to be current.`),
+      h('div', { class: 'actions' }, h('button', { class: 'btn', type: 'button', onclick: () => done(null) }, 'Cancel'), h('button', { class: 'btn btn-primary', type: 'submit' }, 'Save context')));
+      openModal(h('h3', null, `Host context: ${host.display_name || host.id}`), form);
+    });
+  }
+  // Context section for the Host Detail drawer and the Review Detail panel.
+  function hostContextSection(netId, host, ctrl, onSaved) {
+    const editBtn = canEditHostContext() ? h('button', { class: 'btn btn-sm', onclick: async () => {
+      const cur = await freshHost(netId, host.id, ctrl);
+      if (!cur) return;
+      const body = await hostContextModal(cur);
+      if (!body || ctrl.signal.aborted) return;
+      const res = await policyWrite('PUT', hostPath(netId, host.id) + '/context', body, { success: 'Host context saved' });
+      if (res && onSaved) onSaved(res);
+    } }, 'Edit context…') : null;
+    return section('Host context', hostContextView(host), editBtn ? h('div', { class: 'action-bar', style: { marginTop: '10px' } }, editBtn) : null,
+      h('div', { class: 'muted small', style: { marginTop: '6px' } }, HOST_CTX_NOTE));
+  }
+
   async function showHost(netId, hostId, knownHost) {
     setParams({ host: netId + '/' + hostId });
     if (state.drawerController) state.drawerController.abort();
     const ctrl = state.drawerController = new AbortController();
-    let host = knownHost;
+    // List rows omit the structured context: always load the full record.
+    let host = knownHost && knownHost.context ? knownHost : null;
     if (!host) {
       try {
         host = (await api(hostPath(netId, hostId), null, ctrl.signal)).host;
@@ -803,7 +906,7 @@
       }
       if (ctrl.signal.aborted) return;
     }
-    host = host || { id: hostId, network_id: netId };
+    host = host || knownHost || { id: hostId, network_id: netId };
     const title = h('div', null,
       h('h2', null, host.display_name && host.display_name !== host.id ? `${host.display_name}` : host.id),
       h('div', { class: 'chips' },
@@ -840,9 +943,11 @@
         ['Pending reviews', host.pending_reviews ? badge(String(host.pending_reviews), 'b-high') : '0'],
         ['Agent autonomy', host.agent_autonomy || '—'],
         host.notes && ['Notes', host.notes],
+        (host.active_macs || []).length && ['Active MACs', h('div', null, host.active_macs.map(tag))],
         ['Created', fmtAbs(host.created_at)],
         ['Updated', fmtAbs(host.updated_at)],
       ])),
+      hostContextSection(netId, host, ctrl, () => { if (!ctrl.signal.aborted) showHost(netId, hostId); }),
       hostModeControl(netId, host),
       hostInventoryControl(netId, host, ctrl),
       h('div', null, tabBar, tabBody));

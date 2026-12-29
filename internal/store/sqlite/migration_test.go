@@ -147,7 +147,9 @@ func TestIncrementalMigrationTo0007(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := st.UpsertHost(ctx, store.HostRecord{ID: "h-1", NetworkID: "net-1", DisplayName: "Legacy", Role: "workstation", Mode: "warn"}); err != nil {
+	// Raw pre-0007 insert: UpsertHost writes columns added by later migrations.
+	if _, err := st.writer.ExecContext(ctx, `INSERT INTO hosts (id, network_id, display_name, role, mode, protected, agent_autonomy, notes, created_at, updated_at)
+		VALUES ('h-1', 'net-1', 'Legacy', 'workstation', 'warn', 0, 'suggest_only', '', ?, ?)`, store.FormatTime(time.Now().UTC()), store.FormatTime(time.Now().UTC())); err != nil {
 		t.Fatal(err)
 	}
 	for i := 0; i < 2; i++ {

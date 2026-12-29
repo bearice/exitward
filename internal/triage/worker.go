@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/bearice/exitward/internal/domain"
+	"github.com/bearice/exitward/internal/hostctx"
 	"github.com/bearice/exitward/internal/store"
 )
 
@@ -136,6 +137,8 @@ func (w *Worker) RunOnce(ctx context.Context) (int, error) {
 			OccurrenceCount: it.OccurrenceCount,
 			EvidenceSummary: it.EvidenceJSON,
 			Enrichment:      BuildEnrichmentContext(w.lookupEnrichment(ctx, it.TargetType, it.Target)),
+			// Redacted by Client unless include_host_context/include_host_notes.
+			HostContext: hostctx.ParseStored(string(host.Context)),
 		}
 		rec, err := w.assessor.Assess(ctx, in)
 		if err != nil {

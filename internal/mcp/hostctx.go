@@ -1,0 +1,414 @@
+package mcp
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"sort"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/bearice/exitward/internal/authz"
+	"github.com/bearice/exitward/internal/hostctx"
+	"github.com/bearice/exitward/internal/policy"
+	"github.com/bearice/exitward/internal/store"
+)
+
+// errInvalidArgs marks MCP argument validation failures (JSON-RPC -32602).
+var errInvalidArgs = errors.New("invalid arguments")
+
+func invalidArgs(format string, args ...any) error {
+	return fmt.Errorf("%w: %s", errInvalidArgs, fmt.Sprintf(format, args...))
+}
+
+// responseBudget is the byte budget list tools trim pages to, leaving
+// headroom under maxResponseBytes for the JSON-RPC envelope and id.
+const responseBudget = maxResponseBytes - 1024
+
+// hostContextTools are the host-context and review-ergonomics tools
+// (migration 0008). get_host and summarize_reviews need only read;
+// update_host_context is visible to triage or policy_admin tokens.
+func (s *Server) hostContextTools(p *authz.Principal) []map[string]any {
+	tools := []map[string]any{
+		toolDef("get_host", "Get one host: full record, structured advisory context (summary, os, owner, tags, services, expected_egress, triage_guidance), context_version, active IPs/MACs, and baseline/pending-review counts. Follows host merges.", map[string]any{
+			"network_id": map[string]any{"type": "string"},
+			"host_id":    map[string]any{"type": "string"},
+		}, []string{"network_id", "host_id"}),
+		toolDef("summarize_reviews", "Exact aggregate review counts for one network: total, by_status, top by_host, by_trigger_reason, and top by_ids_sid (sid, signature, count, host_count, total_occurrences). status defaults to open (all active statuses); use all for every status.", map[string]any{
+			"network_id": map[string]any{"type": "string"},
+			"status":     map[string]any{"type": "string", "description": "Exact status, open/pending/active, triaged, resolved/closed, or all."},
+			"host_id":    map[string]any{"type": "string"},
+			"top_n":      map[string]any{"type": "integer", "minimum": 1, "maximum": 100},
+		}, nil),
+	}
+	if p.HasCapability(authz.CapTriage) || p.HasCapability(authz.CapPolicyAdmin) {
+		tools = append(tools, toolDef("update_host_context", "Replace a host's structured ADVISORY context (works on static and observed hosts). Documentation only: never creates or changes egress policy, state_version, or signed revisions. Pass expected_context_version from get_host for optimistic concurrency. Omit context to update notes only; pass {} to clear it.", map[string]any{
+			"network_id": map[string]any{"type": "string"},
+			"host_id":    map[string]any{"type": "string"},
+			"context": map[string]any{"type": "object", "properties": map[string]any{
+				"summary":         map[string]any{"type": "string", "maxLength": hostctx.MaxSummaryRunes},
+				"os":              map[string]any{"type": "string", "maxLength": hostctx.MaxOSRunes},
+				"owner":           map[string]any{"type": "string", "maxLength": hostctx.MaxOwnerRunes},
+				"tags":            map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "maxItems": hostctx.MaxTags},
+				"services":        map[string]any{"type": "array", "maxItems": hostctx.MaxServices, "items": map[string]any{"type": "object", "properties": map[string]any{"name": map[string]any{"type": "string"}, "ports": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}}, "description": map[string]any{"type": "string"}}, "required": []string{"name"}}},
+				"expected_egress": map[string]any{"type": "array", "maxItems": hostctx.MaxExpectedEgress, "items": map[string]any{"type": "object", "properties": map[string]any{"target": map[string]any{"type": "string"}, "target_type": map[string]any{"type": "string", "enum": []string{"domain", "domain_suffix", "ip", "cidr"}}, "proto": map[string]any{"type": "string", "enum": []string{"any", "tcp", "udp", "icmp", "icmpv6"}}, "ports": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}}, "purpose": map[string]any{"type": "string"}}, "required": []string{"target"}}},
+				"triage_guidance": map[string]any{"type": "string", "maxLength": hostctx.MaxGuidanceRunes},
+			}},
+			"notes":                    map[string]any{"type": "string", "maxLength": hostctx.MaxNotesBytes},
+			"expected_context_version": map[string]any{"type": "integer", "minimum": 0},
+			"reason":                   map[string]any{"type": "string", "maxLength": 1000},
+			"idempotency_key":          map[string]any{"type": "string", "maxLength": 200},
+		}, []string{"network_id", "host_id", "reason"}))
+	}
+	return tools
+}
+
+func (s *Server) executeHostContextTool(ctx context.Context, p *authz.Principal, name string, rawArgs json.RawMessage) (any, bool, error) {
+	switch name {
+	case "get_host":
+		var a struct {
+			NetworkID string `json:"network_id"`
+			HostID    string `json:"host_id"`
+		}
+		if err := json.Unmarshal(rawArgs, &a); err != nil {
+			return nil, true, err
+		}
+		if err := authz.RequireNetwork(p, authz.CapRead, a.NetworkID); err != nil {
+			return nil, true, err
+		}
+		if strings.TrimSpace(a.HostID) == "" {
+			return nil, true, invalidArgs("host_id is required")
+		}
+		out := map[string]any{}
+		hs, err := s.store.GetHostSummary(ctx, a.NetworkID, a.HostID)
+		if errors.Is(err, store.ErrNotFound) {
+			cur, cerr := s.store.CurrentHost(ctx, a.NetworkID, a.HostID)
+			if cerr != nil {
+				return nil, true, cerr
+			}
+			out["merged_from"] = a.HostID
+			hs, err = s.store.GetHostSummary(ctx, a.NetworkID, cur.ID)
+		}
+		if err != nil {
+			return nil, true, err
+		}
+		out["host"] = hs
+		out["context"] = hostctx.ParseStored(string(hs.Context))
+		out["context_version"] = hs.ContextVersion
+		out["static"] = !store.IsObservedHostID(hs.ID)
+		out["note"] = "context is advisory operator documentation; it never changes egress policy"
+		return out, true, nil
+
+	case "update_host_context":
+		if s.policy == nil {
+			return nil, true, errors.New("policy service not configured")
+		}
+		var a struct {
+			NetworkID              string          `json:"network_id"`
+			HostID                 string          `json:"host_id"`
+			Context                json.RawMessage `json:"context"`
+			Notes                  *string         `json:"notes"`
+			ExpectedContextVersion *int64          `json:"expected_context_version"`
+			Reason                 string          `json:"reason"`
+			IdempotencyKey         string          `json:"idempotency_key"`
+		}
+		if err := json.Unmarshal(rawArgs, &a); err != nil {
+			return nil, true, err
+		}
+		if err := policy.AuthorizeHostContext(p, strings.TrimSpace(a.NetworkID)); err != nil {
+			return nil, true, err
+		}
+		req := policy.HostContextRequest{NetworkID: a.NetworkID, HostID: a.HostID, Notes: a.Notes,
+			ExpectedContextVersion: a.ExpectedContextVersion, Reason: a.Reason, IdempotencyKey: a.IdempotencyKey, RequestID: "mcp-" + store.NewID()}
+		if raw := strings.TrimSpace(string(a.Context)); raw != "" && raw != "null" {
+			c, err := hostctx.Parse(a.Context)
+			if err != nil {
+				return nil, true, err
+			}
+			req.Context = c
+		}
+		res, err := s.policy.UpdateHostContext(ctx, p, req)
+		return res, true, err
+
+	case "summarize_reviews":
+		var a struct {
+			NetworkID string `json:"network_id"`
+			Status    string `json:"status"`
+			HostID    string `json:"host_id"`
+			TopN      int    `json:"top_n"`
+		}
+		if err := json.Unmarshal(rawArgs, &a); err != nil {
+			return nil, true, err
+		}
+		netID := strings.TrimSpace(a.NetworkID)
+		if netID == "" {
+			if nets := p.AllowedNetworks(); len(nets) == 1 {
+				netID = nets[0]
+			} else {
+				return nil, true, invalidArgs("network_id is required (token spans %d networks)", len(nets))
+			}
+		}
+		if err := authz.RequireNetwork(p, authz.CapRead, netID); err != nil {
+			return nil, true, err
+		}
+		var statuses []string
+		switch st := strings.ToLower(strings.TrimSpace(a.Status)); st {
+		case "all", "any":
+		case "":
+			statuses = append([]string(nil), store.ActiveReviewStatuses...)
+		default:
+			var err error
+			if statuses, err = store.ResolveReviewStatusFilter(st); err != nil {
+				return nil, true, invalidArgs("%v (or all)", err)
+			}
+		}
+		if a.TopN < 0 || a.TopN > 100 {
+			return nil, true, invalidArgs("top_n must be 1-100")
+		}
+		sum, err := s.store.SummarizeReviews(ctx, store.ReviewSummaryQuery{NetworkID: netID, Statuses: statuses, HostID: strings.TrimSpace(a.HostID), TopN: a.TopN})
+		return sum, true, err
+	}
+	return nil, false, nil
+}
+
+// ---------------------------------------------------------------- list_review_items
+
+type listReviewArgs struct {
+	NetworkID     string `json:"network_id"`
+	HostID        string `json:"host_id"`
+	Status        string `json:"status"`
+	TriggerReason string `json:"trigger_reason"`
+	MinRisk       int    `json:"min_risk"`
+	Limit         int    `json:"limit"`
+	Cursor        string `json:"cursor"`
+	Compact       *bool  `json:"compact"`
+	Order         string `json:"order"`
+}
+
+// reviewPageCursor is the opaque list_review_items cursor: a keyset position
+// bound to the filter set it was issued for.
+type reviewPageCursor struct {
+	C store.ReviewCursor `json:"c"`
+	F string             `json:"f"`
+}
+
+func filterFingerprint(nets []string, a listReviewArgs, statuses []string, order string) string {
+	b, _ := json.Marshal([]any{nets, a.HostID, statuses, a.TriggerReason, a.MinRisk, order})
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:8])
+}
+
+func encodeCursor(c reviewPageCursor) string {
+	b, _ := json.Marshal(c)
+	return base64.RawURLEncoding.EncodeToString(b)
+}
+
+func decodeCursor(s string) (*reviewPageCursor, error) {
+	b, err := base64.RawURLEncoding.DecodeString(strings.TrimSpace(s))
+	if err != nil {
+		return nil, invalidArgs("malformed cursor")
+	}
+	var c reviewPageCursor
+	if err := json.Unmarshal(b, &c); err != nil || c.C.ID == "" {
+		return nil, invalidArgs("malformed cursor")
+	}
+	return &c, nil
+}
+
+// compactReview is the list_review_items compact row: every key field, a
+// bounded evidence summary, and no raw evidence_json blob.
+type compactReview struct {
+	ID              string         `json:"id"`
+	NetworkID       string         `json:"network_id"`
+	HostID          string         `json:"host_id"`
+	TargetType      string         `json:"target_type"`
+	Target          string         `json:"target"`
+	L4Proto         string         `json:"l4_proto"`
+	DstPort         int            `json:"dst_port"`
+	TriggerReasons  []string       `json:"trigger_reasons"`
+	Status          string         `json:"status"`
+	RiskScore       int            `json:"risk_score"`
+	Version         int64          `json:"version"`
+	EvidenceDigest  string         `json:"evidence_digest"`
+	OccurrenceCount int64          `json:"occurrence_count"`
+	CreatedAt       time.Time      `json:"created_at"`
+	UpdatedAt       time.Time      `json:"updated_at"`
+	ResolvedAt      *time.Time     `json:"resolved_at,omitempty"`
+	ResolvedBy      string         `json:"resolved_by,omitempty"`
+	Resolution      string         `json:"resolution,omitempty"`
+	ResolutionNote  string         `json:"resolution_note,omitempty"`
+	EvidenceSummary map[string]any `json:"evidence_summary,omitempty"`
+	EvidenceBytes   int            `json:"evidence_bytes"`
+}
+
+// evidenceSummaryKeys are preferred evidence fields, in priority order.
+var evidenceSummaryKeys = []string{"source", "sid", "signature", "category", "severity", "indicator", "dst_ip", "domain_source",
+	"sni", "http_host", "matched_domain", "app_proto", "reason", "score", "bytes_out", "duration_sec"}
+
+const (
+	maxSummaryFields = 10
+	maxSummaryRunes  = 120
+)
+
+func summarizeEvidence(raw string) map[string]any {
+	var ev map[string]any
+	if json.Unmarshal([]byte(raw), &ev) != nil || len(ev) == 0 {
+		return nil
+	}
+	out := map[string]any{}
+	add := func(k string, v any) {
+		if len(out) >= maxSummaryFields {
+			return
+		}
+		switch t := v.(type) {
+		case string:
+			if t == "" {
+				return
+			}
+			if utf8.RuneCountInString(t) > maxSummaryRunes {
+				t = string([]rune(t)[:maxSummaryRunes]) + "…"
+			}
+			out[k] = t
+		case float64, bool:
+			out[k] = t
+		}
+	}
+	for _, k := range evidenceSummaryKeys {
+		if v, ok := ev[k]; ok {
+			add(k, v)
+		}
+	}
+	rest := make([]string, 0, len(ev))
+	for k := range ev {
+		if _, done := out[k]; !done {
+			rest = append(rest, k)
+		}
+	}
+	sort.Strings(rest)
+	for _, k := range rest {
+		add(k, ev[k])
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func compactOf(r store.ReviewItemRecord) compactReview {
+	note := r.ResolutionNote
+	if utf8.RuneCountInString(note) > 200 {
+		note = string([]rune(note)[:200]) + "…"
+	}
+	return compactReview{
+		ID: r.ID, NetworkID: r.NetworkID, HostID: r.HostID, TargetType: r.TargetType, Target: r.Target, L4Proto: r.L4Proto,
+		DstPort: r.DstPort, TriggerReasons: r.TriggerReasons, Status: r.Status, RiskScore: r.RiskScore, Version: r.Version,
+		EvidenceDigest: r.EvidenceDigest, OccurrenceCount: r.OccurrenceCount, CreatedAt: r.CreatedAt, UpdatedAt: r.UpdatedAt,
+		ResolvedAt: r.ResolvedAt, ResolvedBy: r.ResolvedBy, Resolution: r.Resolution, ResolutionNote: note,
+		EvidenceSummary: summarizeEvidence(r.EvidenceJSON), EvidenceBytes: len(r.EvidenceJSON),
+	}
+}
+
+// envelopeSize is the serialized size of result wrapped exactly as
+// handleToolCall/writeBoundedRPC would send it (text content, re-escaped).
+func envelopeSize(result any) int {
+	b, err := json.Marshal(result)
+	if err != nil {
+		return maxResponseBytes + 1
+	}
+	env, _ := json.Marshal(rpcResponse{JSONRPC: "2.0", ID: json.RawMessage(`0`), Result: map[string]any{
+		"content": []map[string]any{{"type": "text", "text": string(b)}}, "isError": false,
+	}})
+	return len(env)
+}
+
+func (s *Server) listReviewItems(ctx context.Context, p *authz.Principal, rawArgs json.RawMessage) (any, error) {
+	var a listReviewArgs
+	if err := json.Unmarshal(rawArgs, &a); err != nil {
+		return nil, err
+	}
+	nets := p.AllowedNetworks()
+	if a.NetworkID != "" {
+		if err := authz.RequireNetwork(p, authz.CapRead, a.NetworkID); err != nil {
+			return nil, err
+		}
+		nets = []string{a.NetworkID}
+	}
+	statuses, err := store.ResolveReviewStatusFilter(a.Status)
+	if err != nil {
+		return nil, invalidArgs("%v", err)
+	}
+	order := strings.ToLower(strings.TrimSpace(a.Order))
+	switch order {
+	case "":
+		order = store.ReviewOrderRisk
+	case store.ReviewOrderRisk, store.ReviewOrderNewest:
+	default:
+		return nil, invalidArgs("order must be risk or newest")
+	}
+	if a.Limit < 0 || a.Limit > 200 {
+		return nil, invalidArgs("limit must be 1-200")
+	}
+	limit := store.NormalizeLimit(a.Limit, 50, 200)
+	compact := a.Compact == nil || *a.Compact
+	fp := filterFingerprint(nets, a, statuses, order)
+	q := store.ReviewQuery{NetworkIDs: nets, HostID: a.HostID, Statuses: statuses, TriggerReason: a.TriggerReason,
+		MinRisk: a.MinRisk, Order: order, Limit: limit}
+	if a.Cursor != "" {
+		c, err := decodeCursor(a.Cursor)
+		if err != nil {
+			return nil, err
+		}
+		if c.F != fp || c.C.Order != order {
+			return nil, invalidArgs("cursor was issued for different filters or order; restart without cursor")
+		}
+		q.After = &c.C
+	}
+	total, err := s.store.CountReviewItems(ctx, q)
+	if err != nil {
+		return nil, err
+	}
+	items, err := s.store.ListReviewItems(ctx, q)
+	if err != nil {
+		return nil, err
+	}
+	rows := make([]any, len(items))
+	for i, it := range items {
+		if compact {
+			rows[i] = compactOf(it)
+		} else {
+			rows[i] = it
+		}
+	}
+	page := func(n int) map[string]any {
+		out := map[string]any{
+			"items": rows[:n], "count": n, "total_count": total, "compact": compact, "order": order,
+			"truncated": n < len(rows), "statuses": statuses,
+		}
+		if n > 0 && (n < len(rows) || len(items) == limit) {
+			out["next_cursor"] = encodeCursor(reviewPageCursor{C: store.CursorFor(order, items[n-1]), F: fp})
+		}
+		return out
+	}
+	if envelopeSize(page(len(rows))) <= responseBudget {
+		return page(len(rows)), nil
+	}
+	// Largest prefix that fits the response budget (size grows with n).
+	lo, hi := 0, len(rows)
+	for lo < hi {
+		mid := (lo + hi + 1) / 2
+		if envelopeSize(page(mid)) <= responseBudget {
+			lo = mid
+		} else {
+			hi = mid - 1
+		}
+	}
+	if lo == 0 {
+		return nil, invalidArgs("a single review item exceeds the %d byte response budget; retry with compact=true", maxResponseBytes)
+	}
+	return page(lo), nil
+}

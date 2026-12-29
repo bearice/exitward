@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/bearice/exitward/internal/authz"
+	"github.com/bearice/exitward/internal/hostctx"
 	"github.com/bearice/exitward/internal/policy"
 	"github.com/bearice/exitward/internal/store"
 )
@@ -26,7 +27,7 @@ func toolError(err error) *rpcError {
 		errors.Is(err, policy.ErrConfirmationInvalid), errors.Is(err, store.ErrNonceReused), errors.Is(err, policy.ErrDenyShadow),
 		errors.Is(err, policy.ErrHostChanged), errors.Is(err, policy.ErrSelectionChanged):
 		return &rpcError{Code: -32009, Message: err.Error()}
-	case errors.Is(err, policy.ErrInvalid), errors.Is(err, policy.ErrRenewalCap):
+	case errors.Is(err, policy.ErrInvalid), errors.Is(err, policy.ErrRenewalCap), errors.Is(err, errInvalidArgs), errors.Is(err, hostctx.ErrInvalid):
 		return &rpcError{Code: -32602, Message: err.Error()}
 	}
 	return &rpcError{Code: -32000, Message: err.Error()}

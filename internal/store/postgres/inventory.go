@@ -305,6 +305,20 @@ func (p *policyTx) MergeHost(ctx context.Context, networkID, sourceID, targetID 
 		return st, err
 	}
 
+	// 4b. Advisory host context: keep the target's runtime-edited context;
+	// a target without one (context_version 0) inherits the source's.
+	var inherited int64
+	if err := exec(&inherited, `
+		UPDATE hosts SET context_json = src.context_json, context_version = src.context_version,
+			context_updated_at = src.context_updated_at, context_updated_by = src.context_updated_by,
+			notes = CASE WHEN hosts.notes = '' THEN src.notes ELSE hosts.notes END
+		FROM (SELECT context_json, context_version, context_updated_at, context_updated_by, notes FROM hosts WHERE network_id = $1 AND id = $2) AS src
+		WHERE hosts.network_id = $1 AND hosts.id = $3 AND hosts.context_version = 0 AND src.context_version > 0`,
+		networkID, sourceID, targetID); err != nil {
+		return st, err
+	}
+	st.ContextInherited = inherited == 1
+
 	// 5. Drop the now-empty source and touch the target.
 	var del int64
 	if err := exec(&del, `DELETE FROM hosts WHERE network_id = $1 AND id = $2`, networkID, sourceID); err != nil {
@@ -396,17 +410,22 @@ func (s *Store) GetHostSummary(ctx context.Context, networkID, hostID string) (*
 	if err := s.db(ctx).QueryRow(ctx, `SELECT COUNT(*) FROM review_items WHERE network_id = $1 AND host_id = $2 AND status IN ('new','enriching','agent_triaged','needs_human')`, networkID, hostID).Scan(&hs.PendingReviews); err != nil {
 		return nil, err
 	}
-	rows, err := s.db(ctx).Query(ctx, `SELECT ip FROM host_address_bindings WHERE network_id = $1 AND host_id = $2 AND valid_to IS NULL ORDER BY ip ASC`, networkID, hostID)
+	rows, err := s.db(ctx).Query(ctx, `SELECT ip, mac FROM host_address_bindings WHERE network_id = $1 AND host_id = $2 AND valid_to IS NULL ORDER BY ip ASC`, networkID, hostID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
+	macs := map[string]struct{}{}
 	for rows.Next() {
-		var ip string
-		if err := rows.Scan(&ip); err != nil {
+		var ip, mac string
+		if err := rows.Scan(&ip, &mac); err != nil {
 			return nil, err
 		}
 		hs.ActiveIPs = append(hs.ActiveIPs, ip)
+		if _, dup := macs[mac]; mac != "" && !dup {
+			macs[mac] = struct{}{}
+			hs.ActiveMACs = append(hs.ActiveMACs, mac)
+		}
 	}
 	return hs, rows.Err()
 }
@@ -439,7 +458,7 @@ func (s *Store) CloseHostAddress(ctx context.Context, networkID, ip, hostID stri
 // locked by a merge is skipped), then each locked row is deleted only if it is
 // still an unreferenced, unclaimed, unprotected candidate.
 func (s *Store) pruneOrphanHosts(ctx context.Context, cutoff time.Time) (int64, error) {
-	const candidates = `id LIKE 'unknown-%' AND updated_at < $1 AND NOT protected AND NOT mode_locked AND name_source <> 'operator'`
+	const candidates = `id LIKE 'unknown-%' AND updated_at < $1 AND NOT protected AND NOT mode_locked AND name_source <> 'operator' AND context_version = 0`
 	deadline := time.Now().Add(store.OrphanGCBudget)
 	var total int64
 	for page := 0; page < store.OrphanGCMaxPages && time.Now().Before(deadline); page++ {

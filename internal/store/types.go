@@ -1,6 +1,7 @@
 package store
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -47,11 +48,22 @@ type HostRecord struct {
 	NameSource string    `json:"name_source,omitempty"`
 	CreatedAt  time.Time `json:"created_at"`
 	UpdatedAt  time.Time `json:"updated_at"`
+
+	// Structured advisory host context (migration 0008). Context is the
+	// canonical stored JSON object; it is only populated by single-host
+	// reads (GetHost, GetHostSummary, CurrentHost, review detail) so list
+	// responses stay compact. ContextVersion 0 means never edited at
+	// runtime (static_hosts YAML seeding still owns context and notes).
+	Context          json.RawMessage `json:"context,omitempty"`
+	ContextVersion   int64           `json:"context_version"`
+	ContextUpdatedAt *time.Time      `json:"context_updated_at,omitempty"`
+	ContextUpdatedBy string          `json:"context_updated_by,omitempty"`
 }
 
 type HostSummary struct {
 	HostRecord
 	ActiveIPs      []string `json:"active_ips"`
+	ActiveMACs     []string `json:"active_macs,omitempty"`
 	BaselineCount  int      `json:"baseline_count"`
 	PendingReviews int      `json:"pending_reviews"`
 }
@@ -278,6 +290,11 @@ type ReviewDetail struct {
 	Assessments     []AssessmentRecord     `json:"assessments"`
 	ExternalSignals []ExternalSignalRecord `json:"external_signals"`
 	Enrichment      *EnrichmentRecord      `json:"enrichment,omitempty"`
+	// ExternalSignalsMatch records how ExternalSignals were correlated to
+	// the review item: "target" (indicator/domain/dst_ip equals the review
+	// target), "port" (same l4_proto/dst_port) inside the review window, or
+	// "none" (no correlated signal; unrelated host-wide signals are omitted).
+	ExternalSignalsMatch string `json:"external_signals_match"`
 }
 
 type PolicyRuleRecord struct {
@@ -461,6 +478,124 @@ type ReviewQuery struct {
 	// (Offset is ignored), so concurrent updates cannot reorder pages.
 	ByID    bool
 	AfterID string
+	// Statuses (when non-empty) restricts to any of these exact statuses
+	// (combined with Status when both are set).
+	Statuses []string
+	// Order selects keyset ordering: ReviewOrderRisk (default: risk_score
+	// DESC, updated_at DESC, id DESC) or ReviewOrderNewest (created_at DESC,
+	// id DESC, immutable keys). Ignored when ByID is set.
+	Order string
+	// After (when non-nil) resumes keyset pagination strictly after this
+	// row position in Order (Offset is ignored).
+	After *ReviewCursor
+}
+
+// Review keyset orders.
+const (
+	ReviewOrderRisk   = "risk"
+	ReviewOrderNewest = "newest"
+)
+
+// ReviewCursor is the keyset position of the last row of a page.
+type ReviewCursor struct {
+	Order     string    `json:"o"`
+	RiskScore int       `json:"r,omitempty"`
+	UpdatedAt time.Time `json:"u,omitempty"`
+	CreatedAt time.Time `json:"c,omitempty"`
+	ID        string    `json:"i"`
+}
+
+// CursorFor returns the keyset position of r in order.
+func CursorFor(order string, r ReviewItemRecord) ReviewCursor {
+	if order == ReviewOrderNewest {
+		return ReviewCursor{Order: order, CreatedAt: r.CreatedAt, ID: r.ID}
+	}
+	return ReviewCursor{Order: ReviewOrderRisk, RiskScore: r.RiskScore, UpdatedAt: r.UpdatedAt, ID: r.ID}
+}
+
+// AllReviewStatuses lists every review status in lifecycle order.
+var AllReviewStatuses = []string{"new", "enriching", "agent_triaged", "needs_human", "approved", "denied", "suppressed"}
+
+// ResolveReviewStatusFilter maps a user-facing status filter onto exact
+// statuses. "" means no filter; "open"/"pending"/"active" alias every active
+// status (and "triaged" aliases agent_triaged); "resolved"/"closed" alias
+// every terminal status. Unknown values return an error naming the accepted
+// values instead of silently matching nothing.
+func ResolveReviewStatusFilter(s string) ([]string, error) {
+	v := strings.ToLower(strings.TrimSpace(s))
+	switch v {
+	case "":
+		return nil, nil
+	case "open", "pending", "active":
+		return append([]string(nil), ActiveReviewStatuses...), nil
+	case "resolved", "closed":
+		return []string{"approved", "denied", "suppressed"}, nil
+	case "triaged":
+		return []string{"agent_triaged"}, nil
+	}
+	for _, st := range AllReviewStatuses {
+		if st == v {
+			return []string{v}, nil
+		}
+	}
+	return nil, fmt.Errorf("unknown review status %q: use one of %s, or the aliases open/pending/active (all active statuses), triaged (agent_triaged), resolved/closed (all terminal statuses)",
+		s, strings.Join(AllReviewStatuses, ", "))
+}
+
+// ReviewSummaryQuery selects the review items aggregated by SummarizeReviews.
+type ReviewSummaryQuery struct {
+	NetworkID string
+	// Statuses (empty = every status) restricts the aggregated rows.
+	Statuses []string
+	HostID   string
+	// TopN bounds by_host and by_ids_sid (default 20, max 100).
+	TopN int
+}
+
+// ReviewSummary is an exact aggregate over review items of one network.
+type ReviewSummary struct {
+	NetworkID       string              `json:"network_id"`
+	Statuses        []string            `json:"statuses"`
+	Total           int                 `json:"total"`
+	ByStatus        map[string]int      `json:"by_status"`
+	ByHost          []ReviewHostCount   `json:"by_host"`
+	HostCount       int                 `json:"host_count"`
+	ByTriggerReason []ReviewReasonCount `json:"by_trigger_reason"`
+	ByIDSSID        []ReviewSIDCount    `json:"by_ids_sid"`
+	IDSReviewCount  int                 `json:"ids_review_count"`
+	TopN            int                 `json:"top_n"`
+	byHostAll       map[string]*ReviewHostCount
+	bySIDAll        map[string]*sidAcc
+	byReasonAll     map[string]*ReviewReasonCount
+}
+
+type ReviewHostCount struct {
+	HostID           string `json:"host_id"`
+	DisplayName      string `json:"display_name,omitempty"`
+	Role             string `json:"role,omitempty"`
+	Count            int    `json:"count"`
+	MaxRisk          int    `json:"max_risk"`
+	TotalOccurrences int64  `json:"total_occurrences"`
+}
+
+type ReviewReasonCount struct {
+	TriggerReason string `json:"trigger_reason"`
+	Count         int    `json:"count"`
+	MaxRisk       int    `json:"max_risk"`
+}
+
+type ReviewSIDCount struct {
+	SID              int    `json:"sid"`
+	Signature        string `json:"signature"`
+	Count            int    `json:"count"`
+	HostCount        int    `json:"host_count"`
+	TotalOccurrences int64  `json:"total_occurrences"`
+	MaxRisk          int    `json:"max_risk"`
+}
+
+type sidAcc struct {
+	ReviewSIDCount
+	hosts map[string]struct{}
 }
 
 // ActiveReviewFilter selects active (non-terminal) review items inside one
@@ -543,6 +678,9 @@ type MergeHostStats struct {
 	AliasesRecorded  int64 `json:"mac_aliases_recorded"`
 	ExemptionsMoved  int64 `json:"flow_exemptions_moved"`
 	SourceHostDelete bool  `json:"source_host_deleted"`
+	// ContextInherited is true when the target had no runtime-edited host
+	// context (context_version 0) and inherited the source's context.
+	ContextInherited bool `json:"context_inherited"`
 }
 
 // IsObservedHostID reports whether id is an auto-created inventory host

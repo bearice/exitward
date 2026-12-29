@@ -273,3 +273,20 @@ func UnmarshalStringList(raw string) []string {
 	}
 	return out
 }
+
+// HostContextRaw converts a stored hosts.context_json value to the API form
+// (an empty value reads back as the empty object).
+func HostContextRaw(s string) json.RawMessage {
+	if strings.TrimSpace(s) == "" || !json.Valid([]byte(s)) {
+		return json.RawMessage(`{}`)
+	}
+	return json.RawMessage(s)
+}
+
+// HostContextText converts HostRecord.Context to its stored form ("{}" when unset).
+func HostContextText(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return "{}"
+	}
+	return string(raw)
+}

@@ -201,13 +201,16 @@ func (s *Server) visibleTools(p *authz.Principal) []map[string]any {
 			"l4_proto":    map[string]any{"type": "string"},
 			"dst_port":    map[string]any{"type": "integer"},
 		}, []string{"network_id", "host_id", "target_type", "target"}),
-		toolDef("list_review_items", "List pending or resolved egress review items scoped to allowed networks.", map[string]any{
+		toolDef("list_review_items", "List egress review items scoped to allowed networks with stable keyset pagination. compact (default true) omits raw evidence_json but keeps every key field plus a bounded evidence_summary; pages are trimmed to the response budget (truncated=true) and continue via next_cursor. Returns total_count for the filter set.", map[string]any{
 			"network_id":     map[string]any{"type": "string"},
 			"host_id":        map[string]any{"type": "string"},
-			"status":         map[string]any{"type": "string"},
+			"status":         map[string]any{"type": "string", "description": "Exact status (new, enriching, agent_triaged, needs_human, approved, denied, suppressed) or alias open/pending/active (all active), triaged (agent_triaged), resolved/closed (all terminal). Unknown values are rejected."},
 			"trigger_reason": map[string]any{"type": "string"},
 			"min_risk":       map[string]any{"type": "integer"},
-			"limit":          map[string]any{"type": "integer", "maximum": 200},
+			"limit":          map[string]any{"type": "integer", "minimum": 1, "maximum": 200},
+			"cursor":         map[string]any{"type": "string", "description": "next_cursor from the previous page (same filters)."},
+			"compact":        map[string]any{"type": "boolean", "default": true},
+			"order":          map[string]any{"type": "string", "enum": []string{"risk", "newest"}, "default": "risk"},
 		}, nil),
 		toolDef("get_review_detail", "Get evidence, correlated external signals, and assessments for one review item.", map[string]any{
 			"review_item_id": map[string]any{"type": "string"},
@@ -230,6 +233,7 @@ func (s *Server) visibleTools(p *authz.Principal) []map[string]any {
 	tools = append(tools, s.suppressionTools(p)...)
 	tools = append(tools, s.dynamicTriageTools(p)...)
 	tools = append(tools, s.bulkTools(p)...)
+	tools = append(tools, s.hostContextTools(p)...)
 	if p.HasCapability(authz.CapTriage) {
 		tools = append(tools, toolDef("submit_triage_note", "Attach a recommendation-only assessment bound to expected_evidence_digest (does not mutate live policy).", map[string]any{
 			"review_item_id":           map[string]any{"type": "string"},
@@ -418,33 +422,7 @@ func (s *Server) executeTool(ctx context.Context, p *authz.Principal, name strin
 		return map[string]any{"decision": dec, "note": "control-plane policy simulation (passive phase)"}, nil
 
 	case "list_review_items":
-		var a struct {
-			NetworkID     string `json:"network_id"`
-			HostID        string `json:"host_id"`
-			Status        string `json:"status"`
-			TriggerReason string `json:"trigger_reason"`
-			MinRisk       int    `json:"min_risk"`
-			Limit         int    `json:"limit"`
-		}
-		if err := json.Unmarshal(rawArgs, &a); err != nil {
-			return nil, err
-		}
-		nets := p.AllowedNetworks()
-		if a.NetworkID != "" {
-			if err := authz.RequireNetwork(p, authz.CapRead, a.NetworkID); err != nil {
-				return nil, err
-			}
-			nets = []string{a.NetworkID}
-		}
-		items, err := s.store.ListReviewItems(ctx, store.ReviewQuery{
-			NetworkIDs:    nets,
-			HostID:        a.HostID,
-			Status:        a.Status,
-			TriggerReason: a.TriggerReason,
-			MinRisk:       a.MinRisk,
-			Limit:         a.Limit,
-		})
-		return map[string]any{"items": items}, err
+		return s.listReviewItems(ctx, p, rawArgs)
 
 	case "get_review_detail":
 		var a struct {
@@ -589,6 +567,9 @@ func (s *Server) executeTool(ctx context.Context, p *authz.Principal, name strin
 			return out, err
 		}
 		if out, handled, err := s.executeBulkTool(ctx, p, name, rawArgs); handled {
+			return out, err
+		}
+		if out, handled, err := s.executeHostContextTool(ctx, p, name, rawArgs); handled {
 			return out, err
 		}
 		return nil, fmt.Errorf("unknown or disabled tool %q", name)

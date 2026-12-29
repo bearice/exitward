@@ -122,14 +122,34 @@ func (p *policyTx) ConsumeNonce(ctx context.Context, nonce, principal, networkID
 	return nil
 }
 
-const pgHostCols = "id, network_id, display_name, role, mode, protected, agent_autonomy, notes, name_source, created_at, updated_at"
+const pgHostCols = "id, network_id, display_name, role, mode, protected, agent_autonomy, notes, name_source, created_at, updated_at, context_json, context_version, context_updated_at, context_updated_by"
 
 func scanPGHost(sc interface{ Scan(...any) error }) (*store.HostRecord, error) {
 	var h store.HostRecord
-	if err := sc.Scan(&h.ID, &h.NetworkID, &h.DisplayName, &h.Role, &h.Mode, &h.Protected, &h.AgentAutonomy, &h.Notes, &h.NameSource, &h.CreatedAt, &h.UpdatedAt); err != nil {
+	var ctxJSON string
+	var ctxAt *time.Time
+	if err := sc.Scan(&h.ID, &h.NetworkID, &h.DisplayName, &h.Role, &h.Mode, &h.Protected, &h.AgentAutonomy, &h.Notes, &h.NameSource, &h.CreatedAt, &h.UpdatedAt,
+		&ctxJSON, &h.ContextVersion, &ctxAt, &h.ContextUpdatedBy); err != nil {
 		return nil, err
 	}
+	h.Context = store.HostContextRaw(ctxJSON)
+	if ctxAt != nil {
+		t := ctxAt.UTC()
+		h.ContextUpdatedAt = &t
+	}
 	return &h, nil
+}
+
+func (p *policyTx) SetHostContext(ctx context.Context, networkID, hostID, contextJSON string, setNotes bool, notes string, expectedVersion int64, by string, at time.Time) (bool, error) {
+	tag, err := p.tx.Exec(ctx, `
+		UPDATE hosts SET context_json = $1, context_version = context_version + 1, context_updated_at = $2, context_updated_by = $3,
+			notes = CASE WHEN $4::boolean THEN $5 ELSE notes END
+		WHERE network_id = $6 AND id = $7 AND context_version = $8`,
+		contextJSON, at.UTC(), by, setNotes, notes, networkID, hostID, expectedVersion)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() == 1, nil
 }
 
 func (p *policyTx) ListHosts(ctx context.Context, networkID string) ([]store.HostRecord, error) {

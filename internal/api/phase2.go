@@ -29,6 +29,7 @@ func (s *Server) registerPhase2(mux *http.ServeMux) {
 	s.registerDynamicTriage(mux)
 	mux.HandleFunc("POST /api/v1/hosts/{network_id}/{host_id}/merge", s.handleMergeHost)
 	mux.HandleFunc("POST /api/v1/hosts/{network_id}/{host_id}/profile", s.handleUpdateHost)
+	mux.HandleFunc("PUT /api/v1/hosts/{network_id}/{host_id}/context", s.handlePutHostContext)
 }
 
 func (s *Server) authenticate(w http.ResponseWriter, r *http.Request) (*authz.Principal, bool) {
