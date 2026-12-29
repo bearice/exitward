@@ -37,7 +37,7 @@ func (s *Store) WithPolicyTx(ctx context.Context, fn func(tx store.PolicyTx) err
 }
 
 func (s *Store) policyTxOnce(ctx context.Context, fn func(tx store.PolicyTx) error) error {
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.db(ctx).Begin(ctx)
 	if err != nil {
 		return err
 	}
@@ -348,7 +348,7 @@ func (p *policyTx) InsertOutbox(ctx context.Context, o store.PolicyOutboxRecord)
 
 func (s *Store) GetNetworkStateVersion(ctx context.Context, networkID string) (int64, error) {
 	var v int64
-	err := s.pool.QueryRow(ctx, `SELECT state_version FROM network_state WHERE network_id = $1`, networkID).Scan(&v)
+	err := s.db(ctx).QueryRow(ctx, `SELECT state_version FROM network_state WHERE network_id = $1`, networkID).Scan(&v)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return 0, nil
 	}
@@ -356,7 +356,7 @@ func (s *Store) GetNetworkStateVersion(ctx context.Context, networkID string) (i
 }
 
 func (s *Store) ListNetworksWithElapsedRules(ctx context.Context, now time.Time) ([]string, error) {
-	rows, err := s.pool.Query(ctx, `
+	rows, err := s.db(ctx).Query(ctx, `
 		SELECT DISTINCT network_id FROM policy_rules
 		WHERE expires_at IS NOT NULL AND expires_at <= $1 AND expired_at IS NULL AND revoked_at IS NULL
 		ORDER BY network_id`, now.UTC())
@@ -376,16 +376,16 @@ func (s *Store) ListNetworksWithElapsedRules(ctx context.Context, now time.Time)
 }
 
 func (s *Store) GetLatestRevision(ctx context.Context, networkID string) (*store.PolicyRevisionRecord, error) {
-	return scanPGRevision(s.pool.QueryRow(ctx, `SELECT `+pgRevisionCols+` FROM policy_revisions WHERE network_id = $1 ORDER BY revision DESC LIMIT 1`, networkID))
+	return scanPGRevision(s.db(ctx).QueryRow(ctx, `SELECT `+pgRevisionCols+` FROM policy_revisions WHERE network_id = $1 ORDER BY revision DESC LIMIT 1`, networkID))
 }
 
 func (s *Store) GetRevision(ctx context.Context, networkID string, revision int64) (*store.PolicyRevisionRecord, error) {
-	return scanPGRevision(s.pool.QueryRow(ctx, `SELECT `+pgRevisionCols+` FROM policy_revisions WHERE network_id = $1 AND revision = $2`, networkID, revision))
+	return scanPGRevision(s.db(ctx).QueryRow(ctx, `SELECT `+pgRevisionCols+` FROM policy_revisions WHERE network_id = $1 AND revision = $2`, networkID, revision))
 }
 
 func (s *Store) ListPendingPolicyOutbox(ctx context.Context, limit int) ([]store.PolicyOutboxRecord, error) {
 	limit = store.NormalizeLimit(limit, 50, 200)
-	rows, err := s.pool.Query(ctx, `
+	rows, err := s.db(ctx).Query(ctx, `
 		SELECT id, network_id, revision, sha256, status, created_at FROM policy_outbox
 		WHERE status = 'pending' ORDER BY network_id, revision LIMIT $1`, limit)
 	if err != nil {
@@ -404,13 +404,13 @@ func (s *Store) ListPendingPolicyOutbox(ctx context.Context, limit int) ([]store
 }
 
 func (s *Store) MarkPolicyOutboxPublished(ctx context.Context, id string, at time.Time) error {
-	_, err := s.pool.Exec(ctx, `UPDATE policy_outbox SET status = 'published', published_at = $1 WHERE id = $2 AND status = 'pending'`, at.UTC(), id)
+	_, err := s.db(ctx).Exec(ctx, `UPDATE policy_outbox SET status = 'published', published_at = $1 WHERE id = $2 AND status = 'pending'`, at.UTC(), id)
 	return err
 }
 
 func (s *Store) UpdateBeaconStats(ctx context.Context, key store.BaselineKey, flowStart time.Time, minIntervalSec int, score func(store.BeaconStats) float64) (store.BeaconStats, error) {
 	var out store.BeaconStats
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.db(ctx).Begin(ctx)
 	if err != nil {
 		return out, err
 	}
@@ -465,7 +465,7 @@ func scanPGEnrichment(sc interface{ Scan(...any) error }) (*store.EnrichmentReco
 }
 
 func (s *Store) GetEnrichment(ctx context.Context, targetType, target string) (*store.EnrichmentRecord, error) {
-	return scanPGEnrichment(s.pool.QueryRow(ctx, `SELECT `+pgEnrichCols+` FROM enrichment_cache WHERE target_type = $1 AND target = $2`, targetType, target))
+	return scanPGEnrichment(s.db(ctx).QueryRow(ctx, `SELECT `+pgEnrichCols+` FROM enrichment_cache WHERE target_type = $1 AND target = $2`, targetType, target))
 }
 
 func (s *Store) lookupEnrichmentForTarget(ctx context.Context, targetType, target string) *store.EnrichmentRecord {
@@ -486,7 +486,7 @@ func (s *Store) UpsertEnrichment(ctx context.Context, r store.EnrichmentRecord) 
 	if r.TIMatchesJSON == "" {
 		r.TIMatchesJSON = "[]"
 	}
-	_, err := s.pool.Exec(ctx, `
+	_, err := s.db(ctx).Exec(ctx, `
 		INSERT INTO enrichment_cache (target_type, target, status, rdap_server, registered_at, domain_age_days, registrar, asn, org, ti_matches_json, last_error, fetched_at, expires_at)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb, $11, $12, $13)
 		ON CONFLICT (target_type, target) DO UPDATE SET
@@ -500,7 +500,7 @@ func (s *Store) UpsertEnrichment(ctx context.Context, r store.EnrichmentRecord) 
 }
 
 func (s *Store) UpdateReviewEvidence(ctx context.Context, networkID, id, expectedDigest, evidenceJSON, newDigest string, at time.Time) (bool, error) {
-	tag, err := s.pool.Exec(ctx, `
+	tag, err := s.db(ctx).Exec(ctx, `
 		UPDATE review_items SET evidence_json = $1::jsonb, evidence_digest = $2, version = version + 1, updated_at = $3
 		WHERE network_id = $4 AND id = $5 AND evidence_digest = $6
 		  AND status IN ('new', 'enriching', 'agent_triaged', 'needs_human')`,
@@ -512,10 +512,10 @@ func (s *Store) UpdateReviewEvidence(ctx context.Context, networkID, id, expecte
 }
 
 func (s *Store) ConsumeLLMBudget(ctx context.Context, day string, limit int) (bool, error) {
-	if _, err := s.pool.Exec(ctx, `INSERT INTO llm_budget (day, used) VALUES ($1, 0) ON CONFLICT DO NOTHING`, day); err != nil {
+	if _, err := s.db(ctx).Exec(ctx, `INSERT INTO llm_budget (day, used) VALUES ($1, 0) ON CONFLICT DO NOTHING`, day); err != nil {
 		return false, err
 	}
-	tag, err := s.pool.Exec(ctx, `UPDATE llm_budget SET used = used + 1 WHERE day = $1 AND used < $2`, day, limit)
+	tag, err := s.db(ctx).Exec(ctx, `UPDATE llm_budget SET used = used + 1 WHERE day = $1 AND used < $2`, day, limit)
 	if err != nil {
 		return false, err
 	}
@@ -524,7 +524,7 @@ func (s *Store) ConsumeLLMBudget(ctx context.Context, day string, limit int) (bo
 
 func (s *Store) ListReviewsPendingTriage(ctx context.Context, limit int) ([]store.ReviewItemRecord, error) {
 	limit = store.NormalizeLimit(limit, 5, 50)
-	rows, err := s.pool.Query(ctx, `
+	rows, err := s.db(ctx).Query(ctx, `
 		SELECT id, network_id, host_id, target_type, target, l4_proto, dst_port, trigger_reasons_json::text, status, risk_score, version, evidence_digest, evidence_json::text, occurrence_count, created_at, updated_at
 		FROM review_items r
 		WHERE r.status IN ('new', 'needs_human') AND r.target <> '__cardinality_overflow__'
@@ -560,7 +560,7 @@ func (s *Store) InsertAssessmentBound(ctx context.Context, a store.AssessmentRec
 	if a.EvidenceRefsJSON == "" {
 		a.EvidenceRefsJSON = "[]"
 	}
-	tag, err := s.pool.Exec(ctx, `
+	tag, err := s.db(ctx).Exec(ctx, `
 		INSERT INTO agent_assessments (id, review_item_id, actor_type, actor_id, provider, model_name, prompt_version, evidence_digest, recommended_action, risk_score, confidence, reasoning, evidence_refs_json, created_at)
 		SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13::jsonb, $14
 		WHERE EXISTS (SELECT 1 FROM review_items WHERE id = $2 AND evidence_digest = $8)`,
@@ -585,6 +585,9 @@ func (p *policyTx) SelectActiveReviews(ctx context.Context, f store.ActiveReview
 	}
 	if f.HostID != "" {
 		add("host_id = $%d", f.HostID)
+	}
+	if f.Status != "" {
+		add("status = $%d", f.Status)
 	}
 	if f.TargetType != "" {
 		add("target_type = $%d", f.TargetType)

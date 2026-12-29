@@ -322,8 +322,9 @@ func runCrowdSecLAPIGate(t *testing.T, st store.Store) {
 		t.Fatalf("exitward-provenance delta must be ignored: %v", ids)
 	}
 
-	// 4. Persistent errors fall back to a startup=true full sync that drops
-	// decisions absent from the new snapshot (stale generation).
+	// 4. Any failed poll forces the next poll to be a startup=true full sync
+	// (which drops decisions absent from the new snapshot via a stale
+	// generation); existing rows are retained until it commits.
 	lapi.mu.Lock()
 	lapi.failNext = 3
 	lapi.startup = crowdseclapi.StreamResponse{New: []crowdseclapi.Decision{
@@ -336,8 +337,8 @@ func runCrowdSecLAPIGate(t *testing.T, st store.Store) {
 		if err := poller.PollOnce(ctx); err == nil {
 			t.Fatalf("poll %d should fail", i)
 		}
-		if i < 2 && lapi.lastRequest() != "startup=false" {
-			t.Fatalf("failing poll %d should still be incremental, got %q", i, lapi.lastRequest())
+		if want := map[bool]string{true: "startup=false", false: "startup=true"}[i == 0]; lapi.lastRequest() != want {
+			t.Fatalf("failing poll %d: got %q, want %q", i, lapi.lastRequest(), want)
 		}
 	}
 	if st := poller.Stats(); st.ConsecutiveErrors != 3 || st.LastError == "" {

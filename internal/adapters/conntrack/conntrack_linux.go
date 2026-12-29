@@ -93,6 +93,9 @@ func (d *NetlinkDeleter) DeleteFlow(ctx context.Context, orig Tuple) error {
 		return fmt.Errorf("open ctnetlink request socket: %w", err)
 	}
 	defer syscall.Close(fd)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if err := syscall.Sendto(fd, msg, 0, &syscall.SockaddrNetlink{Family: syscall.AF_NETLINK}); err != nil {
 		return fmt.Errorf("send IPCTNL_MSG_CT_DELETE: %w", err)
 	}
@@ -101,12 +104,15 @@ func (d *NetlinkDeleter) DeleteFlow(ctx context.Context, orig Tuple) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		n, _, err := syscall.Recvfrom(fd, buf, 0)
+		n, from, err := syscall.Recvfrom(fd, buf, 0)
 		if err != nil {
 			if errors.Is(err, syscall.EAGAIN) || errors.Is(err, syscall.EINTR) {
 				continue
 			}
 			return fmt.Errorf("recv IPCTNL_MSG_CT_DELETE ack: %w", err)
+		}
+		if sa, ok := from.(*syscall.SockaddrNetlink); !ok || sa.Pid != 0 {
+			continue // only the kernel may acknowledge the request
 		}
 		if done, err := ParseDeleteAck(buf[:n], seq); done {
 			return err

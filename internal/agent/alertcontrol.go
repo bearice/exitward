@@ -162,11 +162,11 @@ func (c *AlertController) compile(filters []config.AlertFilterRule, idxBase int,
 			cr.domSuffix = d
 		}
 		for _, s := range r.SrcCIDRs {
-			p, err := netip.ParsePrefix(strings.TrimSpace(s))
+			p, err := domain.CanonicalPrefix(s)
 			if err != nil {
 				return nil, fmt.Errorf("rule %s: src_cidr: %w", cr.label, err)
 			}
-			cr.prefixes = append(cr.prefixes, canonicalPrefix(p))
+			cr.prefixes = append(cr.prefixes, p)
 		}
 		cr.ports = append([]int(nil), r.DstPorts...)
 		if p := config.NormalizeL4Proto(r.L4Proto); p != "any" {
@@ -636,16 +636,6 @@ func canonicalIPString(raw string) string {
 		return addr.String()
 	}
 	return strings.TrimSpace(raw)
-}
-
-// canonicalPrefix masks p and rewrites an IPv4-mapped IPv6 prefix
-// (::ffff:a.b.c.d/96+n) to the equivalent IPv4 prefix (a.b.c.d/n), because
-// signal addresses are unmapped before matching.
-func canonicalPrefix(p netip.Prefix) netip.Prefix {
-	if p.Addr().Is4In6() && p.Bits() >= 96 {
-		return netip.PrefixFrom(p.Addr().Unmap(), p.Bits()-96).Masked()
-	}
-	return p.Masked()
 }
 
 func withMetadata(ev protocol.TelemetryEvent, k, v string) protocol.TelemetryEvent {

@@ -196,6 +196,9 @@ type bulkDismissBody struct {
 	Reason              string                    `json:"reason"`
 	ConfirmationToken   string                    `json:"confirmation_token,omitempty"`
 	IdempotencyKey      string                    `json:"idempotency_key,omitempty"`
+	// ExpectedSelectionDigest is the dry run's selection_digest; execution
+	// returns 409 selection_changed if the exact rows drifted.
+	ExpectedSelectionDigest string `json:"expected_selection_digest,omitempty"`
 }
 
 // handleBulkDismissReviews: POST /api/v1/reviews/bulk-dismiss. Dismiss-only;
@@ -217,7 +220,8 @@ func (s *Server) handleBulkDismissReviews(w http.ResponseWriter, r *http.Request
 	}
 	req := policy.BulkDismissRequest{NetworkID: netID, ReviewIDs: body.ReviewIDs, Filter: body.Filter,
 		ConfirmAllInNetwork: body.ConfirmAllInNetwork, Limit: body.Limit, ExpectedCount: body.ExpectedCount,
-		Reason: body.Reason, DryRun: body.DryRun, ConfirmationToken: body.ConfirmationToken}
+		Reason: body.Reason, DryRun: body.DryRun, ConfirmationToken: body.ConfirmationToken,
+		ExpectedSelectionDigest: body.ExpectedSelectionDigest}
 	req.IdempotencyKey, req.RequestID = requestMeta(r, body.IdempotencyKey)
 	res, err := s.policy.BulkDismissReviews(r.Context(), p, req)
 	if err != nil {

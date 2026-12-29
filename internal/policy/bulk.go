@@ -38,7 +38,10 @@ const BulkDismissNote = "Bulk dismiss only closes review items as suppressed/dis
 // BulkDismissFilter is the safe filter-mode selection. All fields are
 // optional, but at least one must be set unless ConfirmAllInNetwork is true.
 type BulkDismissFilter struct {
-	HostID        string `json:"host_id,omitempty"`
+	HostID string `json:"host_id,omitempty"`
+	// Status restricts the selection to a single active status (new,
+	// enriching, agent_triaged, needs_human). Empty means every active status.
+	Status        string `json:"status,omitempty"`
 	TriggerReason string `json:"trigger_reason,omitempty"`
 	TargetType    string `json:"target_type,omitempty"`
 	MaxRisk       *int   `json:"max_risk,omitempty"`
@@ -46,7 +49,7 @@ type BulkDismissFilter struct {
 }
 
 func (f BulkDismissFilter) narrowing() bool {
-	return f.HostID != "" || f.TriggerReason != "" || f.TargetType != "" || f.MaxRisk != nil || f.OlderThanSec > 0
+	return f.HostID != "" || f.Status != "" || f.TriggerReason != "" || f.TargetType != "" || f.MaxRisk != nil || f.OlderThanSec > 0
 }
 
 // BulkDismissRequest selects active reviews either by explicit ReviewIDs or by
@@ -67,6 +70,34 @@ type BulkDismissRequest struct {
 	IdempotencyKey    string `json:"-"`
 	RequestID         string `json:"-"`
 	ConfirmationToken string `json:"-"`
+	// ExpectedSelectionDigest is the selection_digest returned by a dry run
+	// (or 428). When set, execution fails with ErrSelectionChanged unless the
+	// exact (id, host_id, version, evidence_digest) tuples selected under the
+	// write transaction still hash to it.
+	ExpectedSelectionDigest string `json:"-"`
+}
+
+// ErrSelectionChanged reports that the rows a bulk dismiss would resolve
+// differ from the previewed/confirmed selection; the caller must re-preview.
+var ErrSelectionChanged = errors.New("bulk dismiss selection changed since preview; run a new dry run")
+
+// SelectionStateDigest is the canonical SHA-256 over the exact selected
+// review tuples (id, host_id, version, evidence_digest), sorted by id. It binds
+// previews and confirmation tokens to the concrete rows, not just the query.
+func SelectionStateDigest(items []store.ReviewItemRecord) string {
+	type tuple struct {
+		ID             string `json:"id"`
+		HostID         string `json:"host_id"`
+		Version        int64  `json:"version"`
+		EvidenceDigest string `json:"evidence_digest"`
+	}
+	ts := make([]tuple, 0, len(items))
+	for _, it := range items {
+		ts = append(ts, tuple{it.ID, it.HostID, it.Version, it.EvidenceDigest})
+	}
+	sort.Slice(ts, func(i, j int) bool { return ts[i].ID < ts[j].ID })
+	b, _ := json.Marshal(ts)
+	return store.SHA256Hex(append([]byte("bulk-selection-v1\n"), b...))
 }
 
 // Digest is the canonical SHA-256 of the request (excluding transport metadata).
@@ -106,6 +137,7 @@ type BulkDismissResult struct {
 	DismissedIDs         []string   `json:"dismissed_ids,omitempty"`
 	SkippedIDs           []string   `json:"skipped_ids,omitempty"`
 	ProtectedHosts       []string   `json:"protected_hosts"`
+	SelectionDigest      string     `json:"selection_digest"`
 	RequiresConfirmation bool       `json:"requires_confirmation"`
 	ConfirmationToken    string     `json:"confirmation_token,omitempty"`
 	ConfirmationExpires  *time.Time `json:"confirmation_expires_at,omitempty"`
@@ -117,6 +149,9 @@ type BulkDismissResult struct {
 }
 
 var validTargetTypes = map[string]bool{"domain": true, "raw_ip": true}
+
+// validActiveStatuses are the single statuses a bulk filter may select.
+var validActiveStatuses = map[string]bool{"new": true, "enriching": true, "agent_triaged": true, "needs_human": true}
 
 // normalizeBulkDismiss validates and canonicalizes req in place.
 func normalizeBulkDismiss(req *BulkDismissRequest) error {
@@ -139,8 +174,23 @@ func normalizeBulkDismiss(req *BulkDismissRequest) error {
 		return invalidf("expected_count must be >= 0")
 	}
 	if req.Filter != nil {
+		// Copy before canonicalizing: callers may share one filter pointer
+		// across concurrent requests.
+		fc := *req.Filter
+		if fc.MaxRisk != nil {
+			mr := *fc.MaxRisk
+			fc.MaxRisk = &mr
+		}
+		req.Filter = &fc
 		f := req.Filter
 		f.HostID = strings.TrimSpace(f.HostID)
+		f.Status = strings.TrimSpace(f.Status)
+		if f.Status == "open" {
+			f.Status = "" // "open" is every active status
+		}
+		if f.Status != "" && !validActiveStatuses[f.Status] {
+			return invalidf("filter.status must be one active status: new, enriching, agent_triaged, needs_human")
+		}
 		f.TriggerReason = strings.TrimSpace(f.TriggerReason)
 		f.TargetType = strings.TrimSpace(f.TargetType)
 		if f.TargetType != "" && !validTargetTypes[f.TargetType] {
@@ -160,6 +210,9 @@ func normalizeBulkDismiss(req *BulkDismissRequest) error {
 		}
 	}
 
+	if len(req.ExpectedSelectionDigest) > 128 {
+		return invalidf("expected_selection_digest too long")
+	}
 	if len(req.ReviewIDs) > 0 {
 		if req.Filter != nil || req.ConfirmAllInNetwork {
 			return invalidf("review_ids and filter/confirm_all_in_network are mutually exclusive")
@@ -192,7 +245,7 @@ func normalizeBulkDismiss(req *BulkDismissRequest) error {
 	}
 	req.ReviewIDs = nil
 	if req.Filter == nil && !req.ConfirmAllInNetwork {
-		return invalidf("filter mode requires at least one narrowing filter (host_id, trigger_reason, target_type, max_risk, older_than_sec) or confirm_all_in_network: true")
+		return invalidf("filter mode requires at least one narrowing filter (host_id, status, trigger_reason, target_type, max_risk, older_than_sec) or confirm_all_in_network: true")
 	}
 	if req.Limit < 0 {
 		return invalidf("limit must be >= 0")
@@ -237,6 +290,7 @@ func (r BulkDismissRequest) selection(now time.Time) store.ActiveReviewFilter {
 	f.Limit = r.Limit
 	if r.Filter != nil {
 		f.HostID, f.TriggerReason, f.TargetType, f.MaxRisk = r.Filter.HostID, r.Filter.TriggerReason, r.Filter.TargetType, r.Filter.MaxRisk
+		f.Status = r.Filter.Status
 		if r.Filter.OlderThanSec > 0 {
 			t := now.Add(-time.Duration(r.Filter.OlderThanSec) * time.Second)
 			f.UpdatedBefore = &t
@@ -332,7 +386,15 @@ func (s *Service) BulkDismissReviews(ctx context.Context, p *authz.Principal, re
 		if req.ExpectedCount > 0 && req.ExpectedCount != len(items) {
 			return fmt.Errorf("%w: expected %d matching reviews, found %d", store.ErrStaleReview, req.ExpectedCount, len(items))
 		}
+		selDigest := SelectionStateDigest(items)
+		if req.ExpectedSelectionDigest != "" && req.ExpectedSelectionDigest != selDigest {
+			return ErrSelectionChanged
+		}
 		if len(items) == 0 {
+			// A presented token whose selection vanished is drift, not "nothing to do".
+			if strings.TrimSpace(req.ConfirmationToken) != "" {
+				return ErrSelectionChanged
+			}
 			return fmt.Errorf("%w: no active reviews match the selection", store.ErrNotFound)
 		}
 		res := s.bulkResultBase(req, items, total)
@@ -341,8 +403,10 @@ func (s *Service) BulkDismissReviews(ctx context.Context, p *authz.Principal, re
 			return err
 		}
 		res.ProtectedHosts = prot
-		if len(prot) > 0 {
-			if err := s.confirmBulk(ctx, tx, p, req, sv, prot, res.Summary, now); err != nil {
+		// A presented token is always verified (even if the protected set is
+		// now empty) so a confirmation can never apply to different rows.
+		if len(prot) > 0 || strings.TrimSpace(req.ConfirmationToken) != "" {
+			if err := s.confirmBulk(ctx, tx, p, req, sv, prot, selDigest, res.Summary, now); err != nil {
 				return err
 			}
 		}
@@ -413,7 +477,8 @@ func (s *Service) bulkResultBase(req BulkDismissRequest, items []store.ReviewIte
 	res := &BulkDismissResult{
 		NetworkID: req.NetworkID, Operation: req.Operation, Mode: req.mode(), MatchedCount: total, SelectedCount: len(items),
 		HasMore: total > len(items), SampleIDs: make([]string, 0, min(len(items), BulkDismissSampleSize)),
-		ProtectedHosts: []string{}, OperationDigest: req.SelectionDigest(), Note: BulkDismissNote,
+		ProtectedHosts: []string{}, OperationDigest: req.SelectionDigest(), SelectionDigest: SelectionStateDigest(items),
+		Note: BulkDismissNote,
 	}
 	for i := 0; i < len(items) && i < BulkDismissSampleSize; i++ {
 		res.SampleIDs = append(res.SampleIDs, items[i].ID)
@@ -457,7 +522,7 @@ func (s *Service) bulkDismissPreview(ctx context.Context, p *authz.Principal, re
 		if len(prot) > 0 {
 			exp := now.Add(time.Duration(s.cfg.ConfirmationTTLSec) * time.Second)
 			res.RequiresConfirmation = true
-			res.ConfirmationToken = s.newBulkToken(p, req, sv, prot, exp)
+			res.ConfirmationToken = s.newBulkToken(p, req, sv, prot, res.SelectionDigest, exp)
 			res.ConfirmationExpires = &exp
 		}
 		out = res
@@ -469,33 +534,42 @@ func (s *Service) bulkDismissPreview(ctx context.Context, p *authz.Principal, re
 	return out, nil
 }
 
-func (s *Service) newBulkToken(p *authz.Principal, req BulkDismissRequest, sv int64, prot []string, exp time.Time) string {
+func (s *Service) newBulkToken(p *authz.Principal, req BulkDismissRequest, sv int64, prot []string, selDigest string, exp time.Time) string {
 	nb := make([]byte, 16)
 	_, _ = rand.Read(nb)
 	return s.issueToken(confirmClaims{
 		V: 1, Nonce: hex.EncodeToString(nb), Principal: principalRef(p), NetworkID: req.NetworkID,
 		OpDigest: req.SelectionDigest(), AffectedHosts: prot, StateVersion: sv, ExpiresAt: exp.Unix(),
+		SelectionDigest: selDigest,
 	})
 }
 
 // confirmBulk enforces two-step confirmation when protected hosts own any
 // selected review; without a token it returns ConfirmationRequiredError.
-func (s *Service) confirmBulk(ctx context.Context, tx store.PolicyTx, p *authz.Principal, req BulkDismissRequest, sv int64, prot []string, summary string, now time.Time) error {
+func (s *Service) confirmBulk(ctx context.Context, tx store.PolicyTx, p *authz.Principal, req BulkDismissRequest, sv int64, prot []string, selDigest, summary string, now time.Time) error {
 	digest := req.SelectionDigest()
 	if strings.TrimSpace(req.ConfirmationToken) == "" {
 		exp := now.Add(time.Duration(s.cfg.ConfirmationTTLSec) * time.Second)
 		return &ConfirmationRequiredError{Preview: &PreviewResult{
 			NetworkID: req.NetworkID, Operation: req.Operation, OperationDigest: digest, StateVersion: sv,
 			PolicyChanged: false, AffectedHosts: []HostImpact{}, ProtectedHosts: prot, RequiresConfirmation: true,
-			ConfirmationToken: s.newBulkToken(p, req, sv, prot, exp), ConfirmationExpires: &exp, Summary: summary, Note: BulkDismissNote,
+			ConfirmationToken: s.newBulkToken(p, req, sv, prot, selDigest, exp), ConfirmationExpires: &exp, Summary: summary, Note: BulkDismissNote,
+			SelectionDigest: selDigest,
 		}}
 	}
 	c, err := s.parseToken(req.ConfirmationToken)
 	if err != nil {
 		return err
 	}
-	if c.Principal != principalRef(p) || c.NetworkID != req.NetworkID || c.OpDigest != digest ||
-		c.StateVersion != sv || now.Unix() >= c.ExpiresAt || !sameStrings(c.AffectedHosts, prot) {
+	if c.Principal != principalRef(p) || c.NetworkID != req.NetworkID || c.OpDigest != digest || now.Unix() >= c.ExpiresAt {
+		return ErrConfirmationInvalid
+	}
+	// Exact-row binding is checked before the nonce is consumed so a drifted
+	// selection leaves the token unused and forces a fresh preview.
+	if c.SelectionDigest == "" || c.SelectionDigest != selDigest || !sameStrings(c.AffectedHosts, prot) {
+		return ErrSelectionChanged
+	}
+	if c.StateVersion != sv {
 		return ErrConfirmationInvalid
 	}
 	return tx.ConsumeNonce(ctx, c.Nonce, principalRef(p), req.NetworkID, time.Unix(c.ExpiresAt, 0).UTC(), now)

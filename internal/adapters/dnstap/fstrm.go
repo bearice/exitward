@@ -47,6 +47,11 @@ type frameReader struct {
 	r        *bufio.Reader
 	maxFrame uint32
 	buf      []byte
+	// frameStart / frameEnd, when set, arm and clear a completion deadline
+	// once the first byte of a frame has arrived, so an idle stream may wait
+	// indefinitely but a partially sent frame cannot pin the connection.
+	frameStart func()
+	frameEnd   func()
 }
 
 func newFrameReader(r io.Reader, maxFrame int) *frameReader {
@@ -59,6 +64,15 @@ func newFrameReader(r io.Reader, maxFrame int) *frameReader {
 // next returns either a data frame (ctrl == nil, data valid until the next
 // call) or a control frame.
 func (fr *frameReader) next() (data []byte, ctrl *ControlFrame, err error) {
+	if fr.frameStart != nil {
+		if _, err := fr.r.Peek(1); err != nil {
+			return nil, nil, err
+		}
+		fr.frameStart()
+		if fr.frameEnd != nil {
+			defer fr.frameEnd()
+		}
+	}
 	var hdr [4]byte
 	if _, err := io.ReadFull(fr.r, hdr[:]); err != nil {
 		return nil, nil, err

@@ -859,6 +859,7 @@ func TestAgentAlertSyncRejectsInvalidServerRules(t *testing.T) {
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
+		w.Header().Set("ETag", serve.Load().ETag)
 		_ = json.NewEncoder(w).Encode(serve.Load())
 	}))
 	defer srv.Close()
@@ -875,6 +876,7 @@ func TestAgentAlertSyncRejectsInvalidServerRules(t *testing.T) {
 	}
 	bad := protocol.AlertControlSnapshot{NetworkID: "net-p", Filters: []protocol.AlertControlFilter{{ID: "f2", Reason: "r", Action: "drop"}}}
 	bad.SHA256 = protocol.AlertFiltersDigest(bad.Filters)
+	bad.ETag = `"` + bad.SHA256 + `"`
 	serve.Store(&bad)
 	if _, err := s.SyncOnce(context.Background()); err == nil || ctl.ServerFilterCount() != 1 {
 		t.Fatalf("too-broad pushed rule must be rejected and old rules kept: err=%v count=%d", err, ctl.ServerFilterCount())

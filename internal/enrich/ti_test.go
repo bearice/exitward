@@ -184,3 +184,26 @@ func TestEnricherDeliversTargetSpecificTIMatches(t *testing.T) {
 		t.Fatalf("raw_ip TI row: %+v err=%v", row, err)
 	}
 }
+
+// TestTIOversizedLineDoesNotTruncateFeed covers M9: an over-64-KiB record is
+// skipped and reported without discarding the indicators after it.
+func TestTIOversizedLineDoesNotTruncateFeed(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "feed")
+	body := "a.example.org\n#" + strings.Repeat("a", 65536) + "\nb.example.org\r\nc.example.org"
+	if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	m := NewTIMatcher([]string{p}, 1<<20, time.Minute)
+	if m.Size() != 3 {
+		t.Fatalf("size = %d, want 3", m.Size())
+	}
+	for _, d := range []string{"a.example.org", "b.example.org", "c.example.org"} {
+		if len(m.Match("domain", d)) != 1 {
+			t.Fatalf("%s not matched", d)
+		}
+	}
+	errs := m.Errors()
+	if !strings.Contains(errs["feed"], "skipped 1 line") {
+		t.Fatalf("oversized line not reported: %v", errs)
+	}
+}

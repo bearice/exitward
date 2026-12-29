@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net"
 	"net/netip"
 	"net/url"
 	"os"
@@ -46,6 +47,10 @@ type CrowdSecLAPIConfig struct {
 	PollIntervalSec  int    `yaml:"poll_interval_sec"`  // default 60
 	TimeoutSec       int    `yaml:"timeout_sec"`        // per-request timeout (default 30)
 	MaxResponseBytes int64  `yaml:"max_response_bytes"` // default 64 MiB
+	// ResyncIntervalSec forces a periodic startup=true full reconciliation
+	// to bound silent drift of the incremental stream (default 3600; the
+	// next poll after any failed/ambiguous poll is always a full resync).
+	ResyncIntervalSec int `yaml:"resync_interval_sec"`
 }
 
 // WithDefaults returns a copy with zero values replaced by poller defaults.
@@ -61,6 +66,9 @@ func (c CrowdSecLAPIConfig) WithDefaults() CrowdSecLAPIConfig {
 	}
 	if c.MaxResponseBytes <= 0 {
 		c.MaxResponseBytes = 64 << 20
+	}
+	if c.ResyncIntervalSec <= 0 {
+		c.ResyncIntervalSec = 3600
 	}
 	return c
 }
@@ -395,6 +403,10 @@ type DNSTapConfig struct {
 	// SocketMode is the octal permission string applied to a unix socket (default "0660").
 	SocketMode      string `yaml:"socket_mode"`
 	MaxQueuedEvents int    `yaml:"max_queued_events"` // bounded queue (default 8192); overflow is dropped and counted
+	// AllowRemoteTCP permits a non-loopback tcp:// listen_addr and
+	// non-loopback producers. dnstap has no producer authentication, so TCP
+	// is loopback-only by default; prefer a unix socket with socket_mode.
+	AllowRemoteTCP bool `yaml:"allow_remote_tcp"`
 }
 
 // ConntrackConfig enables the Linux netfilter conntrack (ctnetlink) flow
@@ -517,7 +529,7 @@ func (c AlertControlConfig) Validate() error {
 			}
 		}
 		for _, cidr := range r.SrcCIDRs {
-			if _, err := netip.ParsePrefix(strings.TrimSpace(cidr)); err != nil {
+			if _, err := domain.CanonicalPrefix(cidr); err != nil {
 				return fmt.Errorf("%s: invalid src_cidr %q: %w", where, cidr, err)
 			}
 		}
@@ -960,6 +972,15 @@ func (c *AgentConfig) Validate() error {
 		}
 		if _, err := strconv.ParseUint(strings.TrimSpace(c.DNSTap.SocketMode), 8, 32); err != nil {
 			return fmt.Errorf("dnstap.socket_mode must be an octal mode such as \"0660\" (got %q)", c.DNSTap.SocketMode)
+		}
+		if la := strings.TrimSpace(c.DNSTap.ListenAddr); strings.HasPrefix(la, "tcp://") && !c.DNSTap.AllowRemoteTCP {
+			host, _, err := net.SplitHostPort(strings.TrimPrefix(la, "tcp://"))
+			if err != nil {
+				return fmt.Errorf("dnstap.listen_addr: %w", err)
+			}
+			if a, perr := netip.ParseAddr(strings.Trim(host, "[]")); !strings.EqualFold(host, "localhost") && (perr != nil || !a.Unmap().IsLoopback()) {
+				return fmt.Errorf("dnstap.listen_addr %q must be loopback (dnstap is unauthenticated); use a unix socket or set dnstap.allow_remote_tcp", la)
+			}
 		}
 	}
 	return nil

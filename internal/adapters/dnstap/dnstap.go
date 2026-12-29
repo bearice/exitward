@@ -21,6 +21,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/google/uuid"
@@ -38,6 +39,18 @@ const (
 	DefaultMaxConns        = 32
 	handshakeTimeout       = 10 * time.Second
 	writeTimeout           = 5 * time.Second
+	// frameTimeout bounds how long one frame may take to arrive completely
+	// once its first byte has been read.
+	frameTimeout = 10 * time.Second
+	// maxUnixSec is 9999-12-31T23:59:59Z, the last second representable in
+	// RFC 3339 / JSON timestamps.
+	maxUnixSec = 253402300799
+)
+
+var (
+	// ErrNotResponse rejects DNS payloads that are not a well-formed
+	// response with exactly one IN question.
+	ErrNotResponse = errors.New("dnstap: dns payload is not a single-question IN response")
 )
 
 // Options configures a Receiver.
@@ -51,6 +64,10 @@ type Options struct {
 	MaxConns         int
 	SensorInstanceID string
 	CapturePoint     string
+	// AllowRemoteTCP permits a tcp:// listen address on a non-loopback
+	// interface and accepts non-loopback peers. dnstap carries no producer
+	// authentication, so by default TCP is restricted to loopback.
+	AllowRemoteTCP bool
 }
 
 // Receiver listens for dnstap streams and queues dns_observation events.
@@ -69,12 +86,43 @@ type Receiver struct {
 	closed  bool
 
 	connWG sync.WaitGroup
+	// frameTimeout bounds completion of a started frame (tests shorten it).
+	frameTimeout time.Duration
 
 	eventsRead  atomic.Int64
 	dropped     atomic.Int64
 	parseErrors atomic.Int64
 	frameErrors atomic.Int64
 	rejected    atomic.Int64
+	invalidTime atomic.Int64
+	invalidMsg  atomic.Int64
+	unrelated   atomic.Int64
+}
+
+// isLoopbackHost reports whether a listen host is a loopback literal or localhost.
+func isLoopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	a, err := netip.ParseAddr(strings.Trim(host, "[]"))
+	return err == nil && a.Unmap().IsLoopback()
+}
+
+// ValidateTCPListen rejects a non-loopback tcp:// listen_addr unless
+// allowRemote is set.
+func ValidateTCPListen(listenAddr string, allowRemote bool) error {
+	network, address, err := ParseListenAddr(listenAddr)
+	if err != nil || network != "tcp" || allowRemote {
+		return err
+	}
+	host, _, err := net.SplitHostPort(address)
+	if err != nil {
+		return err
+	}
+	if !isLoopbackHost(host) {
+		return fmt.Errorf("dnstap: tcp listen_addr %q is not loopback; dnstap is unauthenticated, use a unix socket or set allow_remote_tcp", listenAddr)
+	}
+	return nil
 }
 
 // ParseListenAddr splits a listen_addr into (network, address).
@@ -107,6 +155,9 @@ func New(opts Options) (*Receiver, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := ValidateTCPListen(opts.ListenAddr, opts.AllowRemoteTCP); err != nil {
+		return nil, err
+	}
 	if opts.SocketMode == 0 {
 		opts.SocketMode = 0o660
 	}
@@ -134,16 +185,23 @@ func New(opts Options) (*Receiver, error) {
 		network:  network,
 		address:  address,
 		conns:    map[net.Conn]struct{}{},
+
+		frameTimeout: frameTimeout,
 	}, nil
 }
 
-// Listen opens the socket. A stale Unix socket file is replaced; any other
-// file type at the path is left alone and reported as an error.
+// Listen opens the socket. An existing Unix socket file is removed only when
+// it is verifiably stale (a dial is refused); a socket with a live listener
+// (e.g. another receiver) is refused, and any other file type at the path is
+// left alone and reported as an error.
 func (r *Receiver) Listen() error {
 	if r.network == "unix" {
 		if fi, err := os.Lstat(r.address); err == nil {
 			if fi.Mode()&os.ModeSocket == 0 {
 				return fmt.Errorf("dnstap: %s exists and is not a socket", r.address)
+			}
+			if err := probeStaleUnixSocket(r.address); err != nil {
+				return err
 			}
 			if err := os.Remove(r.address); err != nil {
 				return fmt.Errorf("dnstap: remove stale socket: %w", err)
@@ -167,6 +225,21 @@ func (r *Receiver) Listen() error {
 	r.ln = ln
 	r.mu.Unlock()
 	return nil
+}
+
+// probeStaleUnixSocket dials path: a successful connect means another
+// process is actively listening (refuse to displace it); only a refused
+// connection (no listener bound) proves the socket file is stale.
+func probeStaleUnixSocket(path string) error {
+	c, err := net.DialTimeout("unix", path, time.Second)
+	if err == nil {
+		_ = c.Close()
+		return fmt.Errorf("dnstap: %s has an active listener; refusing to replace it", path)
+	}
+	if errors.Is(err, syscall.ECONNREFUSED) {
+		return nil
+	}
+	return fmt.Errorf("dnstap: cannot verify %s is stale: %w", path, err)
 }
 
 // Addr returns the bound listener address (nil before Listen).
@@ -249,6 +322,11 @@ func (r *Receiver) serve() {
 			continue
 		}
 		backoff = 0
+		if !r.peerAllowed(c) {
+			r.rejected.Add(1)
+			_ = c.Close()
+			continue
+		}
 		r.mu.Lock()
 		if r.closed || len(r.conns) >= r.opts.MaxConns {
 			r.mu.Unlock()
@@ -272,6 +350,20 @@ func (r *Receiver) serve() {
 			}
 		}()
 	}
+}
+
+// peerAllowed restricts TCP producers to loopback unless AllowRemoteTCP.
+// Unix sockets rely on filesystem permissions (socket_mode).
+func (r *Receiver) peerAllowed(c net.Conn) bool {
+	if r.network != "tcp" || r.opts.AllowRemoteTCP {
+		return true
+	}
+	ta, ok := c.RemoteAddr().(*net.TCPAddr)
+	if !ok {
+		return false
+	}
+	a, ok := netip.AddrFromSlice(ta.IP)
+	return ok && a.Unmap().IsLoopback()
 }
 
 // handleConn runs the Frame Streams state machine for one connection.
@@ -313,8 +405,11 @@ func (r *Receiver) handleConn(c net.Conn) error {
 		r.frameErrors.Add(1)
 		return fmt.Errorf("%w: unsupported content type %q", ErrProtocol, ctrl.ContentTypes)
 	}
-	// Streams are long-lived and may idle between queries.
+	// Streams are long-lived and may idle between queries, but once a frame
+	// has started it must complete within frameTimeout.
 	_ = c.SetReadDeadline(time.Time{})
+	fr.frameStart = func() { _ = c.SetReadDeadline(time.Now().Add(r.frameTimeout)) }
+	fr.frameEnd = func() { _ = c.SetReadDeadline(time.Time{}) }
 
 	for {
 		data, ctrl, err := fr.next()
@@ -360,7 +455,11 @@ func (r *Receiver) HandleFrame(data []byte, now time.Time) bool {
 	}
 	ev, ok, err := r.Convert(fr, now)
 	if err != nil {
-		r.parseErrors.Add(1)
+		if errors.Is(err, ErrNotResponse) {
+			r.invalidMsg.Add(1)
+		} else {
+			r.parseErrors.Add(1)
+		}
 		return false
 	}
 	if !ok {
@@ -394,6 +493,10 @@ func (r *Receiver) Convert(fr *Frame, now time.Time) (protocol.TelemetryEvent, b
 	if err != nil {
 		return protocol.TelemetryEvent{}, false, err
 	}
+	// Only a response (QR=1) to exactly one IN question is attributable.
+	if !msg.Response || msg.QDCount != 1 || msg.QClass != classIN {
+		return protocol.TelemetryEvent{}, false, ErrNotResponse
+	}
 	qname, err := domain.Normalize(msg.QName)
 	if err != nil {
 		return protocol.TelemetryEvent{}, false, nil
@@ -407,31 +510,25 @@ func (r *Receiver) Convert(fr *Frame, now time.Time) (protocol.TelemetryEvent, b
 	if resolver, ok := addrFromBytes(m.ResponseAddress); ok {
 		obs.ResolverIP = resolver.String()
 	}
-	for _, rr := range msg.Answers {
-		owner := qname
-		if n, err := domain.Normalize(rr.Name); err == nil {
-			owner = n
-		}
-		switch rr.Type {
-		case TypeCNAME:
-			if cn, err := domain.Normalize(rr.Target); err == nil {
-				obs.CNAMEChain = append(obs.CNAMEChain, cn)
-			}
-		case TypeA, TypeAAAA:
-			obs.Answers = append(obs.Answers, protocol.DNSRR{
-				Owner:  owner,
-				RRType: TypeString(rr.Type),
-				RData:  rr.Addr.String(),
-				TTLSec: int(min(rr.TTL, 1<<31-1)),
-			})
-		}
+	answers, chain, dropped := attributeAnswers(qname, msg.Answers)
+	obs.Answers, obs.CNAMEChain = answers, chain
+	if dropped > 0 {
+		r.unrelated.Add(int64(dropped))
 	}
 	at := now
-	switch {
-	case m.ResponseTimeSec > 0:
-		at = time.Unix(int64(m.ResponseTimeSec), int64(m.ResponseTimeNsec%1e9)).UTC()
-	case m.QueryTimeSec > 0:
-		at = time.Unix(int64(m.QueryTimeSec), int64(m.QueryTimeNsec%1e9)).UTC()
+	sec, nsec := m.ResponseTimeSec, m.ResponseTimeNsec
+	if sec == 0 {
+		sec, nsec = m.QueryTimeSec, m.QueryTimeNsec
+	}
+	if sec > 0 {
+		// Validate before integer conversion: values beyond year 9999 (or
+		// wrapping int64) cannot be serialized as RFC 3339 and would poison
+		// the agent spool. Invalid sensor time falls back to receipt time.
+		if sec > maxUnixSec || nsec >= 1e9 {
+			r.invalidTime.Add(1)
+		} else {
+			at = time.Unix(int64(sec), int64(nsec)).UTC()
+		}
 	}
 	return protocol.TelemetryEvent{
 		Kind:             protocol.EventKindDNSObservation,
@@ -442,6 +539,72 @@ func (r *Receiver) Convert(fr *Frame, now time.Time) (protocol.TelemetryEvent, b
 		ObservedAt:       at,
 		DNS:              obs,
 	}, true, nil
+}
+
+// attributeAnswers keeps only answer records reachable from qname: A/AAAA
+// records whose owner is qname or a CNAME target reachable from it, and the
+// CNAME chain followed in order. Records with unrelated or unparsable owners
+// (e.g. injected additional names) are dropped and counted.
+func attributeAnswers(qname string, rrs []RR) ([]protocol.DNSRR, []string, int) {
+	type norm struct {
+		rr     RR
+		owner  string
+		target string
+		ok     bool
+	}
+	ns := make([]norm, len(rrs))
+	cnames := map[string]string{}
+	for i, rr := range rrs {
+		owner, err := domain.Normalize(rr.Name)
+		if err != nil {
+			continue
+		}
+		ns[i] = norm{rr: rr, owner: owner, ok: true}
+		if rr.Type == TypeCNAME {
+			t, err := domain.Normalize(rr.Target)
+			if err != nil {
+				ns[i].ok = false
+				continue
+			}
+			ns[i].target = t
+			if _, dup := cnames[owner]; !dup {
+				cnames[owner] = t
+			}
+		}
+	}
+	reach := map[string]bool{qname: true}
+	var chain []string
+	for cur, hops := qname, 0; hops < maxPointerHops; hops++ {
+		next, ok := cnames[cur]
+		if !ok || reach[next] {
+			break
+		}
+		reach[next] = true
+		chain = append(chain, next)
+		cur = next
+	}
+	var out []protocol.DNSRR
+	dropped := 0
+	for _, n := range ns {
+		if !n.ok || !reach[n.owner] {
+			dropped++
+			continue
+		}
+		switch n.rr.Type {
+		case TypeA, TypeAAAA:
+			out = append(out, protocol.DNSRR{
+				Owner:  n.owner,
+				RRType: TypeString(n.rr.Type),
+				RData:  n.rr.Addr.String(),
+				TTLSec: int(min(n.rr.TTL, 1<<31-1)),
+			})
+		case TypeCNAME:
+			if cnames[n.owner] != n.target {
+				dropped++ // a second, conflicting CNAME for the same owner
+			}
+		}
+	}
+	return out, chain, dropped
 }
 
 func addrFromBytes(b []byte) (netip.Addr, bool) {
@@ -511,6 +674,18 @@ func (r *Receiver) FrameErrors() int64 { return r.frameErrors.Load() }
 // RejectedConns counts connections refused over the connection limit.
 func (r *Receiver) RejectedConns() int64 { return r.rejected.Load() }
 
+// InvalidTimes counts frames whose sensor timestamp was outside the
+// serializable range (receipt time was used instead).
+func (r *Receiver) InvalidTimes() int64 { return r.invalidTime.Load() }
+
+// InvalidMessages counts DNS payloads rejected as not a single-question IN
+// response (QR=0, QDCOUNT != 1, or non-IN class).
+func (r *Receiver) InvalidMessages() int64 { return r.invalidMsg.Load() }
+
+// UnrelatedRRs counts answer records dropped because their owner was not
+// the question name or a CNAME target reachable from it.
+func (r *Receiver) UnrelatedRRs() int64 { return r.unrelated.Load() }
+
 // LastError is the most recent listener/connection error.
 func (r *Receiver) LastError() string {
 	r.mu.Lock()
@@ -544,6 +719,12 @@ func (r *Receiver) Status() protocol.Adapter {
 	}
 	if rc := r.RejectedConns(); rc > 0 {
 		notes = append(notes, "rejected_conns="+strconv.FormatInt(rc, 10))
+	}
+	if n := r.InvalidTimes(); n > 0 {
+		notes = append(notes, "invalid_time="+strconv.FormatInt(n, 10))
+	}
+	if n := r.InvalidMessages(); n > 0 {
+		notes = append(notes, "invalid_messages="+strconv.FormatInt(n, 10))
 	}
 	if len(notes) > 0 {
 		st.Status = "degraded"

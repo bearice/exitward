@@ -45,8 +45,48 @@ func Open(ctx context.Context, cfg config.DatabaseConfig) (*Store, error) {
 
 func (s *Store) Driver() string { return "postgres" }
 
+// batchTxKey carries the shared ingest-batch transaction in a context.
+type batchTxKey struct{}
+
+// pgDB is the subset of pgxpool.Pool / pgx.Tx every store method uses.
+// Begin on a pgx.Tx opens a SAVEPOINT, so methods that run their own
+// transaction nest safely (and roll back only their own work) inside a batch.
+type pgDB interface {
+	pgRunner
+	Begin(ctx context.Context) (pgx.Tx, error)
+}
+
+// db returns the shared batch transaction when ctx carries one, else the
+// pool. Every store method routes through it so that, inside WithBatchTx,
+// claim, observation/baseline/review effects and CommitIngestBatch run on
+// one connection and commit (or roll back) atomically, and no method takes
+// a second pool connection that could wait on the batch's own row locks.
+func (s *Store) db(ctx context.Context) pgDB {
+	if tx, ok := ctx.Value(batchTxKey{}).(pgx.Tx); ok && tx != nil {
+		return tx
+	}
+	return s.pool
+}
+
+// WithBatchTx runs fn inside one PostgreSQL transaction shared (via ctx) by
+// every store call, mirroring the SQLite batch transaction: a failure before
+// commit rolls back the ingest claim together with baselines, reviews and
+// other effects, so a retry re-observes first sightings (isNew) and the
+// post-commit enrichment enqueue is not lost. Nested calls reuse the outer
+// transaction; nested store transactions become savepoints.
 func (s *Store) WithBatchTx(ctx context.Context, fn func(ctx context.Context) error) error {
-	return fn(ctx)
+	if tx, ok := ctx.Value(batchTxKey{}).(pgx.Tx); ok && tx != nil {
+		return fn(ctx)
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
+	if err := fn(context.WithValue(ctx, batchTxKey{}, tx)); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
 func (s *Store) Close() error { s.pool.Close(); return nil }
 
@@ -124,7 +164,7 @@ func (s *Store) UpsertAgentHeartbeat(ctx context.Context, a store.AgentRecord) e
 	if a.Role == "" {
 		a.Role = "ingest_only"
 	}
-	_, err := s.pool.Exec(ctx, `
+	_, err := s.db(ctx).Exec(ctx, `
 		INSERT INTO agents (id, network_id, name, role, desired_revision, installed_revision, acked_revision, last_heartbeat_at, health_json)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb)
 		ON CONFLICT (id) DO UPDATE SET
@@ -143,7 +183,7 @@ func (s *Store) ListAgents(ctx context.Context, networkIDs []string) ([]store.Ag
 	if len(networkIDs) == 0 {
 		return []store.AgentRecord{}, nil
 	}
-	rows, err := s.pool.Query(ctx, `
+	rows, err := s.db(ctx).Query(ctx, `
 		SELECT id, network_id, name, role, desired_revision, installed_revision, acked_revision, last_heartbeat_at, health_json::text
 		FROM agents WHERE network_id = ANY($1) ORDER BY id ASC`, networkIDs)
 	if err != nil {
@@ -181,7 +221,7 @@ func (s *Store) UpsertHost(ctx context.Context, h store.HostRecord) error {
 	if h.DisplayName == "" {
 		h.DisplayName = h.ID
 	}
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.db(ctx).Begin(ctx)
 	if err != nil {
 		return err
 	}
@@ -208,7 +248,7 @@ func (s *Store) UpsertHost(ctx context.Context, h store.HostRecord) error {
 
 func (s *Store) GetHost(ctx context.Context, networkID, hostID string) (*store.HostRecord, error) {
 	var h store.HostRecord
-	err := s.pool.QueryRow(ctx, `
+	err := s.db(ctx).QueryRow(ctx, `
 		SELECT id, network_id, display_name, role, mode, protected, agent_autonomy, notes, name_source, created_at, updated_at
 		FROM hosts WHERE network_id = $1 AND id = $2`, networkID, hostID).
 		Scan(&h.ID, &h.NetworkID, &h.DisplayName, &h.Role, &h.Mode, &h.Protected, &h.AgentAutonomy, &h.Notes, &h.NameSource, &h.CreatedAt, &h.UpdatedAt)
@@ -226,7 +266,7 @@ func (s *Store) ListHosts(ctx context.Context, networkIDs []string, limit int) (
 		return []store.HostSummary{}, nil
 	}
 	limit = store.NormalizeLimit(limit, 50, 200)
-	rows, err := s.pool.Query(ctx, `
+	rows, err := s.db(ctx).Query(ctx, `
 		SELECT h.id, h.network_id, h.display_name, h.role, h.mode, h.protected, h.agent_autonomy, h.notes, h.name_source, h.created_at, h.updated_at,
 		       (SELECT COUNT(*) FROM egress_baselines b WHERE b.network_id = h.network_id AND b.host_id = h.id) AS baseline_cnt,
 		       (SELECT COUNT(*) FROM review_items r WHERE r.network_id = h.network_id AND r.host_id = h.id AND r.status IN ('new','enriching','agent_triaged','needs_human')) AS pending_cnt
@@ -250,7 +290,7 @@ func (s *Store) ListHosts(ctx context.Context, networkIDs []string, limit int) (
 		return nil, err
 	}
 	for i := range out {
-		ipRows, err := s.pool.Query(ctx, `
+		ipRows, err := s.db(ctx).Query(ctx, `
 			SELECT ip FROM host_address_bindings
 			WHERE network_id = $1 AND host_id = $2 AND valid_to IS NULL ORDER BY ip ASC`,
 			out[i].NetworkID, out[i].ID)
@@ -281,7 +321,7 @@ func (s *Store) BindHostAddress(ctx context.Context, b store.AddressBinding) err
 	if b.ValidTo != nil && !b.ValidTo.After(b.ValidFrom) {
 		return store.ErrOverlapBinding
 	}
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.db(ctx).Begin(ctx)
 	if err != nil {
 		return err
 	}
@@ -390,7 +430,7 @@ func (s *Store) BindHostAddress(ctx context.Context, b store.AddressBinding) err
 
 func (s *Store) ResolveHostAt(ctx context.Context, networkID, ip string, at time.Time) (*store.HostRecord, error) {
 	var h store.HostRecord
-	err := s.pool.QueryRow(ctx, `
+	err := s.db(ctx).QueryRow(ctx, `
 		SELECT h.id, h.network_id, h.display_name, h.role, h.mode, h.protected, h.agent_autonomy, h.notes, h.created_at, h.updated_at
 		FROM host_address_bindings b
 		JOIN hosts h ON h.network_id = b.network_id AND h.id = b.host_id
@@ -409,7 +449,7 @@ func (s *Store) ResolveHostAt(ctx context.Context, networkID, ip string, at time
 }
 
 func (s *Store) BeginIngestBatch(ctx context.Context, agentID, bootEpoch string, batchSeq int64, payloadSHA256 string, recordCount int) (bool, error) {
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.db(ctx).Begin(ctx)
 	if err != nil {
 		return false, err
 	}
@@ -466,7 +506,7 @@ func (s *Store) BeginIngestBatch(ctx context.Context, agentID, bootEpoch string,
 }
 
 func (s *Store) CommitIngestBatch(ctx context.Context, agentID, bootEpoch string, batchSeq int64) error {
-	_, err := s.pool.Exec(ctx, `
+	_, err := s.db(ctx).Exec(ctx, `
 		UPDATE ingest_batches SET status = 'committed', committed_at = $1
 		WHERE agent_id = $2 AND boot_epoch = $3 AND batch_seq = $4`,
 		time.Now().UTC(), agentID, bootEpoch, batchSeq)
@@ -474,7 +514,7 @@ func (s *Store) CommitIngestBatch(ctx context.Context, agentID, bootEpoch string
 }
 
 func (s *Store) AbortIngestBatch(ctx context.Context, agentID, bootEpoch string, batchSeq int64) error {
-	_, err := s.pool.Exec(ctx, `
+	_, err := s.db(ctx).Exec(ctx, `
 		DELETE FROM ingest_batches
 		WHERE agent_id = $1 AND boot_epoch = $2 AND batch_seq = $3 AND status = 'in_progress'`,
 		agentID, bootEpoch, batchSeq)
@@ -488,7 +528,7 @@ func (s *Store) InsertDNSObservation(ctx context.Context, obs store.DNSObservati
 	if obs.CNAMEJSON == "" {
 		obs.CNAMEJSON = "[]"
 	}
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.db(ctx).Begin(ctx)
 	if err != nil {
 		return err
 	}
@@ -509,7 +549,7 @@ func (s *Store) InsertDNSObservation(ctx context.Context, obs store.DNSObservati
 
 func (s *Store) LookupRecentDNS(ctx context.Context, networkID, hostID, resolvedIP string, at time.Time, maxLookback time.Duration) ([]store.DNSObservationRecord, error) {
 	atUTC := at.UTC()
-	rows, err := s.pool.Query(ctx, `
+	rows, err := s.db(ctx).Query(ctx, `
 		SELECT id, agent_id, network_id, host_id, client_ip, resolver_ip, sensor_source, qname, rrtype, rcode, resolved_ip, cname_chain_json::text, dns_ttl_sec, observed_at, expires_at
 		FROM dns_observations
 		WHERE network_id = $1 AND host_id = $2 AND resolved_ip = $3
@@ -544,7 +584,7 @@ func (s *Store) UpsertFlowSummary(ctx context.Context, f store.FlowSummaryRecord
 		f.State = "closed"
 	}
 	var res store.FlowUpsertResult
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.db(ctx).Begin(ctx)
 	if err != nil {
 		return res, err
 	}
@@ -560,11 +600,11 @@ func (s *Store) UpsertFlowSummary(ctx context.Context, f store.FlowSummaryRecord
 	var prevOut, prevIn int64
 	var prevSNI, prevHost, prevMatched string
 	err = tx.QueryRow(ctx, `
-		SELECT bytes_out, bytes_in, sni, http_host, matched_domain
+		SELECT bytes_out, bytes_in, sni, http_host, matched_domain, duration_sec
 		FROM flow_summaries
 		WHERE network_id = $1 AND agent_id = $2 AND sensor_instance_id = $3 AND sensor_run_id = $4 AND sensor_flow_id = $5`,
 		f.NetworkID, f.AgentID, f.SensorInstanceID, f.SensorRunID, f.SensorFlowID).
-		Scan(&prevOut, &prevIn, &prevSNI, &prevHost, &prevMatched)
+		Scan(&prevOut, &prevIn, &prevSNI, &prevHost, &prevMatched, &res.PrevDurationSec)
 	if err == nil {
 		if f.BytesOut > prevOut {
 			res.DeltaBytesOut = f.BytesOut - prevOut
@@ -609,7 +649,7 @@ func (s *Store) UpsertFlowSummary(ctx context.Context, f store.FlowSummaryRecord
 }
 
 func (s *Store) UpdateFlowMatchedDomain(ctx context.Context, networkID, agentID, sensorInstanceID, sensorRunID, sensorFlowID, matchedDomain string) error {
-	_, err := s.pool.Exec(ctx, `
+	_, err := s.db(ctx).Exec(ctx, `
 		UPDATE flow_summaries SET matched_domain = $1
 		WHERE network_id = $2 AND agent_id = $3 AND sensor_instance_id = $4 AND sensor_run_id = $5 AND sensor_flow_id = $6
 		  AND matched_domain = ''`,
@@ -622,7 +662,7 @@ func (s *Store) LookupFlowDomain(ctx context.Context, networkID, agentID, sensor
 		return "", nil
 	}
 	var matched, sni, httpHost string
-	err := s.pool.QueryRow(ctx, `
+	err := s.db(ctx).QueryRow(ctx, `
 		SELECT matched_domain, sni, http_host
 		FROM flow_summaries
 		WHERE network_id = $1 AND agent_id = $2 AND sensor_instance_id = $3 AND sensor_run_id = $4 AND sensor_flow_id = $5`,
@@ -666,7 +706,7 @@ func (s *Store) ListFlowTimeline(ctx context.Context, q store.FlowTimelineQuery)
 		idx++
 	}
 	args = append(args, limit, q.Offset)
-	rows, err := s.pool.Query(ctx, fmt.Sprintf(`
+	rows, err := s.db(ctx).Query(ctx, fmt.Sprintf(`
 		SELECT id, agent_id, sensor_instance_id, sensor_run_id, sensor_flow_id, capture_point, network_id, host_id, src_ip, src_port, dst_ip, l4_proto, dst_port, sni, http_host, matched_domain, app_proto, bytes_out, bytes_in, duration_sec, started_at, ended_at, state
 		FROM flow_summaries WHERE %s ORDER BY started_at DESC LIMIT $%d OFFSET $%d`,
 		strings.Join(where, " AND "), idx, idx+1), args...)
@@ -694,7 +734,7 @@ func (s *Store) InsertExternalSignal(ctx context.Context, sig store.ExternalSign
 	if sig.RawSummaryJSON == "" {
 		sig.RawSummaryJSON = "{}"
 	}
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.db(ctx).Begin(ctx)
 	if err != nil {
 		return false, err
 	}
@@ -717,7 +757,7 @@ func (s *Store) InsertExternalSignal(ctx context.Context, sig store.ExternalSign
 
 func (s *Store) ListExternalSignalsForHost(ctx context.Context, networkID, hostID string, limit int, includeSuppressed bool) ([]store.ExternalSignalRecord, error) {
 	limit = store.NormalizeLimit(limit, 20, 100)
-	rows, err := s.pool.Query(ctx, `
+	rows, err := s.db(ctx).Query(ctx, `
 		SELECT id, agent_id, sensor_instance_id, sensor_run_id, source_event_id, network_id, host_id, source, signal_type, sensor_flow_id, indicator, domain, domain_source, severity, signature_or_scenario, raw_summary_json::text, observed_at, suppressed_by
 		FROM external_signals WHERE network_id = $1 AND host_id = $2 AND ($4::boolean OR suppressed_by = '')
 		ORDER BY observed_at DESC LIMIT $3`,
@@ -741,7 +781,7 @@ func (s *Store) ListExternalSignalsForHost(ctx context.Context, networkID, hostI
 
 func (s *Store) BaselineExists(ctx context.Context, networkID, hostID, targetType, target, l4Proto string, dstPort int) (bool, error) {
 	var id string
-	err := s.pool.QueryRow(ctx, `
+	err := s.db(ctx).QueryRow(ctx, `
 		SELECT id FROM egress_baselines
 		WHERE network_id = $1 AND host_id = $2 AND target_type = $3 AND target = $4 AND l4_proto = $5 AND dst_port = $6`,
 		networkID, hostID, targetType, target, l4Proto, dstPort).Scan(&id)
@@ -764,7 +804,7 @@ func (s *Store) UpsertBaseline(ctx context.Context, b store.BaselineRecord) (boo
 
 	var isNew bool
 	var existingID, existingSources string
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.db(ctx).Begin(ctx)
 	if err != nil {
 		return false, err
 	}
@@ -774,9 +814,10 @@ func (s *Store) UpsertBaseline(ctx context.Context, b store.BaselineRecord) (boo
 	}
 
 	err = tx.QueryRow(ctx, `
-		INSERT INTO egress_baselines (id, network_id, host_id, target_type, target, etld_plus_one, l4_proto, dst_port, signal_sources, first_seen, last_seen, hit_count, bytes_out_total, bytes_in_total, max_flow_duration_sec, beacon_score)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+		INSERT INTO egress_baselines (id, network_id, host_id, target_type, target, etld_plus_one, l4_proto, dst_port, signal_sources, first_seen, last_seen, hit_count, bytes_out_total, bytes_in_total, max_flow_duration_sec, beacon_score, exempt_only)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
 		ON CONFLICT (network_id, host_id, target_type, target, l4_proto, dst_port) DO UPDATE SET
+			exempt_only = egress_baselines.exempt_only AND EXCLUDED.exempt_only,
 			last_seen = GREATEST(egress_baselines.last_seen, EXCLUDED.last_seen),
 			hit_count = egress_baselines.hit_count + EXCLUDED.hit_count,
 			bytes_out_total = egress_baselines.bytes_out_total + EXCLUDED.bytes_out_total,
@@ -786,7 +827,7 @@ func (s *Store) UpsertBaseline(ctx context.Context, b store.BaselineRecord) (boo
 		RETURNING id, signal_sources, (xmax = 0) AS inserted`,
 		b.ID, b.NetworkID, b.HostID, b.TargetType, b.Target, b.ETLDPlusOne, b.L4Proto, b.DstPort,
 		normSources, b.FirstSeen.UTC(), b.LastSeen.UTC(),
-		inc, b.BytesOutTotal, b.BytesInTotal, b.MaxFlowDurationSec, b.BeaconScore).
+		inc, b.BytesOutTotal, b.BytesInTotal, b.MaxFlowDurationSec, b.BeaconScore, b.ExemptOnly).
 		Scan(&existingID, &existingSources, &isNew)
 	if err != nil {
 		return false, err
@@ -804,7 +845,7 @@ func (s *Store) UpsertBaseline(ctx context.Context, b store.BaselineRecord) (boo
 
 func (s *Store) CountNewBaselinesSince(ctx context.Context, networkID, hostID string, since time.Time) (int, error) {
 	var cnt int
-	err := s.pool.QueryRow(ctx, `
+	err := s.db(ctx).QueryRow(ctx, `
 		SELECT COUNT(*) FROM egress_baselines
 		WHERE network_id = $1 AND host_id = $2 AND first_seen >= $3`,
 		networkID, hostID, since.UTC()).Scan(&cnt)
@@ -834,11 +875,28 @@ func (s *Store) ListBaselines(ctx context.Context, q store.BaselineQuery) ([]sto
 		args = append(args, "%"+q.Search+"%")
 		idx++
 	}
-	args = append(args, limit, q.Offset)
-	rows, err := s.pool.Query(ctx, fmt.Sprintf(`
-		SELECT id, network_id, host_id, target_type, target, etld_plus_one, l4_proto, dst_port, signal_sources, first_seen, last_seen, hit_count, bytes_out_total, bytes_in_total, max_flow_duration_sec, beacon_score
-		FROM egress_baselines WHERE %s ORDER BY last_seen DESC LIMIT $%d OFFSET $%d`,
-		strings.Join(where, " AND "), idx, idx+1), args...)
+	if q.ExactTarget != "" {
+		where = append(where, fmt.Sprintf("target = $%d", idx))
+		args = append(args, q.ExactTarget)
+		idx++
+	}
+	if q.FanoutOnly {
+		where = append(where, "signal_sources <> 'dns' AND NOT exempt_only")
+	}
+	order, offset := "last_seen DESC", q.Offset
+	if q.ByID {
+		order, offset = "id ASC", 0
+		if q.AfterID != "" {
+			where = append(where, fmt.Sprintf("id > $%d", idx))
+			args = append(args, q.AfterID)
+			idx++
+		}
+	}
+	args = append(args, limit, offset)
+	rows, err := s.db(ctx).Query(ctx, fmt.Sprintf(`
+		SELECT id, network_id, host_id, target_type, target, etld_plus_one, l4_proto, dst_port, signal_sources, first_seen, last_seen, hit_count, bytes_out_total, bytes_in_total, max_flow_duration_sec, beacon_score, exempt_only
+		FROM egress_baselines WHERE %s ORDER BY %s LIMIT $%d OFFSET $%d`,
+		strings.Join(where, " AND "), order, idx, idx+1), args...)
 	if err != nil {
 		return nil, err
 	}
@@ -848,7 +906,7 @@ func (s *Store) ListBaselines(ctx context.Context, q store.BaselineQuery) ([]sto
 		var r store.BaselineRecord
 		if err := rows.Scan(&r.ID, &r.NetworkID, &r.HostID, &r.TargetType, &r.Target, &r.ETLDPlusOne,
 			&r.L4Proto, &r.DstPort, &r.SignalSources, &r.FirstSeen, &r.LastSeen, &r.HitCount,
-			&r.BytesOutTotal, &r.BytesInTotal, &r.MaxFlowDurationSec, &r.BeaconScore); err != nil {
+			&r.BytesOutTotal, &r.BytesInTotal, &r.MaxFlowDurationSec, &r.BeaconScore, &r.ExemptOnly); err != nil {
 			return nil, err
 		}
 		out = append(out, r)
@@ -874,7 +932,7 @@ func (s *Store) UpsertActiveReview(ctx context.Context, r store.ReviewItemRecord
 	if r.EvidenceJSON == "" {
 		r.EvidenceJSON = "{}"
 	}
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.db(ctx).Begin(ctx)
 	if err != nil {
 		return false, nil, err
 	}
@@ -934,7 +992,7 @@ func (s *Store) UpsertActiveReview(ctx context.Context, r store.ReviewItemRecord
 
 func (s *Store) CountActiveReviews(ctx context.Context, networkID, hostID string) (int, error) {
 	var cnt int
-	err := s.pool.QueryRow(ctx, `
+	err := s.db(ctx).QueryRow(ctx, `
 		SELECT COUNT(*) FROM review_items
 		WHERE network_id = $1 AND host_id = $2 AND status IN ('new','enriching','agent_triaged','needs_human')`,
 		networkID, hostID).Scan(&cnt)
@@ -979,11 +1037,23 @@ func (s *Store) ListReviewItems(ctx context.Context, q store.ReviewQuery) ([]sto
 		args = append(args, q.TriggerReason)
 		idx++
 	}
-	args = append(args, limit, q.Offset)
-	rows, err := s.pool.Query(ctx, fmt.Sprintf(`
+	if q.ActiveOnly {
+		where = append(where, "status IN ('new', 'enriching', 'agent_triaged', 'needs_human')")
+	}
+	reviewOrder, reviewOffset := "risk_score DESC, updated_at DESC", q.Offset
+	if q.ByID {
+		reviewOrder, reviewOffset = "id ASC", 0
+		if q.AfterID != "" {
+			where = append(where, fmt.Sprintf("id > $%d", idx))
+			args = append(args, q.AfterID)
+			idx++
+		}
+	}
+	args = append(args, limit, reviewOffset)
+	rows, err := s.db(ctx).Query(ctx, fmt.Sprintf(`
 		SELECT id, network_id, host_id, target_type, target, l4_proto, dst_port, trigger_reasons_json::text, status, risk_score, version, evidence_digest, evidence_json::text, occurrence_count, created_at, updated_at, resolved_at, resolved_by, resolution, resolution_note
-		FROM review_items WHERE %s ORDER BY risk_score DESC, updated_at DESC LIMIT $%d OFFSET $%d`,
-		strings.Join(where, " AND "), idx, idx+1), args...)
+		FROM review_items WHERE %s ORDER BY %s LIMIT $%d OFFSET $%d`,
+		strings.Join(where, " AND "), reviewOrder, idx, idx+1), args...)
 	if err != nil {
 		return nil, err
 	}
@@ -1009,7 +1079,7 @@ func (s *Store) GetReviewDetail(ctx context.Context, networkIDs []string, review
 	}
 	var r store.ReviewItemRecord
 	var reasonsRaw string
-	err := s.pool.QueryRow(ctx, `
+	err := s.db(ctx).QueryRow(ctx, `
 		SELECT id, network_id, host_id, target_type, target, l4_proto, dst_port, trigger_reasons_json::text, status, risk_score, version, evidence_digest, evidence_json::text, occurrence_count, created_at, updated_at, resolved_at, resolved_by, resolution, resolution_note
 		FROM review_items WHERE id = $1 AND network_id = ANY($2)`, reviewID, networkIDs).
 		Scan(&r.ID, &r.NetworkID, &r.HostID, &r.TargetType, &r.Target, &r.L4Proto, &r.DstPort,
@@ -1024,7 +1094,7 @@ func (s *Store) GetReviewDetail(ctx context.Context, networkIDs []string, review
 	r.TriggerReasons = store.UnmarshalStringSlice(reasonsRaw)
 	host, _ := s.GetHost(ctx, r.NetworkID, r.HostID)
 	signals, _ := s.ListExternalSignalsForHost(ctx, r.NetworkID, r.HostID, 20, false)
-	aRows, err := s.pool.Query(ctx, `
+	aRows, err := s.db(ctx).Query(ctx, `
 		SELECT id, review_item_id, actor_type, actor_id, provider, model_name, prompt_version, evidence_digest, recommended_action, risk_score, confidence, reasoning, evidence_refs_json::text, created_at
 		FROM agent_assessments WHERE review_item_id = $1 ORDER BY created_at DESC LIMIT 20`, reviewID)
 	if err != nil {
@@ -1060,7 +1130,7 @@ func (s *Store) InsertAssessment(ctx context.Context, a store.AssessmentRecord) 
 	if a.EvidenceRefsJSON == "" {
 		a.EvidenceRefsJSON = "[]"
 	}
-	_, err := s.pool.Exec(ctx, `
+	_, err := s.db(ctx).Exec(ctx, `
 		INSERT INTO agent_assessments (id, review_item_id, actor_type, actor_id, provider, model_name, prompt_version, evidence_digest, recommended_action, risk_score, confidence, reasoning, evidence_refs_json, created_at)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13::jsonb, $14)`,
 		a.ID, a.ReviewItemID, a.ActorType, a.ActorID, a.Provider, a.ModelName, a.PromptVersion,
@@ -1086,7 +1156,7 @@ func (s *Store) ListPolicyRules(ctx context.Context, networkIDs []string, scopeT
 		args = append(args, scopeID)
 		idx++
 	}
-	rows, err := s.pool.Query(ctx, fmt.Sprintf(`
+	rows, err := s.db(ctx).Query(ctx, fmt.Sprintf(`
 		SELECT `+pgRuleCols+`
 		FROM policy_rules WHERE %s ORDER BY created_at DESC LIMIT 200`, strings.Join(where, " AND ")), args...)
 	if err != nil {
@@ -1097,7 +1167,7 @@ func (s *Store) ListPolicyRules(ctx context.Context, networkIDs []string, scopeT
 }
 
 func (s *Store) ListActivePolicyRules(ctx context.Context, networkID string, now time.Time) ([]store.PolicyRuleRecord, error) {
-	rows, err := s.pool.Query(ctx, `
+	rows, err := s.db(ctx).Query(ctx, `
 		SELECT `+pgRuleCols+`
 		FROM policy_rules
 		WHERE network_id = $1 AND enabled = TRUE AND revoked_at IS NULL AND expired_at IS NULL
@@ -1131,7 +1201,7 @@ func (s *Store) ListAuditLog(ctx context.Context, networkIDs []string, limit int
 		return []store.PolicyAuditRecord{}, nil
 	}
 	limit = store.NormalizeLimit(limit, 50, 200)
-	rows, err := s.pool.Query(ctx, `
+	rows, err := s.db(ctx).Query(ctx, `
 		SELECT id, network_id, revision, actor_type, actor_id, token_id, request_id, idempotency_key, action, target_ref, old_value_json::text, new_value_json::text, reason, created_at, assessment_id, proposal_hash
 		FROM policy_audit_log WHERE network_id = ANY($1) ORDER BY created_at DESC LIMIT $2`, networkIDs, limit)
 	if err != nil {
@@ -1162,7 +1232,7 @@ func (s *Store) EnqueueAlert(ctx context.Context, a store.AlertOutboxRecord) (bo
 	if a.NextAttempt.IsZero() {
 		a.NextAttempt = now
 	}
-	tag, err := s.pool.Exec(ctx, `
+	tag, err := s.db(ctx).Exec(ctx, `
 		INSERT INTO alert_outbox (id, network_id, review_item_id, dedup_key, severity, title, body, status, attempts, last_error, next_attempt, created_at)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, 'pending', 0, '', $8, $9)
 		ON CONFLICT (dedup_key) DO NOTHING`,
@@ -1178,7 +1248,7 @@ func (s *Store) ClaimPendingAlerts(ctx context.Context, limit int, now time.Time
 	if lease <= 0 {
 		lease = 2 * time.Minute
 	}
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.db(ctx).Begin(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -1220,18 +1290,18 @@ func (s *Store) ClaimPendingAlerts(ctx context.Context, limit int, now time.Time
 func (s *Store) MarkAlertResult(ctx context.Context, id string, sent bool, errMsg string, nextRetry *time.Time) error {
 	now := time.Now().UTC()
 	if sent {
-		_, err := s.pool.Exec(ctx, `
+		_, err := s.db(ctx).Exec(ctx, `
 			UPDATE alert_outbox SET status = 'sent', attempts = attempts + 1, last_error = '', sent_at = $1
 			WHERE id = $2 AND status = 'pending'`, now, id)
 		return err
 	}
 	if nextRetry != nil {
-		_, err := s.pool.Exec(ctx, `
+		_, err := s.db(ctx).Exec(ctx, `
 			UPDATE alert_outbox SET status = 'pending', attempts = attempts + 1, last_error = $1, next_attempt = $2
 			WHERE id = $3 AND status = 'pending'`, errMsg, nextRetry.UTC(), id)
 		return err
 	}
-	_, err := s.pool.Exec(ctx, `
+	_, err := s.db(ctx).Exec(ctx, `
 		UPDATE alert_outbox SET status = 'failed', attempts = attempts + 1, last_error = $1, next_attempt = $2
 		WHERE id = $3 AND status = 'pending'`, errMsg, now, id)
 	return err

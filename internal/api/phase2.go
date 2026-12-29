@@ -127,7 +127,7 @@ func writePolicyError(w http.ResponseWriter, err error) {
 		writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"error": err.Error(), "code": "renewal_cap"})
 	case errors.Is(err, store.ErrIdempotencyConflict), errors.Is(err, store.ErrStaleReview), errors.Is(err, store.ErrStateConflict),
 		errors.Is(err, policy.ErrConfirmationInvalid), errors.Is(err, store.ErrNonceReused), errors.Is(err, policy.ErrDenyShadow),
-		errors.Is(err, policy.ErrHostChanged):
+		errors.Is(err, policy.ErrHostChanged), errors.Is(err, policy.ErrSelectionChanged):
 		writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error(), "code": errCode(err)})
 	default:
 		writeError(w, http.StatusInternalServerError, err.Error())
@@ -144,6 +144,8 @@ func errCode(err error) string {
 		return "stale_review"
 	case errors.Is(err, policy.ErrHostChanged):
 		return "stale_host"
+	case errors.Is(err, policy.ErrSelectionChanged):
+		return "selection_changed"
 	case errors.Is(err, store.ErrStateConflict):
 		return "state_conflict"
 	case errors.Is(err, policy.ErrConfirmationInvalid):

@@ -267,3 +267,4 @@ crowdsec_lapi:
   poll_interval_sec: 60
   timeout_sec: 30
   max_response_bytes: 67108864 # 64 MiB cap on one stream response
+  resync_interval_sec: 3600    # periodic startup=true full reconciliation (any failed poll also forces one)

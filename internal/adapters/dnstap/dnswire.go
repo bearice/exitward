@@ -59,6 +59,8 @@ type DNSMessage struct {
 	RCode    int
 	QName    string
 	QType    uint16
+	QClass   uint16
+	QDCount  int
 	Answers  []RR
 }
 
@@ -75,6 +77,7 @@ func ParseDNS(msg []byte) (*DNSMessage, error) {
 	}
 	qd := int(binary.BigEndian.Uint16(msg[4:]))
 	an := int(binary.BigEndian.Uint16(msg[6:]))
+	out.QDCount = qd
 	off := dnsHeaderLength
 	for i := 0; i < qd; i++ {
 		name, next, err := readName(msg, off)
@@ -87,6 +90,7 @@ func ParseDNS(msg []byte) (*DNSMessage, error) {
 		if i == 0 {
 			out.QName = name
 			out.QType = binary.BigEndian.Uint16(msg[next:])
+			out.QClass = binary.BigEndian.Uint16(msg[next+2:])
 		}
 		off = next + 4
 	}

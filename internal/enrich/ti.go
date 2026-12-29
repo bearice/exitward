@@ -1,7 +1,6 @@
 package enrich
 
 import (
-	"bufio"
 	"bytes"
 	"encoding/json"
 	"fmt"
@@ -148,7 +147,7 @@ func (m *TIMatcher) refresh(force bool) {
 		if st != nil && st.set != nil && st.size == fi.Size() && st.modTime.Equal(fi.ModTime()) {
 			continue
 		}
-		set, err := loadTIFile(p, m.maxBytes)
+		set, skipped, err := loadTIFile(p, m.maxBytes)
 		if st == nil {
 			st = &tiFileState{}
 			m.files[p] = st
@@ -158,6 +157,10 @@ func (m *TIMatcher) refresh(force bool) {
 			continue
 		}
 		st.size, st.modTime, st.set, st.err = fi.Size(), fi.ModTime(), set, ""
+		if skipped > 0 {
+			// Loaded, but degraded: surface the skipped records explicitly.
+			st.err = fmt.Sprintf("skipped %d line(s) longer than %d bytes", skipped, tiMaxLineBytes)
+		}
 		changed = true
 	}
 	if changed {
@@ -221,31 +224,47 @@ func (s *tiSet) finalize() {
 	sort.Sort(sort.Reverse(sort.IntSlice(s.bits6)))
 }
 
-func loadTIFile(path string, maxBytes int64) (*tiSet, error) {
+// tiMaxLineBytes bounds one feed record. Longer lines are skipped (and
+// reported) without stopping the rest of the file.
+const tiMaxLineBytes = 64 << 10
+
+func loadTIFile(path string, maxBytes int64) (*tiSet, int, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	defer f.Close()
 	body, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	if int64(len(body)) > maxBytes {
-		return nil, fmt.Errorf("feed exceeds %d bytes", maxBytes)
+		return nil, 0, fmt.Errorf("feed exceeds %d bytes", maxBytes)
 	}
-	return parseTIFeed(body, filepath.Base(path)), nil
+	set, skipped := parseTIFeed(body, filepath.Base(path))
+	return set, skipped, nil
 }
 
 // parseTIFeed parses one indicator per line. Blank lines and '#' comments are
 // skipped; hosts-file style "0.0.0.0 bad.example" lines use the second field.
-// Unparseable lines are ignored.
-func parseTIFeed(body []byte, feed string) *tiSet {
+// Unparseable lines are ignored. Lines longer than tiMaxLineBytes are skipped
+// and counted (the parser resumes at the next newline), so one oversized
+// record can never silently truncate the rest of the feed.
+func parseTIFeed(body []byte, feed string) (*tiSet, int) {
 	set := newTISet()
-	sc := bufio.NewScanner(bytes.NewReader(body))
-	sc.Buffer(make([]byte, 0, 4096), 64<<10)
-	for sc.Scan() {
-		line := sc.Text()
+	skipped := 0
+	for len(body) > 0 {
+		var raw []byte
+		if i := bytes.IndexByte(body, '\n'); i >= 0 {
+			raw, body = body[:i], body[i+1:]
+		} else {
+			raw, body = body, nil
+		}
+		if len(raw) > tiMaxLineBytes {
+			skipped++
+			continue
+		}
+		line := strings.TrimSuffix(string(raw), "\r")
 		if i := strings.IndexByte(line, '#'); i >= 0 {
 			line = line[:i]
 		}
@@ -289,7 +308,7 @@ func parseTIFeed(body []byte, feed string) *tiSet {
 		}
 	}
 	set.finalize()
-	return set
+	return set, skipped
 }
 
 // unmapBits returns 96 for IPv4-mapped IPv6 addresses so ::ffff:a.b.c.d/120

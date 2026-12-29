@@ -86,11 +86,11 @@ func pgRevokeSuppression(ctx context.Context, db pgRunner, networkID, id, by str
 }
 
 func (s *Store) CreateSignalSuppression(ctx context.Context, rec store.SignalSuppressionRecord) error {
-	return pgInsertSuppression(ctx, s.pool, rec)
+	return pgInsertSuppression(ctx, s.db(ctx), rec)
 }
 
 func (s *Store) GetSignalSuppression(ctx context.Context, networkID, id string) (*store.SignalSuppressionRecord, error) {
-	return pgGetSuppression(ctx, s.pool, networkID, id)
+	return pgGetSuppression(ctx, s.db(ctx), networkID, id)
 }
 
 func (s *Store) ListSignalSuppressions(ctx context.Context, q store.SignalSuppressionQuery) ([]store.SignalSuppressionRecord, error) {
@@ -112,7 +112,7 @@ func (s *Store) ListSignalSuppressions(ctx context.Context, q store.SignalSuppre
 		where = append(where, "revoked_at IS NULL AND (expires_at IS NULL OR expires_at > $"+strconv.Itoa(len(args))+")")
 	}
 	args = append(args, store.NormalizeLimit(q.Limit, 200, 500))
-	rows, err := s.pool.Query(ctx, `
+	rows, err := s.db(ctx).Query(ctx, `
 		SELECT `+pgSuppressionCols+` FROM signal_suppressions
 		WHERE `+strings.Join(where, " AND ")+` ORDER BY created_at DESC LIMIT $`+strconv.Itoa(len(args)), args...)
 	if err != nil {
@@ -125,7 +125,7 @@ func (s *Store) ListActiveSignalSuppressions(ctx context.Context, networkID stri
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
-	rows, err := s.pool.Query(ctx, `
+	rows, err := s.db(ctx).Query(ctx, `
 		SELECT `+pgSuppressionCols+` FROM signal_suppressions
 		WHERE network_id = $1 AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > $2)
 		ORDER BY created_at ASC, id ASC`, networkID, now.UTC())
@@ -136,11 +136,11 @@ func (s *Store) ListActiveSignalSuppressions(ctx context.Context, networkID stri
 }
 
 func (s *Store) RevokeSignalSuppression(ctx context.Context, networkID, id, revokedBy string, revokedAt time.Time) error {
-	return pgRevokeSuppression(ctx, s.pool, networkID, id, revokedBy, revokedAt)
+	return pgRevokeSuppression(ctx, s.db(ctx), networkID, id, revokedBy, revokedAt)
 }
 
 func (s *Store) RecordSignalSuppressionHit(ctx context.Context, id string, hitAt time.Time) error {
-	_, err := s.pool.Exec(ctx, `
+	_, err := s.db(ctx).Exec(ctx, `
 		UPDATE signal_suppressions
 		SET hit_count = hit_count + 1,
 		    last_hit_at = CASE WHEN last_hit_at IS NULL OR last_hit_at < $1 THEN $1 ELSE last_hit_at END

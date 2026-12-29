@@ -28,12 +28,12 @@ import (
 // ExitwardProvenance is the origin / scenario prefix of Exitward's own exports.
 const ExitwardProvenance = "exitward"
 
-// fallbackAfterErrors is the number of consecutive failed polls after which
-// the next poll re-establishes state with a startup=true full sync.
-const fallbackAfterErrors = 3
-
 // ErrResponseTooLarge reports a stream body above max_response_bytes.
 var ErrResponseTooLarge = errors.New("crowdsec lapi response exceeds max_response_bytes")
+
+// ErrMalformedResponse reports a stream body that is not the expected
+// {"new": [...]|null, "deleted": [...]|null} envelope.
+var ErrMalformedResponse = errors.New("crowdsec lapi response is not a decision stream envelope")
 
 // Decision is one entry of the LAPI decision stream.
 type Decision struct {
@@ -94,6 +94,7 @@ type Poller struct {
 
 	mu          sync.Mutex
 	needFull    bool
+	lastFull    time.Time
 	generation  int64
 	stats       Stats
 	streamURL   string
@@ -160,11 +161,15 @@ func (p *Poller) Run(ctx context.Context, onErr func(error)) {
 	}
 }
 
-// PollOnce performs one stream request (startup=true on the first poll and
-// after persistent errors, otherwise an incremental delta) and applies it.
+// PollOnce performs one stream request and applies it. It requests a
+// startup=true full snapshot on the first poll, immediately after ANY failed
+// poll (the stream is relative to the last pull, so a lost/ambiguous delta
+// can only be recovered by a full resync), and every resync_interval_sec;
+// otherwise an incremental delta. Existing rows are retained until a valid
+// full snapshot commits atomically.
 func (p *Poller) PollOnce(ctx context.Context) error {
 	p.mu.Lock()
-	full := p.needFull
+	full := p.needFull || p.now().Sub(p.lastFull) >= time.Duration(p.cfg.ResyncIntervalSec)*time.Second
 	p.mu.Unlock()
 
 	resp, err := p.fetch(ctx, full)
@@ -179,19 +184,19 @@ func (p *Poller) PollOnce(ctx context.Context) error {
 		p.stats.Errors++
 		p.stats.ConsecutiveErrors++
 		p.stats.LastError = err.Error()
-		if p.stats.ConsecutiveErrors >= fallbackAfterErrors {
-			// LAPI may have lost our bouncer cursor (or we missed a delta):
-			// rebuild state from scratch on the next successful poll.
-			p.needFull = true
-		}
+		// LAPI may already have advanced our bouncer cursor (failed apply,
+		// ambiguous read, decode or size error): the delta is lost, so the
+		// next poll must rebuild state with a full snapshot.
+		p.needFull = true
 		return err
 	}
 	p.stats.ConsecutiveErrors = 0
-	p.stats.LastError = ""
 	p.stats.LastSuccess = p.now()
 	if full {
 		p.stats.FullSyncs++
 		p.needFull = false
+		p.lastFull = p.now()
+		p.stats.LastError = ""
 	}
 	return nil
 }
@@ -220,6 +225,30 @@ func (p *Poller) fetch(ctx context.Context, startup bool) (*StreamResponse, erro
 	}
 	if int64(len(body)) > p.maxBodySize {
 		return nil, ErrResponseTooLarge
+	}
+	return decodeStream(body)
+}
+
+// decodeStream validates the envelope before decoding: the body must be a
+// JSON object carrying both "new" and "deleted" as arrays or null (CrowdSec
+// encodes empty lists as null). A top-level null, a non-object, or an
+// unrelated object is rejected instead of decoding to an empty snapshot.
+func decodeStream(body []byte) (*StreamResponse, error) {
+	var env map[string]json.RawMessage
+	if err := json.Unmarshal(body, &env); err != nil {
+		return nil, fmt.Errorf("crowdsec lapi decode: %w", err)
+	}
+	if env == nil {
+		return nil, fmt.Errorf("%w: null body", ErrMalformedResponse)
+	}
+	for _, k := range []string{"new", "deleted"} {
+		raw, ok := env[k]
+		if !ok {
+			return nil, fmt.Errorf("%w: missing %q", ErrMalformedResponse, k)
+		}
+		if t := strings.TrimSpace(string(raw)); t != "null" && !strings.HasPrefix(t, "[") {
+			return nil, fmt.Errorf("%w: %q is not an array", ErrMalformedResponse, k)
+		}
 	}
 	var sr StreamResponse
 	if err := json.Unmarshal(body, &sr); err != nil {

@@ -301,7 +301,8 @@
       return res;
     } catch (err) {
       if (err instanceof AuthError) { logout(err.message); return null; }
-      const hint = err.code === 'stale_review' || err.code === 'state_conflict' || err.code === 'stale_host' ? ' — reload and retry' : '';
+      const hint = err.code === 'stale_review' || err.code === 'state_conflict' || err.code === 'stale_host' ? ' — reload and retry'
+        : err.code === 'selection_changed' ? ' — the matching reviews changed; preview again' : '';
       toast(err.message + hint, true);
       return null;
     }
@@ -1047,6 +1048,26 @@
   const canBulkDismiss = () => canWrite() && !!(state.me.features && state.me.features.bulk_review_dismiss) && (can('triage') || can('policy_admin'));
   // Network for a bulk filter action: the selected scope, or the token's only network.
   const bulkNetwork = () => state.net || (state.me && (state.me.networks || []).length === 1 ? state.me.networks[0] : '');
+  // BEGIN bulkFilterRequest (pure; exercised by internal/console_e2e_test.go)
+  // Server-side bulk filter body for the Reviews view. A single active status
+  // chip (New, Needs Human, ...) is sent as filter.status so the dismissal never
+  // broadens to every active review; only "Open" means all active statuses.
+  function bulkFilterRequest(params, status, net, maxLimit) {
+    const filter = {};
+    if (status && status !== 'open') filter.status = status;
+    if (params.host_id) filter.host_id = params.host_id;
+    if (params.reason) filter.trigger_reason = params.reason;
+    if (params.target_type) filter.target_type = params.target_type;
+    const narrowed = Object.keys(filter).length > 0;
+    const body = { network_id: net, limit: maxLimit };
+    if (narrowed) body.filter = filter;
+    else body.confirm_all_in_network = true;
+    const desc = narrowed
+      ? `All active reviews in ${net} matching ${Object.entries(filter).map(([k, v]) => `${k}=${v}`).join(', ')}.`
+      : `EVERY active review in network ${net} (no narrowing filter).`;
+    return { body, desc };
+  }
+  // END bulkFilterRequest
 
   async function viewReviews({ signal, params, alive }) {
     const status = params.status || 'open';
@@ -1142,7 +1163,9 @@
       if (!pv.selected_count) { toast('No active reviews match'); return null; }
       const choice = await bulkConfirmModal(pv, describe);
       if (!choice || !alive()) { if (!choice) toast('Cancelled'); return null; }
-      const req = { ...body, reason: choice.reason, expected_count: pv.selected_count };
+      // expected_selection_digest binds execution to the exact previewed rows
+      // (id, host, version, evidence); drift returns 409 and needs a new preview.
+      const req = { ...body, reason: choice.reason, expected_count: pv.selected_count, expected_selection_digest: pv.selection_digest || '' };
       if (choice.token) req.confirmation_token = choice.token;
       return policyWrite('POST', '/api/v1/reviews/bulk-dismiss', req, { success: 'Dismissed' });
     }
@@ -1167,18 +1190,7 @@
 
     async function dismissMatching() {
       if (filterBlocker()) return;
-      const net = bulkNetwork();
-      const filter = {};
-      if (params.host_id) filter.host_id = params.host_id;
-      if (params.reason) filter.trigger_reason = params.reason;
-      if (params.target_type) filter.target_type = params.target_type;
-      const narrowed = Object.keys(filter).length > 0;
-      const body = { network_id: net, limit: BULK_MAX_LIMIT };
-      if (narrowed) body.filter = filter;
-      else body.confirm_all_in_network = true;
-      const desc = narrowed
-        ? `All active reviews in ${net} matching ${Object.entries(filter).map(([k, v]) => `${k}=${v}`).join(', ')}.`
-        : `EVERY active review in network ${net} (no narrowing filter).`;
+      const { body, desc } = bulkFilterRequest(params, status, bulkNetwork(), BULK_MAX_LIMIT);
       const res = await runBulk(body, desc);
       if (res && alive()) render({ silent: true });
     }

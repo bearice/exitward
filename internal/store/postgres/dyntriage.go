@@ -53,7 +53,7 @@ func pgGetExemption(ctx context.Context, db pgRunner, networkID, id string) (*st
 }
 
 func (s *Store) GetFlowExemption(ctx context.Context, networkID, id string) (*store.FlowExemptionRecord, error) {
-	return pgGetExemption(ctx, s.pool, networkID, id)
+	return pgGetExemption(ctx, s.db(ctx), networkID, id)
 }
 
 func (s *Store) ListFlowExemptions(ctx context.Context, q store.FlowExemptionQuery) ([]store.FlowExemptionRecord, error) {
@@ -75,7 +75,7 @@ func (s *Store) ListFlowExemptions(ctx context.Context, q store.FlowExemptionQue
 		where = append(where, "revoked_at IS NULL AND (expires_at IS NULL OR expires_at > $"+strconv.Itoa(len(args))+")")
 	}
 	args = append(args, store.NormalizeLimit(q.Limit, 200, 500))
-	rows, err := s.pool.Query(ctx, `
+	rows, err := s.db(ctx).Query(ctx, `
 		SELECT `+pgExemptionCols+` FROM flow_exemptions
 		WHERE `+strings.Join(where, " AND ")+` ORDER BY created_at DESC, id DESC LIMIT $`+strconv.Itoa(len(args)), args...)
 	if err != nil {
@@ -88,7 +88,7 @@ func (s *Store) ListActiveFlowExemptions(ctx context.Context, networkID string, 
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
-	rows, err := s.pool.Query(ctx, `
+	rows, err := s.db(ctx).Query(ctx, `
 		SELECT `+pgExemptionCols+` FROM flow_exemptions
 		WHERE network_id = $1 AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > $2)
 		ORDER BY created_at ASC, id ASC`, networkID, now.UTC())
@@ -173,7 +173,7 @@ func pgGetTriageSettings(ctx context.Context, db pgRunner, networkID string) (*s
 }
 
 func (s *Store) GetNetworkTriageSettings(ctx context.Context, networkID string) (*store.NetworkTriageSettingsRecord, error) {
-	return pgGetTriageSettings(ctx, s.pool, networkID)
+	return pgGetTriageSettings(ctx, s.db(ctx), networkID)
 }
 
 func (p *policyTx) GetNetworkTriageSettings(ctx context.Context, networkID string) (*store.NetworkTriageSettingsRecord, error) {
@@ -231,7 +231,7 @@ func pgGetAlertFilter(ctx context.Context, db pgRunner, networkID, id string) (*
 }
 
 func (s *Store) GetAgentAlertFilter(ctx context.Context, networkID, id string) (*store.AgentAlertFilterRecord, error) {
-	return pgGetAlertFilter(ctx, s.pool, networkID, id)
+	return pgGetAlertFilter(ctx, s.db(ctx), networkID, id)
 }
 
 func (s *Store) ListAgentAlertFilters(ctx context.Context, q store.AgentAlertFilterQuery) ([]store.AgentAlertFilterRecord, error) {
@@ -242,7 +242,7 @@ func (s *Store) ListAgentAlertFilters(ctx context.Context, q store.AgentAlertFil
 	if !q.IncludeInactive {
 		where += " AND revoked_at IS NULL"
 	}
-	rows, err := s.pool.Query(ctx, `
+	rows, err := s.db(ctx).Query(ctx, `
 		SELECT `+pgAlertFilterCols+` FROM agent_alert_filters WHERE `+where+` ORDER BY created_at DESC, id DESC LIMIT $2`,
 		q.NetworkIDs, store.NormalizeLimit(q.Limit, 200, 500))
 	if err != nil {
@@ -252,7 +252,7 @@ func (s *Store) ListAgentAlertFilters(ctx context.Context, q store.AgentAlertFil
 }
 
 func (s *Store) ListActiveAgentAlertFilters(ctx context.Context, networkID string) ([]store.AgentAlertFilterRecord, error) {
-	rows, err := s.pool.Query(ctx, `
+	rows, err := s.db(ctx).Query(ctx, `
 		SELECT `+pgAlertFilterCols+` FROM agent_alert_filters
 		WHERE network_id = $1 AND revoked_at IS NULL ORDER BY created_at ASC, id ASC`, networkID)
 	if err != nil {

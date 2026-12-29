@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"net/netip"
 	"slices"
@@ -64,8 +65,17 @@ func beaconCV(st store.BeaconStats) float64 {
 // scoreBeacon updates the Welford inter-arrival accumulator for a newly seen
 // flow and raises beacon_suspected when regular periodicity first crosses the
 // threshold, or when a raw-IP flow is a sustained long-duration tunnel.
-func (e *Engine) scoreBeacon(ctx context.Context, host *store.HostRecord, targetType, target, proto string, port int, flowStart time.Time, durSec int, inserted bool) error {
-	if !inserted || host == nil {
+//
+// Periodic sampling happens once per flow (inserted). The long-tunnel
+// threshold is evaluated separately on the first duration transition across
+// it, so with conntrack emit_new the closing (or an updated) summary of an
+// already-seen flow still raises a long tunnel (prevDurSec is the duration
+// stored before this sighting).
+func (e *Engine) scoreBeacon(ctx context.Context, host *store.HostRecord, targetType, target, proto string, port int, flowStart time.Time, durSec int, inserted bool, prevDurSec int) error {
+	if host == nil {
+		return nil
+	}
+	if !inserted && (targetType != "raw_ip" || durSec <= prevDurSec) {
 		return nil
 	}
 	ts, err := e.triageSettings(ctx, host.NetworkID)
@@ -79,7 +89,18 @@ func (e *Engine) scoreBeacon(ctx context.Context, host *store.HostRecord, target
 	if proto == "" {
 		proto = "tcp"
 	}
-	longTunnel := targetType == "raw_ip" && durSec >= bc.LongTunnelSec
+	longTunnel := targetType == "raw_ip" && durSec >= bc.LongTunnelSec && (inserted || prevDurSec < bc.LongTunnelSec)
+	if !inserted {
+		if !longTunnel {
+			return nil
+		}
+		// Duration transition on an already-sampled flow: no new periodic
+		// sample, only the long-tunnel trigger.
+		return e.raiseReviewAndAlert(ctx, host, targetType, target, proto, port, &anomalyTrigger{
+			reasons: []string{"beacon_suspected"}, risk: 70, severity: "high",
+			evidence: map[string]any{"long_tunnel": true, "duration_sec": durSec},
+		}, flowStart)
+	}
 	prevScore := 0.0
 	st, err := e.store.UpdateBeaconStats(ctx, store.BaselineKey{
 		NetworkID: host.NetworkID, HostID: host.ID, TargetType: targetType, Target: target, L4Proto: proto, DstPort: port,
@@ -261,11 +282,138 @@ func decodeTIMatches(s string) []tiMatch {
 	return out
 }
 
-// sameJSON reports whether a and b marshal identically.
+// canonicalJSON re-encodes v through a generic decode so map key order and
+// typed-vs-decoded struct field order cannot make equal content compare
+// unequal (json.Marshal sorts map keys; structs keep field order).
+func canonicalJSON(v any) ([]byte, bool) {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return nil, false
+	}
+	var generic any
+	if err := json.Unmarshal(b, &generic); err != nil {
+		return nil, false
+	}
+	out, err := json.Marshal(generic)
+	return out, err == nil
+}
+
+// sameJSON reports whether a and b have identical canonical JSON content.
 func sameJSON(a, b any) bool {
-	ab, err1 := json.Marshal(a)
-	bb, err2 := json.Marshal(b)
-	return err1 == nil && err2 == nil && bytes.Equal(ab, bb)
+	ab, ok1 := canonicalJSON(a)
+	bb, ok2 := canonicalJSON(b)
+	return ok1 && ok2 && bytes.Equal(ab, bb)
+}
+
+// tiEvaluated reports whether rec carries an authoritative TI verdict (a
+// JSON array, possibly empty), as opposed to no TI information at all.
+func tiEvaluated(rec *store.EnrichmentRecord) bool {
+	t := strings.TrimSpace(rec.TIMatchesJSON)
+	if !strings.HasPrefix(t, "[") {
+		return false
+	}
+	var v []json.RawMessage
+	return json.Unmarshal([]byte(t), &v) == nil
+}
+
+// historicalTIKey holds TI matches that triggered (or were attached to) a
+// review earlier but are no longer present in the current feed context. The
+// ti_hit trigger reason itself is retained; "enrichment" only ever describes
+// the current context.
+const historicalTIKey = "ti_matches_historical"
+
+// mergeEnrichmentEvidence folds the current enrichment summary into a review
+// evidence map. It returns the new evidence and whether its canonical
+// content changed. TI matches that vanished from the current verdict are
+// moved to ti_matches_historical instead of being presented as current.
+func mergeEnrichmentEvidence(evidence map[string]any, summary map[string]any, tiCurrent bool) (map[string]any, bool) {
+	before, _ := canonicalJSON(evidence)
+	next := make(map[string]any, len(evidence)+1)
+	for k, v := range evidence {
+		next[k] = v
+	}
+	old, _ := next["enrichment"].(map[string]any)
+	oldTI, hadTI := old["ti_matches"]
+	_, hasNewTI := summary["ti_matches"]
+	if hadTI && !hasNewTI && tiCurrent {
+		hist, _ := next[historicalTIKey].([]any)
+		seen := map[string]bool{}
+		for _, h := range hist {
+			if b, ok := canonicalJSON(h); ok {
+				seen[string(b)] = true
+			}
+		}
+		if list, ok := oldTI.([]any); ok {
+			for _, m := range list {
+				if b, ok := canonicalJSON(m); ok && !seen[string(b)] {
+					seen[string(b)] = true
+					hist = append(hist, m)
+				}
+			}
+		}
+		if len(hist) > 0 {
+			next[historicalTIKey] = hist
+		}
+	}
+	switch {
+	case summary != nil:
+		next["enrichment"] = summary
+	case hadTI && tiCurrent:
+		// No current context at all: keep prior non-TI context (e.g. RDAP)
+		// but stop presenting stale TI matches as current.
+		trimmed := make(map[string]any, len(old))
+		for k, v := range old {
+			if k != "ti_matches" {
+				trimmed[k] = v
+			}
+		}
+		if len(trimmed) == 0 {
+			delete(next, "enrichment")
+		} else {
+			next["enrichment"] = trimmed
+		}
+	}
+	after, _ := canonicalJSON(next)
+	return next, !bytes.Equal(before, after)
+}
+
+// maxEvidenceCASAttempts bounds read/merge/CAS retries for one review.
+const maxEvidenceCASAttempts = 5
+
+// refreshReviewEvidence merges the current enrichment context into one
+// active review with a bounded read/merge/compare-and-swap loop: a lost race
+// re-reads the row and re-merges onto the winner's evidence (so neither
+// update is lost); a row that is no longer active is skipped; an unchanged
+// canonical result is a no-op (no version churn).
+func (e *Engine) refreshReviewEvidence(ctx context.Context, it store.ReviewItemRecord, summary map[string]any, tiCurrent bool, now time.Time) error {
+	for attempt := 0; attempt < maxEvidenceCASAttempts; attempt++ {
+		evidence := map[string]any{}
+		_ = json.Unmarshal([]byte(it.EvidenceJSON), &evidence)
+		next, changed := mergeEnrichmentEvidence(evidence, summary, tiCurrent)
+		if !changed {
+			return nil
+		}
+		evBytes, _ := json.Marshal(next)
+		ok, err := e.store.UpdateReviewEvidence(ctx, it.NetworkID, it.ID, it.EvidenceDigest, string(evBytes), store.SHA256Hex(evBytes), now)
+		if err != nil {
+			return err
+		}
+		if ok {
+			return nil
+		}
+		d, err := e.store.GetReviewDetail(ctx, []string{it.NetworkID}, it.ID)
+		if errors.Is(err, store.ErrNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if !store.IsActiveReviewStatus(d.Item.Status) {
+			return nil
+		}
+		it = d.Item
+	}
+	return fmt.Errorf("apply enrichment: review %s evidence kept changing concurrently", it.ID)
 }
 
 type reviewKey struct {
@@ -273,17 +421,24 @@ type reviewKey struct {
 	port                     int
 }
 
+// enrichmentPageSize is the keyset page size for enrichment fan-out.
+const enrichmentPageSize = 200
+
 // ApplyEnrichment folds an enrichment result for target into reviews.
 //
-//   - Every active review on target gets the enrichment summary (ASN, org,
-//     domain age, registrar, TI matches) attached to its evidence.
+//   - Every active review on target gets the current enrichment summary (ASN,
+//     org, domain age, registrar, TI matches) attached to its evidence; TI
+//     matches no longer present move to ti_matches_historical.
 //   - A threat-intel match raises ti_hit; a domain younger than nrd_days
 //     raises newly_registered_domain. Both apply to active reviews on target
-//     and, for domains, to every host that has baselined target, so observe
-//     hosts (which never get first_seen reviews) still surface them.
+//     and, for domains, to every host that has an eligible (non-DNS-only,
+//     non-exempt-only) baseline for target, so observe hosts (which never get
+//     first_seen reviews) still surface them.
 //
-// Evidence is host-scoped (host_id is part of it), so each host's review
-// carries its own evidence digest. Enrichment never writes policy rules.
+// Both fan-outs page through every exact-target row with keyset pagination
+// on the immutable id (no truncation). Evidence is host-scoped (host_id is
+// part of it), so each host's review carries its own evidence digest.
+// Enrichment never writes policy rules.
 func (e *Engine) ApplyEnrichment(ctx context.Context, target string, rec *store.EnrichmentRecord) error {
 	if rec == nil || len(e.networkIDs) == 0 || target == "" {
 		return nil
@@ -296,6 +451,7 @@ func (e *Engine) ApplyEnrichment(ctx context.Context, target string, rec *store.
 	ctx = context.WithValue(ctx, noEnrichEnqueueKey{}, true)
 	ctx = withBatchTriage(ctx)
 	summary := enrichmentSummary(rec)
+	tiCurrent := tiEvaluated(rec)
 
 	nrdDays := e.cfg.Enrichment.NRDDays
 	if nrdDays <= 0 {
@@ -311,126 +467,112 @@ func (e *Engine) ApplyEnrichment(ctx context.Context, target string, rec *store.
 		reasons = append(reasons, "newly_registered_domain")
 		risk = max(risk, nrdRisk)
 	}
-	if summary == nil && len(reasons) == 0 {
+	if summary == nil && len(reasons) == 0 && !tiCurrent {
 		return nil
 	}
 	now := time.Now().UTC()
 
-	items, err := e.store.ListReviewItems(ctx, store.ReviewQuery{NetworkIDs: e.networkIDs, Target: target, Limit: 200})
-	if err != nil {
-		return err
-	}
 	covered := map[reviewKey]bool{}
-	for _, it := range items {
-		if !store.IsActiveReviewStatus(it.Status) || it.TargetType != targetType {
-			continue
-		}
-		covered[reviewKey{it.NetworkID, it.HostID, it.L4Proto, it.DstPort}] = true
-		evidence := map[string]any{}
-		_ = json.Unmarshal([]byte(it.EvidenceJSON), &evidence)
-		var missing []string
-		for _, r := range reasons {
-			if !slices.Contains(it.TriggerReasons, r) {
-				missing = append(missing, r)
-			}
-		}
-		if len(missing) == 0 {
-			// No new reason: attach (or refresh) the enrichment context only
-			// when it actually changed, so digests stay stable.
-			if summary == nil || sameJSON(evidence["enrichment"], summary) {
-				continue
-			}
-			evidence["enrichment"] = summary
-			evBytes, _ := json.Marshal(evidence)
-			if _, err := e.store.UpdateReviewEvidence(ctx, it.NetworkID, it.ID, it.EvidenceDigest, string(evBytes), store.SHA256Hex(evBytes), now); err != nil {
-				return err
-			}
-			continue
-		}
-		host, err := e.store.CurrentHost(ctx, it.NetworkID, it.HostID)
+	for after := ""; ; {
+		items, err := e.store.ListReviewItems(ctx, store.ReviewQuery{NetworkIDs: e.networkIDs, Target: target, TargetType: targetType,
+			ActiveOnly: true, ByID: true, AfterID: after, Limit: enrichmentPageSize})
 		if err != nil {
-			continue
-		}
-		evidence["host_id"] = host.ID
-		if summary != nil {
-			evidence["enrichment"] = summary
-		}
-		if err := e.raiseReviewAndAlert(ctx, host, it.TargetType, it.Target, it.L4Proto, it.DstPort, &anomalyTrigger{
-			reasons: missing, risk: max(it.RiskScore, risk), severity: sev, evidence: evidence,
-		}, now); err != nil {
 			return err
 		}
+		for _, it := range items {
+			if !store.IsActiveReviewStatus(it.Status) || it.TargetType != targetType || it.Target != target {
+				continue
+			}
+			covered[reviewKey{it.NetworkID, it.HostID, it.L4Proto, it.DstPort}] = true
+			var missing []string
+			for _, r := range reasons {
+				if !slices.Contains(it.TriggerReasons, r) {
+					missing = append(missing, r)
+				}
+			}
+			if len(missing) == 0 {
+				// No new reason: refresh the context only when it changed.
+				if err := e.refreshReviewEvidence(ctx, it, summary, tiCurrent, now); err != nil {
+					return err
+				}
+				continue
+			}
+			host, err := e.store.CurrentHost(ctx, it.NetworkID, it.HostID)
+			if err != nil {
+				continue
+			}
+			evidence := map[string]any{}
+			_ = json.Unmarshal([]byte(it.EvidenceJSON), &evidence)
+			evidence, _ = mergeEnrichmentEvidence(evidence, summary, tiCurrent)
+			evidence["host_id"] = host.ID
+			if err := e.raiseReviewAndAlert(ctx, host, it.TargetType, it.Target, it.L4Proto, it.DstPort, &anomalyTrigger{
+				reasons: missing, risk: max(it.RiskScore, risk), severity: sev, evidence: evidence,
+			}, now); err != nil {
+				return err
+			}
+		}
+		if len(items) < enrichmentPageSize {
+			break
+		}
+		after = items[len(items)-1].ID
 	}
 	if len(reasons) == 0 || targetType != "domain" {
 		return nil
 	}
 
 	// Hosts that baselined target without an active review (observe mode,
-	// or a resolved first_seen) still surface NRD / TI hits.
-	baselines, err := e.domainBaselines(ctx, target)
-	if err != nil {
-		return err
-	}
-	for _, b := range baselines {
-		k := reviewKey{b.NetworkID, b.HostID, b.L4Proto, b.DstPort}
-		if covered[k] {
-			continue
-		}
-		covered[k] = true
-		host, err := e.store.CurrentHost(ctx, b.NetworkID, b.HostID)
-		if err != nil {
-			continue
-		}
-		exempt, _, err := e.matchExemptFlow(ctx, b.NetworkID, host, b.L4Proto, 0, b.DstPort)
+	// or a resolved first_seen) still surface NRD / TI hits. Only baselines
+	// with at least one eligible (non-exempt) connection qualify: a
+	// source-port-scoped baseline-only exemption is not representable in the
+	// aggregate baseline, so exempt sightings mark it exempt_only instead.
+	for after := ""; ; {
+		bs, err := e.store.ListBaselines(ctx, store.BaselineQuery{NetworkIDs: e.networkIDs, TargetType: "domain", ExactTarget: target,
+			FanoutOnly: true, ByID: true, AfterID: after, Limit: enrichmentPageSize})
 		if err != nil {
 			return err
-		}
-		if exempt {
-			continue // operator-exempted flows never raise reviews
-		}
-		evidence := map[string]any{
-			"host_id":       host.ID,
-			"signal":        "enrichment",
-			"etld_plus_one": b.ETLDPlusOne,
-			"first_seen":    b.FirstSeen.UTC().Format(time.RFC3339),
-		}
-		if summary != nil {
-			evidence["enrichment"] = summary
-		}
-		if err := e.raiseReviewAndAlert(ctx, host, "domain", target, b.L4Proto, b.DstPort, &anomalyTrigger{
-			reasons: reasons, risk: risk, severity: sev, evidence: evidence,
-		}, now); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// maxEnrichmentBaselines bounds how many baselines one enrichment result may
-// escalate.
-const maxEnrichmentBaselines = 1000
-
-// domainBaselines lists baselines whose target is exactly target, skipping
-// DNS-only sightings (lookups without a connection never raise reviews).
-func (e *Engine) domainBaselines(ctx context.Context, target string) ([]store.BaselineRecord, error) {
-	var out []store.BaselineRecord
-	const page = 200
-	for off := 0; off < maxEnrichmentBaselines; off += page {
-		bs, err := e.store.ListBaselines(ctx, store.BaselineQuery{NetworkIDs: e.networkIDs, TargetType: "domain", Search: target, Limit: page, Offset: off})
-		if err != nil {
-			return nil, err
 		}
 		for _, b := range bs {
-			if b.Target != target || b.SignalSources == "dns" {
+			if b.Target != target || b.SignalSources == "dns" || b.ExemptOnly {
 				continue
 			}
-			out = append(out, b)
+			k := reviewKey{b.NetworkID, b.HostID, b.L4Proto, b.DstPort}
+			if covered[k] {
+				continue
+			}
+			covered[k] = true
+			host, err := e.store.CurrentHost(ctx, b.NetworkID, b.HostID)
+			if err != nil {
+				continue
+			}
+			// Re-check current exemptions (created after the sighting).
+			exempt, _, err := e.matchExemptFlow(ctx, b.NetworkID, host, b.L4Proto, 0, b.DstPort)
+			if err != nil {
+				return err
+			}
+			if exempt {
+				continue // operator-exempted flows never raise reviews
+			}
+			evidence := map[string]any{
+				"host_id":       host.ID,
+				"signal":        "enrichment",
+				"etld_plus_one": b.ETLDPlusOne,
+				"first_seen":    b.FirstSeen.UTC().Format(time.RFC3339),
+			}
+			if summary != nil {
+				evidence["enrichment"] = summary
+			}
+			if err := e.raiseReviewAndAlert(ctx, host, "domain", target, b.L4Proto, b.DstPort, &anomalyTrigger{
+				reasons: reasons, risk: risk, severity: sev, evidence: evidence,
+			}, now); err != nil {
+				return err
+			}
 		}
-		if len(bs) < page {
+		if len(bs) < enrichmentPageSize {
 			break
 		}
+		after = bs[len(bs)-1].ID
 	}
-	return out, nil
+	return nil
 }
 
 // RegistrableDomain is exposed for the enricher cache key.

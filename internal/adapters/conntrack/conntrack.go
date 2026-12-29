@@ -170,6 +170,13 @@ func (w *Watcher) Status() protocol.Adapter {
 	}
 }
 
+// Pending is the current queue depth.
+func (w *Watcher) Pending() int {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return len(w.pending)
+}
+
 // Drain atomically removes and returns up to maxEvents queued events.
 func (w *Watcher) Drain(maxEvents int) []protocol.TelemetryEvent {
 	w.mu.Lock()

@@ -12,7 +12,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/netip"
 	"sort"
 	"strings"
 
@@ -515,11 +514,11 @@ func NormalizeAlertFilter(sp *AlertFilterSpec, reason string) error {
 	}
 	cidrs := make([]string, 0, len(sp.SrcCIDRs))
 	for _, c := range sp.SrcCIDRs {
-		p, err := netip.ParsePrefix(strings.TrimSpace(c))
+		p, err := domain.CanonicalPrefix(c)
 		if err != nil {
-			return invalidf("invalid src_cidr %q", c)
+			return invalidf("invalid src_cidr %q: %v", c, err)
 		}
-		cidrs = append(cidrs, p.Masked().String())
+		cidrs = append(cidrs, p.String())
 	}
 	sp.SrcCIDRs = cidrs
 	var err error
@@ -545,13 +544,16 @@ func (sp AlertFilterSpec) ConfigRule(reason string) config.AlertFilterRule {
 
 // IsBroadAlertFilter reports filters that silence alerts network-wide: no
 // src_cidrs, or any src_cidr wider than a /24 (IPv4) or /64 (IPv6). Broad
-// filters require two-step confirmation.
+// filters require two-step confirmation. Widths are measured after
+// domain.CanonicalPrefix, so an IPv4-mapped prefix is judged as the IPv4
+// scope the agent actually matches (also for legacy stored records on
+// revoke); unparsable or ambiguous prefixes count as broad.
 func IsBroadAlertFilter(srcCIDRs []string) bool {
 	if len(srcCIDRs) == 0 {
 		return true
 	}
 	for _, c := range srcCIDRs {
-		p, err := netip.ParsePrefix(c)
+		p, err := domain.CanonicalPrefix(c)
 		if err != nil {
 			return true
 		}

@@ -130,6 +130,7 @@ func main() {
 			MaxQueuedEvents:  cfg.DNSTap.MaxQueuedEvents,
 			SensorInstanceID: cfg.SensorInstanceID,
 			CapturePoint:     cfg.CapturePoint,
+			AllowRemoteTCP:   cfg.DNSTap.AllowRemoteTCP,
 		})
 		if err != nil {
 			logger.Error("init dnstap receiver failed", "err", err)
@@ -244,28 +245,64 @@ func main() {
 		if halfSpool := cfg.Spool.MaxBytes / 2; halfSpool > 0 && halfSpool < collectMaxBytes {
 			collectMaxBytes = halfSpool
 		}
-		var drainSources []interface {
-			Drain(int) []protocol.TelemetryEvent
-		}
-		if neighWatcher != nil {
-			drainSources = append(drainSources, neighWatcher)
-		}
-		if leaseWatcher != nil {
-			drainSources = append(drainSources, leaseWatcher)
-		}
-		if conntrackWatcher != nil {
-			drainSources = append(drainSources, conntrackWatcher)
-		}
 		var staged []protocol.TelemetryEvent
 		var stagedBytes int64
 		var stagedCur *suricata.Cursor
 		flushPending := false
+		rotated := false
+
+		// Fair collector: neighbors, leases, conntrack, dnstap and EVE get
+		// rotating per-source reservations of the shared count + byte budget
+		// (see fairCollector), so no backlogged source can starve another.
+		fc := &fairCollector{}
+		if neighWatcher != nil {
+			fc.sources = append(fc.sources, &fairSource{name: "neighbors", queue: neighWatcher, estBytes: drainEventMaxBytes})
+		}
+		if leaseWatcher != nil {
+			fc.sources = append(fc.sources, &fairSource{name: "leases", queue: leaseWatcher, estBytes: drainEventMaxBytes})
+		}
+		if conntrackWatcher != nil {
+			fc.sources = append(fc.sources, &fairSource{name: "conntrack", queue: conntrackWatcher, estBytes: drainEventMaxBytes})
+		}
+		if dnstapRecv != nil {
+			fc.sources = append(fc.sources, &fairSource{name: "dnstap", queue: dnstapRecv, estBytes: dnsEventMaxBytes})
+		}
+		if follower != nil {
+			fc.sources = append(fc.sources, &fairSource{name: "suricata_eve", read: func(maxEvents int, maxBytes int64) ([]protocol.TelemetryEvent, bool) {
+				readStart := follower.Cursor()
+				if stagedCur != nil {
+					readStart = *stagedCur
+				}
+				res, err := follower.ReadBatchFrom(readStart, maxEvents, maxBytes)
+				if err != nil {
+					lastReadErr = err.Error()
+					logger.Warn("read suricata eve batch failed", "err", err)
+					return nil, false
+				}
+				lastReadErr = ""
+				// L2 alert control: drop/coalesce noisy external_signal
+				// events before staging. Staged events survive failed
+				// spool appends in memory, so decisions commit at once.
+				kept, _ := filterAlerts(alertCtl, res.Events, res.ApproxBytes)
+				if res.Cursor != readStart {
+					c := res.Cursor
+					stagedCur = &c
+				}
+				rotated = rotated || res.Rotated
+				return kept, res.HasMore
+			}})
+		}
+		lastUnencodable := int64(0)
 
 		flushStaged := func(now time.Time, needHB bool) {
 			if len(staged) == 0 && !needHB && stagedCur == nil {
 				return
 			}
 			health := buildHealth(sp, follower, lastReadErr, neighWatcher, leaseWatcher, dnstapRecv, conntrackWatcher, alertCtl)
+			if n := fc.unencodableTotal(); n > 0 {
+				health.AdapterStatuses = append(health.AdapterStatuses, protocol.Adapter{Name: "agent_collector", Status: "degraded",
+					LastError: fmt.Sprintf("unencodable_events=%d", n)})
+			}
 			remaining, committed, err := flushEventsToSpool(sp, staged, health, stagedCur, logger)
 			if err != nil {
 				logger.Error("append spool failed; retaining staged batch for retry", "events", len(remaining), "err", err)
@@ -302,81 +339,18 @@ func main() {
 				now := time.Now()
 				needHB := now.Sub(lastHeartbeat) >= hbInterval
 				hasMore := false
-				rotated := false
+				rotated = false
 
 				if !flushPending {
-					// Drain sources (netlink neighbors, DHCP leases, conntrack
-					// flows) share the staged count + byte budget with the EVE
-					// follower. Their own queues are bounded, so leaving events
-					// queued under a full budget never blocks socket draining.
-					for _, src := range drainSources {
-						remEvents := cfg.Spool.MaxBatchEvents - len(staged)
-						remBytes := collectMaxBytes - stagedBytes
-						if remEvents <= 0 || remBytes <= 0 {
-							break
-						}
-						maxByBytes := int(remBytes / drainEventMaxBytes)
-						if maxByBytes <= 0 {
-							maxByBytes = 1
-						}
-						if maxByBytes < remEvents {
-							remEvents = maxByBytes
-						}
-						if evs := src.Drain(remEvents); len(evs) > 0 {
-							staged = append(staged, evs...)
-							stagedBytes += serializedEventBytes(evs)
-						}
+					evs, evBytes, more := fc.fill(cfg.Spool.MaxBatchEvents-len(staged), collectMaxBytes-stagedBytes, len(staged))
+					if len(evs) > 0 {
+						staged = append(staged, evs...)
+						stagedBytes += evBytes
 					}
-					// dnstap shares the same count + byte budget. With an EVE
-					// follower present it takes at most half of what remains so
-					// neither source can starve the other.
-					if dnstapRecv != nil {
-						remEvents := cfg.Spool.MaxBatchEvents - len(staged)
-						remBytes := collectMaxBytes - stagedBytes
-						if follower != nil {
-							remEvents, remBytes = (remEvents+1)/2, (remBytes+1)/2
-						}
-						if remEvents > 0 && remBytes > 0 {
-							maxByBytes := max(int(remBytes/dnsEventMaxBytes), 1)
-							if evs := dnstapRecv.Drain(min(remEvents, maxByBytes)); len(evs) > 0 {
-								staged = append(staged, evs...)
-								stagedBytes += serializedEventBytes(evs)
-								if dnstapRecv.Pending() > 0 {
-									hasMore = true
-								}
-							}
-						}
-					}
-					if follower != nil {
-						remEvents := cfg.Spool.MaxBatchEvents - len(staged)
-						remBytes := collectMaxBytes - stagedBytes
-						if remEvents > 0 && remBytes > 0 {
-							readStart := follower.Cursor()
-							if stagedCur != nil {
-								readStart = *stagedCur
-							}
-							res, err := follower.ReadBatchFrom(readStart, remEvents, remBytes)
-							if err != nil {
-								lastReadErr = err.Error()
-								logger.Warn("read suricata eve batch failed", "err", err)
-							} else {
-								lastReadErr = ""
-								// L2 alert control: drop/coalesce noisy external_signal
-								// events before staging. Staged events survive failed
-								// spool appends in memory, so decisions commit at once.
-								kept, keptBytes := filterAlerts(alertCtl, res.Events, res.ApproxBytes)
-								if len(kept) > 0 {
-									staged = append(staged, kept...)
-									stagedBytes += keptBytes
-								}
-								if res.Cursor != readStart {
-									c := res.Cursor
-									stagedCur = &c
-								}
-								hasMore = hasMore || res.HasMore
-								rotated = res.Rotated
-							}
-						}
+					hasMore = more
+					if n := fc.unencodableTotal(); n > lastUnencodable {
+						logger.Error("dropped unserializable telemetry events (isolated; other sources unaffected)", "dropped_delta", n-lastUnencodable, "dropped_total", n)
+						lastUnencodable = n
 					}
 				}
 
@@ -543,7 +517,14 @@ func flushEventsToSpool(
 	stagedCur *suricata.Cursor,
 	logger *slog.Logger,
 ) (remaining []protocol.TelemetryEvent, cursorCommitted bool, err error) {
-	if _, err := sp.Append(staged, health, stagedCur); err == nil {
+	_, err = sp.Append(staged, health, stagedCur)
+	if errors.Is(err, spool.ErrUnencodable) {
+		// Permanent: isolate the offending record(s) and retry once; a
+		// transient error is never treated this way.
+		staged, health = isolateUnencodable(staged, health, logger)
+		_, err = sp.Append(staged, health, stagedCur)
+	}
+	if err == nil {
 		return nil, stagedCur != nil, nil
 	} else if !errors.Is(err, spool.ErrBatchTooLarge) {
 		return staged, false, err
@@ -610,6 +591,36 @@ func flushEventsToSpool(
 		}
 		return rest, false, nil
 	}
+}
+
+// isolateUnencodable separates permanent serialization failures from
+// transient spool errors: if the batch cannot be encoded, an unencodable
+// health record is dropped (health is advisory) and only the individual
+// events that fail to encode are removed. Everything else, including the
+// cursor, is preserved so the caller's retry semantics stay intact.
+func isolateUnencodable(staged []protocol.TelemetryEvent, health *protocol.AgentHealth, logger *slog.Logger) ([]protocol.TelemetryEvent, *protocol.AgentHealth) {
+	if health != nil {
+		if _, err := json.Marshal(health); err != nil {
+			if logger != nil {
+				logger.Error("dropping unserializable agent health record", "err", err)
+			}
+			health = nil
+		}
+	}
+	if _, err := protocol.ComputeEventsHash(staged); err == nil {
+		return staged, health
+	}
+	kept := make([]protocol.TelemetryEvent, 0, len(staged))
+	for i := range staged {
+		if _, ok := eventSize(&staged[i]); !ok {
+			if logger != nil {
+				logger.Error("dropping single unserializable event", "event_id", staged[i].EventID, "kind", staged[i].Kind)
+			}
+			continue
+		}
+		kept = append(kept, staged[i])
+	}
+	return kept, health
 }
 
 func buildHealth(sp *spool.Spool, f *suricata.Follower, lastErr string, nw *neigh.Watcher, lw *leases.Watcher, dt *dnstap.Receiver, cw *conntrack.Watcher, ac *agent.AlertController) *protocol.AgentHealth {

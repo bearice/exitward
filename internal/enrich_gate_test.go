@@ -345,7 +345,7 @@ func (c *capturingAssessor) Assess(_ context.Context, in triage.Input) (*store.A
 	c.mu.Lock()
 	c.inputs[in.Target] = in
 	c.mu.Unlock()
-	return &store.AssessmentRecord{ID: store.NewID(), ActorType: "llm", ActorID: "fake", RecommendedAction: "escalate",
+	return &store.AssessmentRecord{ID: store.NewID(), ActorType: "llm_triage", ActorID: "fake", RecommendedAction: "escalate",
 		RiskScore: 50, Confidence: 0.5, Reasoning: "fake", CreatedAt: time.Now().UTC()}, nil
 }
 

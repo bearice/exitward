@@ -34,6 +34,7 @@ type pendingRawFlow struct {
 	flowStartAt      time.Time
 	reconcileAt      time.Time
 	inserted         bool
+	prevDurSec       int
 }
 
 // EnrichmentEnqueuer is the optional asynchronous enricher hook.
@@ -378,6 +379,16 @@ func (e *Engine) processEvent(ctx context.Context, agent *authz.AgentPrincipal, 
 			return nil
 		}
 		cnameJSON, _ := json.Marshal(ev.DNS.CNAMEChain)
+		// Answer attribution: an address is linked to qname only when its
+		// owner is qname or a name in the reported CNAME chain. Records with
+		// unrelated owners (injected RRs) are ignored; an empty owner (older
+		// sensors) is attributed to qname.
+		related := map[string]bool{qname: true}
+		for _, cn := range ev.DNS.CNAMEChain {
+			if n, err := domain.Normalize(cn); err == nil {
+				related[n] = true
+			}
+		}
 		if len(ev.DNS.Answers) == 0 {
 			return e.store.InsertDNSObservation(ctx, store.DNSObservationRecord{
 				AgentID:      agent.AgentID,
@@ -396,6 +407,11 @@ func (e *Engine) processEvent(ctx context.Context, agent *authz.AgentPrincipal, 
 			})
 		}
 		for _, ans := range ev.DNS.Answers {
+			if ans.Owner != "" {
+				if o, err := domain.Normalize(ans.Owner); err != nil || !related[o] {
+					continue
+				}
+			}
 			resAddr, ok := domain.CanonicalIP(ans.RData)
 			if !ok {
 				continue
@@ -458,7 +474,7 @@ func (e *Engine) processEvent(ctx context.Context, agent *authz.AgentPrincipal, 
 				sigSrc = "http_host"
 			}
 			if norm, err := domain.Normalize(rawName); err == nil {
-				return e.recordObservation(ctx, host, "domain", norm, l4, ev.L7.DstPort, sigSrc, 0, 0, 0, obsAt, false, true, nil)
+				return e.recordObservation(withExemptSighting(ctx), host, "domain", norm, l4, ev.L7.DstPort, sigSrc, 0, 0, 0, obsAt, false, true, nil)
 			}
 			return nil
 		}
@@ -602,7 +618,7 @@ func (e *Engine) processEvent(ctx context.Context, agent *authz.AgentPrincipal, 
 			if skipBase {
 				return nil
 			}
-			return e.recordObservation(ctx, host, "raw_ip", dstAddr.String(), fl.L4Proto, fl.DstPort, "exempt_flow", fl.BytesOut, fl.BytesIn, fl.DurationSec, flowStart, false, true, nil)
+			return e.recordObservation(withExemptSighting(ctx), host, "raw_ip", dstAddr.String(), fl.L4Proto, fl.DstPort, "exempt_flow", fl.BytesOut, fl.BytesIn, fl.DurationSec, flowStart, false, true, nil)
 		}
 
 		dnsRecs, err := e.store.LookupRecentDNS(ctx, agent.NetworkID, host.ID, dstAddr.String(), flowStart, 2*time.Hour)
@@ -660,14 +676,14 @@ func (e *Engine) processEvent(ctx context.Context, agent *authz.AgentPrincipal, 
 				if err := e.recordObservation(ctx, host, "domain", norm, fl.L4Proto, fl.DstPort, "l7,flow", flowRes.DeltaBytesOut, flowRes.DeltaBytesIn, fl.DurationSec, flowStart, false, false, nil); err != nil {
 					return err
 				}
-				return e.scoreBeacon(ctx, host, "domain", norm, fl.L4Proto, fl.DstPort, flowStart, fl.DurationSec, flowRes.Inserted)
+				return e.scoreBeacon(ctx, host, "domain", norm, fl.L4Proto, fl.DstPort, flowStart, fl.DurationSec, flowRes.Inserted, flowRes.PrevDurationSec)
 			}
 		}
 		if matchedDomain != "" {
 			if err := e.recordObservation(ctx, host, "domain", matchedDomain, fl.L4Proto, fl.DstPort, "dns,flow", flowRes.DeltaBytesOut, flowRes.DeltaBytesIn, fl.DurationSec, flowStart, false, false, nil); err != nil {
 				return err
 			}
-			return e.scoreBeacon(ctx, host, "domain", matchedDomain, fl.L4Proto, fl.DstPort, flowStart, fl.DurationSec, flowRes.Inserted)
+			return e.scoreBeacon(ctx, host, "domain", matchedDomain, fl.L4Proto, fl.DstPort, flowStart, fl.DurationSec, flowRes.Inserted, flowRes.PrevDurationSec)
 		}
 
 		grace := time.Duration(e.cfg.Limits.DNSReconcileGraceSec) * time.Second
@@ -688,13 +704,14 @@ func (e *Engine) processEvent(ctx context.Context, agent *authz.AgentPrincipal, 
 					flowStartAt:      flowStart,
 					reconcileAt:      now.Add(grace),
 					inserted:         flowRes.Inserted,
+					prevDurSec:       flowRes.PrevDurationSec,
 				})
 				e.mu.Unlock()
 				return nil
 			}
 			e.mu.Unlock()
 		}
-		return e.finalizeRawIPFlow(ctx, host, fl, flowRes.DeltaBytesOut, flowRes.DeltaBytesIn, flowStart, flowRes.Inserted)
+		return e.finalizeRawIPFlow(ctx, host, fl, flowRes.DeltaBytesOut, flowRes.DeltaBytesIn, flowStart, flowRes.Inserted, flowRes.PrevDurationSec)
 
 	case protocol.EventKindExternalSignal:
 		if ev.Signal == nil {
@@ -987,12 +1004,12 @@ func (e *Engine) ReconcilePending(ctx context.Context, now time.Time) error {
 				if err := e.recordObservation(txCtx, p.host, "domain", dom, p.flow.L4Proto, p.flow.DstPort, "dns,flow", p.deltaBytesOut, p.deltaBytesIn, p.flow.DurationSec, p.flowStartAt, false, false, nil); err != nil && firstErr == nil {
 					firstErr = err
 				}
-				if err := e.scoreBeacon(txCtx, p.host, "domain", dom, p.flow.L4Proto, p.flow.DstPort, p.flowStartAt, p.flow.DurationSec, p.inserted); err != nil && firstErr == nil {
+				if err := e.scoreBeacon(txCtx, p.host, "domain", dom, p.flow.L4Proto, p.flow.DstPort, p.flowStartAt, p.flow.DurationSec, p.inserted, p.prevDurSec); err != nil && firstErr == nil {
 					firstErr = err
 				}
 				continue
 			}
-			if err := e.finalizeRawIPFlow(txCtx, p.host, p.flow, p.deltaBytesOut, p.deltaBytesIn, p.flowStartAt, p.inserted); err != nil && firstErr == nil {
+			if err := e.finalizeRawIPFlow(txCtx, p.host, p.flow, p.deltaBytesOut, p.deltaBytesIn, p.flowStartAt, p.inserted, p.prevDurSec); err != nil && firstErr == nil {
 				firstErr = err
 			}
 		}
@@ -1017,7 +1034,7 @@ func isRejectedTCPProbe(fl protocol.FlowSummary) bool {
 	return fl.BytesIn <= 80 && fl.BytesOut <= 320
 }
 
-func (e *Engine) finalizeRawIPFlow(ctx context.Context, host *store.HostRecord, fl protocol.FlowSummary, deltaOut, deltaIn int64, flowStart time.Time, inserted bool) error {
+func (e *Engine) finalizeRawIPFlow(ctx context.Context, host *store.HostRecord, fl protocol.FlowSummary, deltaOut, deltaIn int64, flowStart time.Time, inserted bool, prevDurSec int) error {
 	dstAddr, ok := domain.CanonicalIP(fl.DstIP)
 	if !ok {
 		return nil
@@ -1057,7 +1074,7 @@ func (e *Engine) finalizeRawIPFlow(ctx context.Context, host *store.HostRecord, 
 	}); err != nil {
 		return err
 	}
-	return e.scoreBeacon(ctx, host, "raw_ip", dstAddr.String(), fl.L4Proto, fl.DstPort, flowStart, fl.DurationSec, inserted)
+	return e.scoreBeacon(ctx, host, "raw_ip", dstAddr.String(), fl.L4Proto, fl.DstPort, flowStart, fl.DurationSec, inserted, prevDurSec)
 }
 
 // matchExemptFlow combines static YAML triage.exempt_flows (first) with the
@@ -1182,6 +1199,20 @@ type anomalyTrigger struct {
 	evidence map[string]any
 }
 
+type exemptSightingKey struct{}
+
+// withExemptSighting marks a recordObservation call as a sighting that
+// matched a baseline-only flow exemption (the baseline stays exempt_only
+// unless an eligible sighting of the same key occurs).
+func withExemptSighting(ctx context.Context) context.Context {
+	return context.WithValue(ctx, exemptSightingKey{}, true)
+}
+
+func isExemptSighting(ctx context.Context) bool {
+	v, _ := ctx.Value(exemptSightingKey{}).(bool)
+	return v
+}
+
 func (e *Engine) recordObservation(ctx context.Context, host *store.HostRecord, targetType, target, proto string, port int, signalSource string, bytesOut, bytesIn int64, durSec int, obsAt time.Time, forceReview, suppressReview bool, trig *anomalyTrigger) error {
 	if proto == "" {
 		proto = "tcp"
@@ -1226,6 +1257,7 @@ func (e *Engine) recordObservation(ctx context.Context, host *store.HostRecord, 
 		BytesOutTotal:      bytesOut,
 		BytesInTotal:       bytesIn,
 		MaxFlowDurationSec: durSec,
+		ExemptOnly:         isExemptSighting(ctx),
 	})
 	if err != nil {
 		return err

@@ -109,3 +109,7 @@ dnstap:
   listen_addr: "unix:///run/exitward/dnstap.sock" # or "tcp://127.0.0.1:6000"
   socket_mode: "0660"     # unix socket permissions (grant the resolver's group)
   max_queued_events: 8192
+  # dnstap carries no producer authentication: tcp:// is loopback-only unless
+  # this is set. Only responses (QR=1) with one IN question are admitted, and
+  # only answers owned by the qname or a CNAME reachable from it are kept.
+  allow_remote_tcp: false

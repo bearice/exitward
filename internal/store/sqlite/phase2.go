@@ -630,6 +630,10 @@ func (p *policyTx) SelectActiveReviews(ctx context.Context, f store.ActiveReview
 		where = append(where, "host_id = ?")
 		args = append(args, f.HostID)
 	}
+	if f.Status != "" {
+		where = append(where, "status = ?")
+		args = append(args, f.Status)
+	}
 	if f.TargetType != "" {
 		where = append(where, "target_type = ?")
 		args = append(args, f.TargetType)

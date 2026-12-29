@@ -721,11 +721,11 @@ func (s *Store) UpsertFlowSummary(ctx context.Context, f store.FlowSummaryRecord
 			return err
 		}
 		err = tx.QueryRowContext(ctx, `
-			SELECT bytes_out, bytes_in, sni, http_host, matched_domain
+			SELECT bytes_out, bytes_in, sni, http_host, matched_domain, duration_sec
 			FROM flow_summaries
 			WHERE network_id = ? AND agent_id = ? AND sensor_instance_id = ? AND sensor_run_id = ? AND sensor_flow_id = ?`,
 			f.NetworkID, f.AgentID, f.SensorInstanceID, f.SensorRunID, f.SensorFlowID).
-			Scan(&prevOut, &prevIn, &prevSNI, &prevHost, &prevMatched)
+			Scan(&prevOut, &prevIn, &prevSNI, &prevHost, &prevMatched, &res.PrevDurationSec)
 		if err == nil {
 			if f.BytesOut > prevOut {
 				res.DeltaBytesOut = f.BytesOut - prevOut
@@ -944,11 +944,11 @@ func (s *Store) UpsertBaseline(ctx context.Context, b store.BaselineRecord) (boo
 				b.HitCount = 1
 			}
 			_, err = tx.ExecContext(ctx, `
-				INSERT INTO egress_baselines (id, network_id, host_id, target_type, target, etld_plus_one, l4_proto, dst_port, signal_sources, first_seen, last_seen, hit_count, bytes_out_total, bytes_in_total, max_flow_duration_sec, beacon_score)
-				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				INSERT INTO egress_baselines (id, network_id, host_id, target_type, target, etld_plus_one, l4_proto, dst_port, signal_sources, first_seen, last_seen, hit_count, bytes_out_total, bytes_in_total, max_flow_duration_sec, beacon_score, exempt_only)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 				b.ID, b.NetworkID, b.HostID, b.TargetType, b.Target, b.ETLDPlusOne, b.L4Proto, b.DstPort,
 				store.MergeCSV("", b.SignalSources), store.FormatTime(b.FirstSeen), store.FormatTime(b.LastSeen),
-				b.HitCount, b.BytesOutTotal, b.BytesInTotal, b.MaxFlowDurationSec, b.BeaconScore)
+				b.HitCount, b.BytesOutTotal, b.BytesInTotal, b.MaxFlowDurationSec, b.BeaconScore, b.ExemptOnly)
 			return err
 		}
 		if err != nil {
@@ -967,10 +967,11 @@ func (s *Store) UpsertBaseline(ctx context.Context, b store.BaselineRecord) (boo
 				bytes_out_total = bytes_out_total + ?,
 				bytes_in_total = bytes_in_total + ?,
 				max_flow_duration_sec = MAX(max_flow_duration_sec, ?),
-				beacon_score = MAX(beacon_score, ?)
+				beacon_score = MAX(beacon_score, ?),
+				exempt_only = exempt_only AND ?
 			WHERE id = ?`,
 			merged, store.FormatTime(b.LastSeen), inc, b.BytesOutTotal, b.BytesInTotal,
-			b.MaxFlowDurationSec, b.BeaconScore, existingID)
+			b.MaxFlowDurationSec, b.BeaconScore, b.ExemptOnly, existingID)
 		return err
 	})
 	return isNew, err
@@ -1005,12 +1006,27 @@ func (s *Store) ListBaselines(ctx context.Context, q store.BaselineQuery) ([]sto
 		pat := "%" + q.Search + "%"
 		args = append(args, pat, pat)
 	}
-	args = append(args, limit, q.Offset)
+	if q.ExactTarget != "" {
+		where = append(where, "target = ?")
+		args = append(args, q.ExactTarget)
+	}
+	if q.FanoutOnly {
+		where = append(where, "signal_sources <> 'dns' AND exempt_only = 0")
+	}
+	order, offset := "last_seen DESC", q.Offset
+	if q.ByID {
+		order, offset = "id ASC", 0
+		if q.AfterID != "" {
+			where = append(where, "id > ?")
+			args = append(args, q.AfterID)
+		}
+	}
+	args = append(args, limit, offset)
 	rows, err := s.readExec(ctx).QueryContext(ctx, `
-		SELECT id, network_id, host_id, target_type, target, etld_plus_one, l4_proto, dst_port, signal_sources, first_seen, last_seen, hit_count, bytes_out_total, bytes_in_total, max_flow_duration_sec, beacon_score
+		SELECT id, network_id, host_id, target_type, target, etld_plus_one, l4_proto, dst_port, signal_sources, first_seen, last_seen, hit_count, bytes_out_total, bytes_in_total, max_flow_duration_sec, beacon_score, exempt_only
 		FROM egress_baselines
 		WHERE `+strings.Join(where, " AND ")+`
-		ORDER BY last_seen DESC
+		ORDER BY `+order+`
 		LIMIT ? OFFSET ?`, args...)
 	if err != nil {
 		return nil, err
@@ -1022,7 +1038,7 @@ func (s *Store) ListBaselines(ctx context.Context, q store.BaselineQuery) ([]sto
 		var fAt, lAt string
 		if err := rows.Scan(&r.ID, &r.NetworkID, &r.HostID, &r.TargetType, &r.Target, &r.ETLDPlusOne,
 			&r.L4Proto, &r.DstPort, &r.SignalSources, &fAt, &lAt, &r.HitCount,
-			&r.BytesOutTotal, &r.BytesInTotal, &r.MaxFlowDurationSec, &r.BeaconScore); err != nil {
+			&r.BytesOutTotal, &r.BytesInTotal, &r.MaxFlowDurationSec, &r.BeaconScore, &r.ExemptOnly); err != nil {
 			return nil, err
 		}
 		r.FirstSeen = store.ParseTime(fAt)
@@ -1173,12 +1189,23 @@ func (s *Store) ListReviewItems(ctx context.Context, q store.ReviewQuery) ([]sto
 		where = append(where, "EXISTS (SELECT 1 FROM json_each(review_items.trigger_reasons_json) WHERE value = ?)")
 		args = append(args, q.TriggerReason)
 	}
-	args = append(args, limit, q.Offset)
+	if q.ActiveOnly {
+		where = append(where, "status IN ('new', 'enriching', 'agent_triaged', 'needs_human')")
+	}
+	order, offset := "risk_score DESC, updated_at DESC", q.Offset
+	if q.ByID {
+		order, offset = "id ASC", 0
+		if q.AfterID != "" {
+			where = append(where, "id > ?")
+			args = append(args, q.AfterID)
+		}
+	}
+	args = append(args, limit, offset)
 	rows, err := s.readExec(ctx).QueryContext(ctx, `
 		SELECT id, network_id, host_id, target_type, target, l4_proto, dst_port, trigger_reasons_json, status, risk_score, version, evidence_digest, evidence_json, occurrence_count, created_at, updated_at, resolved_at, resolved_by, resolution, resolution_note
 		FROM review_items
 		WHERE `+strings.Join(where, " AND ")+`
-		ORDER BY risk_score DESC, updated_at DESC
+		ORDER BY `+order+`
 		LIMIT ? OFFSET ?`, args...)
 	if err != nil {
 		return nil, err

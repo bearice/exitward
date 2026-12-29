@@ -412,17 +412,21 @@ func parseFlow(ct MsgType, payload []byte) (Flow, error) {
 			})
 		case ctaTimestamp:
 			err = parseAttrs(a.val, func(t nlattr) error {
+				// Only the known start/stop attributes carry a 64-bit value.
+				// CTA_TIMESTAMP_PAD (an empty alignment attribute emitted by
+				// nla_put_64bit on some builds) and future/unknown types are
+				// ignored rather than discarding an otherwise valid flow.
+				if t.typ != ctaTimestampStart && t.typ != ctaTimestampStop {
+					return nil
+				}
 				v, err := be64(t.val)
 				if err != nil {
 					return err
 				}
-				switch t.typ {
-				case ctaTimestampStart:
-					if v > 0 {
+				if v > 0 {
+					if t.typ == ctaTimestampStart {
 						f.Start = time.Unix(0, int64(v)).UTC()
-					}
-				case ctaTimestampStop:
-					if v > 0 {
+					} else {
 						f.Stop = time.Unix(0, int64(v)).UTC()
 					}
 				}
@@ -636,17 +640,54 @@ func BuildDeleteMessage(orig Tuple, seq uint32) ([]byte, error) {
 // ParseDeleteAck inspects a reply datagram for the NLMSG_ERROR acknowledging
 // request seq. done is false when the datagram holds no matching ack. A
 // zero errno is success; ENOENT maps to ErrNotFound.
+//
+// Parsing is strict: a matching message must come from the kernel (nlmsg_pid
+// 0) and carry a complete struct nlmsgerr (errno plus the echoed request
+// header). A truncated or malformed matching reply, or a malformed datagram,
+// completes with an error instead of being treated as success.
 func ParseDeleteAck(raw []byte, seq uint32) (done bool, err error) {
-	res := ParseMessages(raw)
-	if !res.SawError || res.ErrSeq != seq {
-		return false, nil
+	off := 0
+	for off < len(raw) {
+		if off+nlmsgHdrLen > len(raw) {
+			return false, nil
+		}
+		msgLen := int(binary.NativeEndian.Uint32(raw[off : off+4]))
+		msgType := binary.NativeEndian.Uint16(raw[off+4 : off+6])
+		msgSeq := binary.NativeEndian.Uint32(raw[off+8 : off+12])
+		msgPid := binary.NativeEndian.Uint32(raw[off+12 : off+16])
+		if msgLen < nlmsgHdrLen || off+msgLen > len(raw) {
+			if msgSeq == seq {
+				return true, fmt.Errorf("conntrack: truncated IPCTNL_MSG_CT_DELETE reply")
+			}
+			return false, nil
+		}
+		payload := raw[off+nlmsgHdrLen : off+msgLen]
+		off += align4(msgLen)
+		if msgType != nlmsgError || msgSeq != seq {
+			continue
+		}
+		if msgPid != 0 {
+			// Not from the kernel; ignore spoofed or unrelated replies.
+			continue
+		}
+		if len(payload) < 4+nlmsgHdrLen {
+			return true, fmt.Errorf("conntrack: truncated IPCTNL_MSG_CT_DELETE ack (%d bytes)", len(payload))
+		}
+		code := int32(binary.NativeEndian.Uint32(payload[0:4]))
+		if code > 0 {
+			return true, fmt.Errorf("conntrack: malformed IPCTNL_MSG_CT_DELETE ack errno %d", code)
+		}
+		if echoed := binary.NativeEndian.Uint32(payload[4+8 : 4+12]); echoed != seq {
+			return true, fmt.Errorf("conntrack: IPCTNL_MSG_CT_DELETE ack echoes seq %d, want %d", echoed, seq)
+		}
+		switch errno := -code; errno {
+		case 0:
+			return true, nil
+		case int32(syscall.ENOENT):
+			return true, ErrNotFound
+		default:
+			return true, fmt.Errorf("conntrack: IPCTNL_MSG_CT_DELETE failed: %w", syscall.Errno(errno))
+		}
 	}
-	switch res.Errno {
-	case 0:
-		return true, nil
-	case int32(syscall.ENOENT):
-		return true, ErrNotFound
-	default:
-		return true, fmt.Errorf("conntrack: IPCTNL_MSG_CT_DELETE failed: %w", syscall.Errno(res.Errno))
-	}
+	return false, nil
 }

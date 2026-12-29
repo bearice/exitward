@@ -118,10 +118,13 @@ type FlowSummaryRecord struct {
 }
 
 type FlowUpsertResult struct {
-	Inserted       bool // true when this upsert created the flow row (first sighting)
-	DeltaBytesOut  int64
-	DeltaBytesIn   int64
-	ExistingDomain string
+	Inserted bool // true when this upsert created the flow row (first sighting)
+	// PrevDurationSec is the stored duration before this upsert (0 when
+	// inserted), so callers can detect duration threshold transitions.
+	PrevDurationSec int
+	DeltaBytesOut   int64
+	DeltaBytesIn    int64
+	ExistingDomain  string
 }
 
 type ExternalSignalRecord struct {
@@ -209,6 +212,12 @@ type BaselineRecord struct {
 	BytesInTotal       int64     `json:"bytes_in_total"`
 	MaxFlowDurationSec int       `json:"max_flow_duration_sec"`
 	BeaconScore        float64   `json:"beacon_score"`
+	// ExemptOnly is true while every sighting of this key matched a
+	// baseline-only flow exemption. Any eligible (non-exempt) sighting clears
+	// it permanently. Asynchronous enrichment fan-out requires it false, so
+	// source-port-scoped exemptions (not recorded in the aggregate baseline)
+	// are honoured.
+	ExemptOnly bool `json:"exempt_only,omitempty"`
 }
 
 type ReviewItemRecord struct {
@@ -412,6 +421,15 @@ type BaselineQuery struct {
 	Search     string
 	Limit      int
 	Offset     int
+	// ExactTarget matches target exactly (indexed) instead of Search.
+	ExactTarget string
+	// FanoutOnly excludes DNS-only and exempt-only baselines (the keys an
+	// asynchronous enrichment may escalate).
+	FanoutOnly bool
+	// ByID orders by the immutable id for keyset pagination after AfterID
+	// (Offset is ignored).
+	ByID    bool
+	AfterID string
 }
 
 type FlowTimelineQuery struct {
@@ -434,6 +452,12 @@ type ReviewQuery struct {
 	MinRisk       int
 	Limit         int
 	Offset        int
+	// ActiveOnly restricts to non-terminal statuses.
+	ActiveOnly bool
+	// ByID orders by the immutable id for keyset pagination after AfterID
+	// (Offset is ignored), so concurrent updates cannot reorder pages.
+	ByID    bool
+	AfterID string
 }
 
 // ActiveReviewFilter selects active (non-terminal) review items inside one
@@ -448,7 +472,10 @@ type ActiveReviewFilter struct {
 	TargetType    string
 	MaxRisk       *int
 	UpdatedBefore *time.Time
-	Limit         int
+	// Status, when set, restricts the selection to one ACTIVE status
+	// (new, enriching, agent_triaged, needs_human).
+	Status string
+	Limit  int
 }
 
 type RetentionStats struct {

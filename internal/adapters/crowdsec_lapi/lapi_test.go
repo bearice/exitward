@@ -153,7 +153,7 @@ func TestRedirectsAreNotFollowed(t *testing.T) {
 
 func TestResponseSizeCapAndTimeout(t *testing.T) {
 	st := openStore(t)
-	big := `{"new":[` + strings.Repeat(`{"id":1,"scope":"Ip","value":"203.0.113.1","duration":"1h"},`, 200) + `{"id":2}]}`
+	big := `{"new":[` + strings.Repeat(`{"id":1,"scope":"Ip","value":"203.0.113.1","duration":"1h"},`, 200) + `{"id":2}],"deleted":null}`
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Query().Get("startup") == "" {
 			http.Error(w, "missing startup", http.StatusBadRequest)

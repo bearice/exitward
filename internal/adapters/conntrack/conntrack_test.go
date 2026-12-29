@@ -668,6 +668,7 @@ func TestParseDeleteAck(t *testing.T) {
 		binary.NativeEndian.PutUint16(b[4:6], nlmsgError)
 		binary.NativeEndian.PutUint32(b[8:12], seq)
 		binary.NativeEndian.PutUint32(b[16:20], uint32(-errno))
+		binary.NativeEndian.PutUint32(b[20+8:20+12], seq) // echoed request header
 		return b
 	}
 	if done, err := ParseDeleteAck(ack(7, 0), 7); !done || err != nil {
@@ -684,6 +685,65 @@ func TestParseDeleteAck(t *testing.T) {
 	}
 	if done, _ := ParseDeleteAck(nil, 7); done {
 		t.Fatal("empty datagram must not complete")
+	}
+	// L3: a matching header without a complete nlmsgerr must not be success.
+	header := make([]byte, nlmsgHdrLen)
+	binary.NativeEndian.PutUint32(header, nlmsgHdrLen)
+	binary.NativeEndian.PutUint16(header[4:], nlmsgError)
+	binary.NativeEndian.PutUint32(header[8:], 33)
+	if done, err := ParseDeleteAck(header, 33); !done || err == nil {
+		t.Fatalf("header-only ack: done=%v err=%v, want error", done, err)
+	}
+	short := ack(9, 0)[:nlmsgHdrLen+4]
+	binary.NativeEndian.PutUint32(short, uint32(len(short)))
+	if done, err := ParseDeleteAck(short, 9); !done || err == nil {
+		t.Fatalf("errno without echoed header: done=%v err=%v", done, err)
+	}
+	// Truncated datagram claiming a longer message.
+	trunc := ack(10, 0)
+	if done, err := ParseDeleteAck(trunc[:len(trunc)-4], 10); !done || err == nil {
+		t.Fatalf("truncated reply: done=%v err=%v", done, err)
+	}
+	// Non-kernel sender pid is ignored.
+	spoof := ack(11, 0)
+	binary.NativeEndian.PutUint32(spoof[12:16], 4242)
+	if done, _ := ParseDeleteAck(spoof, 11); done {
+		t.Fatal("ack from non-kernel pid must not complete")
+	}
+	// Positive errno is malformed.
+	bad := ack(12, 0)
+	binary.NativeEndian.PutUint32(bad[16:20], 5)
+	if done, err := ParseDeleteAck(bad, 12); !done || err == nil {
+		t.Fatalf("positive errno: done=%v err=%v", done, err)
+	}
+	// Echoed header seq mismatch.
+	mis := ack(13, 0)
+	binary.NativeEndian.PutUint32(mis[20+8:20+12], 99)
+	if done, err := ParseDeleteAck(mis, 13); !done || err == nil {
+		t.Fatalf("echo mismatch: done=%v err=%v", done, err)
+	}
+}
+
+// TestParseTimestampPadding covers L2: CTA_TIMESTAMP_PAD and unknown nested
+// timestamp attributes must not discard a valid flow.
+func TestParseTimestampPadding(t *testing.T) {
+	var ab attrBuilder
+	ab.tuple(ctaTupleOrig, tup(ProtoTCP, "192.0.2.10", 40000, "198.51.100.7", 443))
+	ab.tuple(ctaTupleReply, inverse(tup(ProtoTCP, "192.0.2.10", 40000, "198.51.100.7", 443)))
+	ab.nested(ctaTimestamp, func(ts *attrBuilder) {
+		ts.put(3, nil) // CTA_TIMESTAMP_PAD
+		ts.be64(ctaTimestampStart, t0ns)
+		ts.put(3, nil)
+		ts.be64(ctaTimestampStop, t0ns+5e9)
+		ts.put(9, []byte{1, 2}) // unknown future attribute
+	})
+	res := ParseMessages(buildCTMessage(uint8(MsgDestroy), 0, 0, afInet, ab.b))
+	if res.Malformed != 0 || len(res.Flows) != 1 {
+		t.Fatalf("padded timestamp: malformed=%d flows=%d", res.Malformed, len(res.Flows))
+	}
+	f := res.Flows[0]
+	if got := f.Stop.Sub(f.Start); got != 5*time.Second {
+		t.Fatalf("duration %v", got)
 	}
 }
 

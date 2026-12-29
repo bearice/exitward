@@ -20,7 +20,7 @@ const pgExtDecisionChunk = 5000
 
 func (s *Store) ApplyExternalDecisionDelta(ctx context.Context, sourceInstance, networkID string, upserts []store.ExternalDecisionRecord, deletedIDs []string, fullSync bool, generation int64, now time.Time) error {
 	upserts = store.DedupeExternalDecisions(upserts)
-	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+	return pgx.BeginFunc(ctx, s.db(ctx), func(tx pgx.Tx) error {
 		for start := 0; start < len(upserts); start += pgExtDecisionChunk {
 			chunk := upserts[start:min(start+pgExtDecisionChunk, len(upserts))]
 			ids := make([]string, len(chunk))
@@ -94,7 +94,7 @@ func (s *Store) MatchExternalDecisions(ctx context.Context, networkID, targetIP,
 	if len(conds) == 0 {
 		return []store.ExternalDecisionRecord{}, nil
 	}
-	rows, err := s.pool.Query(ctx, `
+	rows, err := s.db(ctx).Query(ctx, `
 		SELECT `+pgExtDecisionCols+` FROM external_decisions
 		WHERE network_id = $1 AND expires_at > $2 AND (`+strings.Join(conds, " OR ")+`)
 		ORDER BY expires_at DESC, source_instance ASC, decision_id ASC

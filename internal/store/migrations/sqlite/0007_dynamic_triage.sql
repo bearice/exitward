@@ -53,3 +53,13 @@ CREATE TABLE IF NOT EXISTS agent_alert_filters (
     revoked_by TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_agent_alert_filters_active ON agent_alert_filters (network_id, revoked_at);
+
+-- Baseline-only flow exemptions: a key whose every sighting matched an
+-- exemption is exempt_only; any eligible (non-exempt) sighting clears it.
+-- Asynchronous enrichment fan-out only escalates eligible baselines, so
+-- source-port-scoped exemptions are honoured even though the aggregate
+-- baseline does not record source ports. Pre-existing rows stay eligible.
+ALTER TABLE egress_baselines ADD COLUMN exempt_only INTEGER NOT NULL DEFAULT 0 CHECK (exempt_only IN (0, 1));
+-- Exact-target lookups for enrichment fan-out (keyset by immutable id).
+CREATE INDEX IF NOT EXISTS idx_baselines_target ON egress_baselines (target, target_type, id);
+CREATE INDEX IF NOT EXISTS idx_review_items_target_id ON review_items (target, id);

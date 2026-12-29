@@ -86,6 +86,13 @@ func (w *Watcher) setLastError(err error) {
 	}
 }
 
+// Pending is the number of buffered host_binding events.
+func (w *Watcher) Pending() int {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return len(w.pending)
+}
+
 // Drain atomically removes and returns up to maxEvents buffered host_binding events.
 func (w *Watcher) Drain(maxEvents int) []protocol.TelemetryEvent {
 	w.mu.Lock()

@@ -2,7 +2,6 @@ package agent
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -27,9 +26,10 @@ type AlertSyncer struct {
 	token    string
 	ctl      *AlertController
 
-	etag   string
-	sha    string
-	synced bool
+	etag    string
+	sha     string
+	network string
+	synced  bool
 }
 
 // NewAlertSyncer builds a syncer for serverURL (the agent's server_url).
@@ -71,14 +71,17 @@ func (s *AlertSyncer) SyncOnce(ctx context.Context) (changed bool, err error) {
 	if len(body) > maxAlertControlBody {
 		return false, errors.New("alert-control response too large")
 	}
-	var snap protocol.AlertControlSnapshot
-	if err := json.Unmarshal(body, &snap); err != nil {
-		return false, fmt.Errorf("decode alert-control: %w", err)
+	// Validate the complete envelope (explicit filters array, network,
+	// digest, ETag) before touching either the rule set or the conditional
+	// request state, so a truncated/empty object never clears filters.
+	snap, err := protocol.DecodeAlertControlSnapshot(body, resp.Header.Get("ETag"))
+	if err != nil {
+		return false, err
 	}
-	digest := protocol.AlertFiltersDigest(snap.Filters)
-	if snap.SHA256 != "" && digest != snap.SHA256 {
-		return false, fmt.Errorf("alert-control digest mismatch (got %s, server %s)", digest, snap.SHA256)
+	if s.network != "" && snap.NetworkID != s.network {
+		return false, fmt.Errorf("alert-control network changed from %q to %q", s.network, snap.NetworkID)
 	}
+	digest := snap.SHA256
 	if s.synced && digest == s.sha {
 		s.etag = snap.ETag
 		return false, nil
@@ -95,7 +98,7 @@ func (s *AlertSyncer) SyncOnce(ctx context.Context) (changed bool, err error) {
 	if err := s.ctl.SetServerFilters(rules); err != nil {
 		return false, fmt.Errorf("apply server alert filters: %w", err)
 	}
-	s.etag, s.sha, s.synced = snap.ETag, digest, true
+	s.etag, s.sha, s.synced, s.network = snap.ETag, digest, true, snap.NetworkID
 	return true, nil
 }
 
