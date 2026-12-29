@@ -1093,8 +1093,8 @@ func pgReviewWhere(q store.ReviewQuery) (where []string, args []any, idx int) {
 	if q.TargetType != "" {
 		add("target_type = $%d", q.TargetType)
 	}
-	if q.L4Proto != "" {
-		add("l4_proto = $%d", q.L4Proto)
+	if q.L4Proto != nil {
+		add("l4_proto = $%d", *q.L4Proto)
 	}
 	if q.DstPort != nil {
 		add("dst_port = $%d", *q.DstPort)
@@ -1102,8 +1102,8 @@ func pgReviewWhere(q store.ReviewQuery) (where []string, args []any, idx int) {
 	if q.MinRisk > 0 {
 		add("risk_score >= $%d", q.MinRisk)
 	}
-	if q.TriggerReason != "" {
-		add("trigger_reasons_json ? $%d", q.TriggerReason)
+	for _, reason := range q.AllTriggerReasons() {
+		add("trigger_reasons_json ? $%d", reason)
 	}
 	if q.ActiveOnly {
 		where = append(where, "status IN ('new', 'enriching', 'agent_triaged', 'needs_human')")
@@ -1115,8 +1115,8 @@ func pgReviewWhere(q store.ReviewQuery) (where []string, args []any, idx int) {
 	if q.IDSSID != nil {
 		where = append(where, "trigger_reasons_json ? 'ids_alert'")
 	}
-	if q.Domain != "" {
-		where = append(where, store.ReviewDomainPrefilterSQL(q.Domain))
+	for _, d := range q.Domains {
+		where = append(where, store.ReviewDomainPrefilterSQL(d))
 	}
 	return where, args, idx
 }

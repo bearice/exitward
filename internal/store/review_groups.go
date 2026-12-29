@@ -71,39 +71,44 @@ type ReviewGroupQuery struct {
 	NetworkIDs []string
 	GroupBy    string
 	// Filters (same semantics as ReviewQuery).
-	HostID        string
-	Role          string
-	Statuses      []string
-	TargetType    string
-	TriggerReason string
-	L4Proto       string
-	DstPort       *int
-	Search        string
-	MinRisk       int
+	HostID     string
+	Role       string
+	Statuses   []string
+	TargetType string
+	// TriggerReasons requires every listed reason (AND).
+	TriggerReasons []string
+	// L4Proto: nil = any protocol, "" = exactly a blank protocol.
+	L4Proto *string
+	DstPort *int
+	Search  string
+	MinRisk int
 	// Nested drill-down filters (a group's filter re-grouped by another
-	// dimension): exact target, domain bucket / exact domain, ids SID.
-	Target string
-	Domain string
-	IDSSID *int
-	Sort   string
-	Limit  int
-	Offset int
+	// dimension): exact target, domain buckets / exact domains (AND), ids SID.
+	Target  string
+	Domains []string
+	IDSSID  *int
+	Sort    string
+	Limit   int
+	Offset  int
 }
 
 // ReviewGroupFilter is a group's structured drill-down: these ReviewQuery
 // filters (combined with the query's own filters) select exactly the group's
 // review items via ListReviewItems / GET /api/v1/reviews / list_review_items.
+// Multi-valued fields (trigger_reasons, domains) already carry the query's
+// own values (an intersection, never a replacement); l4_proto is present
+// (possibly "") whenever the group is protocol-scoped.
 type ReviewGroupFilter struct {
-	NetworkID     string `json:"network_id,omitempty"`
-	HostID        string `json:"host_id,omitempty"`
-	Role          string `json:"role,omitempty"`
-	TargetType    string `json:"target_type,omitempty"`
-	Target        string `json:"target,omitempty"`
-	Domain        string `json:"domain,omitempty"`
-	L4Proto       string `json:"l4_proto,omitempty"`
-	DstPort       *int   `json:"dst_port,omitempty"`
-	TriggerReason string `json:"trigger_reason,omitempty"`
-	IDSSID        *int   `json:"ids_sid,omitempty"`
+	NetworkID      string   `json:"network_id,omitempty"`
+	HostID         string   `json:"host_id,omitempty"`
+	Role           string   `json:"role,omitempty"`
+	TargetType     string   `json:"target_type,omitempty"`
+	Target         string   `json:"target,omitempty"`
+	Domains        []string `json:"domains,omitempty"`
+	L4Proto        *string  `json:"l4_proto,omitempty"`
+	DstPort        *int     `json:"dst_port,omitempty"`
+	TriggerReasons []string `json:"trigger_reasons,omitempty"`
+	IDSSID         *int     `json:"ids_sid,omitempty"`
 }
 
 // ReviewGroup is one bucket of GroupReviews.
@@ -177,6 +182,66 @@ func ValidateReviewFilters(role, targetType string, dstPort *int, minRisk int, s
 	return nil
 }
 
+// MaxFilterListLen bounds multi-valued filters (trigger_reasons, domains).
+const MaxFilterListLen = 16
+
+// CleanFilterList trims, drops duplicates, and rejects empty entries in a
+// multi-valued (AND) filter.
+func CleanFilterList(name string, vals []string) ([]string, error) {
+	if len(vals) == 0 {
+		return nil, nil
+	}
+	out := make([]string, 0, len(vals))
+	for _, v := range vals {
+		v = strings.TrimSpace(v)
+		if v == "" {
+			return nil, invalidReviewQuery("%s must not contain empty values", name)
+		}
+		if !contains(out, v) {
+			out = append(out, v)
+		}
+	}
+	if len(out) > MaxFilterListLen {
+		return nil, invalidReviewQuery("at most %d %s values", MaxFilterListLen, name)
+	}
+	return out, nil
+}
+
+// SplitFilterValues splits repeated and comma-separated query values.
+func SplitFilterValues(vals []string) []string {
+	var out []string
+	for _, v := range vals {
+		out = append(out, strings.Split(v, ",")...)
+	}
+	return out
+}
+
+// AllTriggerReasons is every reason q requires (TriggerReason + TriggerReasons).
+func (q ReviewQuery) AllTriggerReasons() []string {
+	out := []string{}
+	if q.TriggerReason != "" {
+		out = append(out, q.TriggerReason)
+	}
+	for _, r := range q.TriggerReasons {
+		if r != "" && !contains(out, r) {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+// unionList returns base followed by v (deduplicated).
+func unionList(base []string, v string) []string {
+	out := append([]string{}, base...)
+	if !contains(out, v) {
+		out = append(out, v)
+	}
+	return out
+}
+
+// StrPtr returns &s.
+func StrPtr(s string) *string { return &s }
+
 // NormalizeReviewGroupQuery validates q and applies defaults (sort=count,
 // limit 50, max 200).
 func NormalizeReviewGroupQuery(q *ReviewGroupQuery) error {
@@ -207,7 +272,13 @@ func NormalizeReviewGroupQuery(q *ReviewGroupQuery) error {
 			return invalidReviewQuery("unknown review status %q", st)
 		}
 	}
-	q.Domain = strings.TrimSpace(q.Domain)
+	var err error
+	if q.Domains, err = CleanFilterList("domain", q.Domains); err != nil {
+		return err
+	}
+	if q.TriggerReasons, err = CleanFilterList("trigger_reason", q.TriggerReasons); err != nil {
+		return err
+	}
 	return ValidateReviewFilters(q.Role, q.TargetType, q.DstPort, q.MinRisk, q.Search, q.IDSSID)
 }
 
@@ -215,8 +286,8 @@ func NormalizeReviewGroupQuery(q *ReviewGroupQuery) error {
 // aggregates (no pagination).
 func (q ReviewGroupQuery) RowQuery() ReviewQuery {
 	return ReviewQuery{NetworkIDs: q.NetworkIDs, HostID: q.HostID, Role: q.Role, Statuses: q.Statuses, TargetType: q.TargetType,
-		TriggerReason: q.TriggerReason, L4Proto: q.L4Proto, DstPort: q.DstPort, Search: q.Search, MinRisk: q.MinRisk,
-		Target: q.Target, Domain: q.Domain, IDSSID: q.IDSSID}
+		TriggerReasons: q.TriggerReasons, L4Proto: q.L4Proto, DstPort: q.DstPort, Search: q.Search, MinRisk: q.MinRisk,
+		Target: q.Target, Domains: q.Domains, IDSSID: q.IDSSID}
 }
 
 // NeedsIDSEvidence reports whether the grouping buckets by ids SID.
@@ -294,14 +365,16 @@ func ReviewIDSSID(r ReviewItemRecord) (int, string, bool) {
 // prefilter (domain, ids_sid, search): both stores then stream candidate rows
 // in order and paginate in Go so counts and pages stay exact.
 func (q ReviewQuery) NeedsPostFilter() bool {
-	return q.Domain != "" || q.IDSSID != nil || strings.TrimSpace(q.Search) != ""
+	return len(q.Domains) > 0 || q.IDSSID != nil || strings.TrimSpace(q.Search) != ""
 }
 
 // ReviewMatchesPost applies q's Go-side filters to r; displayName is r's
 // host display name ("" when unknown).
 func ReviewMatchesPost(q ReviewQuery, r ReviewItemRecord, displayName string) bool {
-	if q.Domain != "" && !ReviewMatchesDomain(r, q.Domain) {
-		return false
+	for _, d := range q.Domains {
+		if !ReviewMatchesDomain(r, d) {
+			return false
+		}
 	}
 	if q.IDSSID != nil {
 		sid, _, ok := ReviewIDSSID(r)
@@ -367,7 +440,12 @@ func (g *ReviewGrouper) Add(r ReviewItemRecord, displayName, role string) {
 	}
 	var buckets []bucket
 	proto := r.L4Proto
-	portLabel := fmt.Sprintf("%s/%d", proto, r.DstPort)
+	protoLabel := proto
+	if protoLabel == "" {
+		protoLabel = "(none)"
+	}
+	portLabel := fmt.Sprintf("%s/%d", protoLabel, r.DstPort)
+	portKey := fmt.Sprintf("%s/%d", proto, r.DstPort)
 	hostFilter := ReviewGroupFilter{NetworkID: r.NetworkID, HostID: r.HostID}
 	switch g.q.GroupBy {
 	case GroupByHost:
@@ -387,10 +465,10 @@ func (g *ReviewGrouper) Add(r ReviewItemRecord, displayName, role string) {
 		case DomainBucketOther:
 			sub = "targets without a domain"
 		}
-		buckets = append(buckets, bucket{key: "domain:" + d, label: d, subtitle: sub, filter: ReviewGroupFilter{Domain: d}})
+		buckets = append(buckets, bucket{key: "domain:" + d, label: d, subtitle: sub, filter: ReviewGroupFilter{Domains: unionList(g.q.Domains, d)}})
 	case GroupByPort:
-		buckets = append(buckets, bucket{key: "port:" + portLabel, label: portLabel, subtitle: "protocol / destination port",
-			filter: ReviewGroupFilter{L4Proto: proto, DstPort: intPtr(r.DstPort)}})
+		buckets = append(buckets, bucket{key: "port:" + portKey, label: portLabel, subtitle: "protocol / destination port",
+			filter: ReviewGroupFilter{L4Proto: StrPtr(proto), DstPort: intPtr(r.DstPort)}})
 	case GroupByTriggerReason:
 		seen := map[string]struct{}{}
 		for _, reason := range r.TriggerReasons {
@@ -399,12 +477,12 @@ func (g *ReviewGrouper) Add(r ReviewItemRecord, displayName, role string) {
 			}
 			seen[reason] = struct{}{}
 			buckets = append(buckets, bucket{key: "reason:" + reason, label: reason, subtitle: "trigger reason",
-				filter: ReviewGroupFilter{TriggerReason: reason}})
+				filter: ReviewGroupFilter{TriggerReasons: unionList(g.q.TriggerReasons, reason)}})
 		}
 	case GroupByHostPort:
 		f := hostFilter
-		f.L4Proto, f.DstPort = proto, intPtr(r.DstPort)
-		buckets = append(buckets, bucket{key: "host_port:" + hostKey + "/" + portLabel, label: hostLabel() + " · " + portLabel,
+		f.L4Proto, f.DstPort = StrPtr(proto), intPtr(r.DstPort)
+		buckets = append(buckets, bucket{key: "host_port:" + hostKey + "/" + portKey, label: hostLabel() + " · " + portLabel,
 			subtitle: fmt.Sprintf("%s · %s · %s", r.HostID, r.NetworkID, role), filter: f})
 	case GroupByIDSSID, GroupByHostSID:
 		sid, sig, ok := ReviewIDSSID(r)
@@ -554,7 +632,9 @@ func ReviewDomainPrefilterSQL(d string) string {
 	case DomainBucketRawIP:
 		return "target_type = 'raw_ip'"
 	case DomainBucketOther:
-		return "target_type NOT IN ('domain', 'raw_ip')"
+		// Domain targets without a usable name (e.g. ".") also bucket as
+		// (other): keep them as candidates and let Go classify.
+		return "target_type <> 'raw_ip'"
 	}
 	return "target_type = 'domain'"
 }

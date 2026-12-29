@@ -273,17 +273,9 @@ func (s *Server) handleListReviews(w http.ResponseWriter, r *http.Request) {
 		}
 		nets = []string{qNet}
 	}
-	q := store.ReviewQuery{
-		NetworkIDs:    nets,
-		HostID:        r.URL.Query().Get("host_id"),
-		TriggerReason: r.URL.Query().Get("trigger_reason"),
-		TargetType:    r.URL.Query().Get("target_type"),
-		MinRisk:       parseIntParam(r, "min_risk", 0),
-		Limit:         parseIntParam(r, "limit", 50),
-		Offset:        parseIntParam(r, "offset", 0),
-	}
-	// status (exact or alias), role, l4_proto, dst_port, target, domain,
-	// ids_sid and search drill-down filters (GET /api/v1/reviews/groups).
+	q := store.ReviewQuery{NetworkIDs: nets}
+	// Strict filters: status (exact or alias), host_id, target_type, every
+	// GET /api/v1/reviews/groups drill-down filter, min_risk/limit/offset.
 	if !reviewListFilters(w, r, &q) {
 		return
 	}

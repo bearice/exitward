@@ -377,3 +377,4 @@ td.sel-cell input, th input[type=checkbox] { accent-color: var(--accent); cursor
 .role-head.empty { cursor: default; color: var(--muted); font-weight: 500; }
 .role-head .caret { width: 12px; color: var(--muted); }
 .count-pill { font-size: 11px; font-weight: 650; padding: 1px 8px; border-radius: 999px; border: 1px solid var(--border-2); color: var(--muted); }
+.warn-text { color: var(--high); font-weight: 600; }

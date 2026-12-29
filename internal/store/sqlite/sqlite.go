@@ -1266,9 +1266,9 @@ func reviewWhere(q store.ReviewQuery) ([]string, []any) {
 		where = append(where, "target_type = ?")
 		args = append(args, q.TargetType)
 	}
-	if q.L4Proto != "" {
+	if q.L4Proto != nil {
 		where = append(where, "l4_proto = ?")
-		args = append(args, q.L4Proto)
+		args = append(args, *q.L4Proto)
 	}
 	if q.DstPort != nil {
 		where = append(where, "dst_port = ?")
@@ -1278,9 +1278,9 @@ func reviewWhere(q store.ReviewQuery) ([]string, []any) {
 		where = append(where, "risk_score >= ?")
 		args = append(args, q.MinRisk)
 	}
-	if q.TriggerReason != "" {
+	for _, reason := range q.AllTriggerReasons() {
 		where = append(where, "EXISTS (SELECT 1 FROM json_each(review_items.trigger_reasons_json) WHERE value = ?)")
-		args = append(args, q.TriggerReason)
+		args = append(args, reason)
 	}
 	if q.ActiveOnly {
 		where = append(where, "status IN ('new', 'enriching', 'agent_triaged', 'needs_human')")
@@ -1293,8 +1293,8 @@ func reviewWhere(q store.ReviewQuery) ([]string, []any) {
 	if q.IDSSID != nil {
 		where = append(where, "EXISTS (SELECT 1 FROM json_each(review_items.trigger_reasons_json) WHERE value = 'ids_alert')")
 	}
-	if q.Domain != "" {
-		where = append(where, store.ReviewDomainPrefilterSQL(q.Domain))
+	for _, d := range q.Domains {
+		where = append(where, store.ReviewDomainPrefilterSQL(d))
 	}
 	return where, args
 }

@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -53,6 +54,7 @@ type rgSeed struct {
 
 type rgEnv struct {
 	st   store.Store
+	cor  *correlator.Engine
 	srv  *httptest.Server
 	hc   supHTTP
 	t    *testing.T
@@ -99,7 +101,7 @@ type oracleGroup struct {
 }
 
 // oracle buckets rows by dim without using store.ReviewGrouper.
-func (e *rgEnv) oracle(rows []store.ReviewItemRecord, seeds map[string]*rgSeed, dim string) map[string]*oracleGroup {
+func (e *rgEnv) oracle(rows []store.ReviewItemRecord, seeds map[string]*rgSeed, dim string, baseReasons []string) map[string]*oracleGroup {
 	out := map[string]*oracleGroup{}
 	add := func(key string, r store.ReviewItemRecord, filter map[string]any) {
 		g := out[key]
@@ -144,12 +146,16 @@ func (e *rgEnv) oracle(rows []store.ReviewItemRecord, seeds map[string]*rgSeed, 
 		case "target":
 			add("target:"+r.TargetType+":"+r.Target, r, map[string]any{"target_type": r.TargetType, "target": r.Target})
 		case "domain":
-			add("domain:"+sd.domainKey, r, map[string]any{"domain": sd.domainKey})
+			add("domain:"+sd.domainKey, r, map[string]any{"domains": []string{sd.domainKey}})
 		case "port":
 			add("port:"+port, r, map[string]any{"l4_proto": r.L4Proto, "dst_port": float64(r.DstPort)})
 		case "trigger_reason":
 			for _, x := range r.TriggerReasons {
-				add("reason:"+x, r, map[string]any{"trigger_reason": x})
+				reasons := append([]string{}, baseReasons...)
+				if !slices.Contains(reasons, x) {
+					reasons = append(reasons, x)
+				}
+				add("reason:"+x, r, map[string]any{"trigger_reasons": reasons})
 			}
 		case "ids_sid":
 			if ids {
@@ -176,7 +182,8 @@ func rgConfig() *config.ServerConfig {
 	return cfg
 }
 
-func runReviewGroupsGate(t *testing.T, st store.Store) {
+func newRGEnv(t *testing.T, st store.Store) *rgEnv {
+	t.Helper()
 	ctx := context.Background()
 	cfg := rgConfig()
 	auth, err := authz.NewFromConfig(cfg)
@@ -195,7 +202,7 @@ func runReviewGroupsGate(t *testing.T, st store.Store) {
 	mcpSrv := mcp.NewServer(st, auth, cfg.TrustedOrigins).WithPolicy(svc)
 	srv := httptest.NewServer(api.NewServer(cfg, st, auth, cor, mcpSrv).WithPolicy(svc).Handler())
 	t.Cleanup(srv.Close)
-	e := &rgEnv{st: st, srv: srv, hc: supHTTP{t: t, url: srv.URL}, t: t, ctx: ctx, host: map[string][2]string{}}
+	e := &rgEnv{st: st, cor: cor, srv: srv, hc: supHTTP{t: t, url: srv.URL}, t: t, ctx: ctx, host: map[string][2]string{}}
 	hosts, err := st.ListHosts(ctx, []string{"net-p", "net-q"}, 200)
 	if err != nil {
 		t.Fatal(err)
@@ -203,6 +210,14 @@ func runReviewGroupsGate(t *testing.T, st store.Store) {
 	for _, h := range hosts {
 		e.host[h.NetworkID+"/"+h.ID] = [2]string{h.DisplayName, h.Role}
 	}
+
+	return e
+}
+
+func runReviewGroupsGate(t *testing.T, st store.Store) {
+	ctx := context.Background()
+	e := newRGEnv(t, st)
+	srv := e.srv
 
 	// ------------------------------------------------------------ seed
 	sidEv := func(sid int, sig string) string {
@@ -325,7 +340,8 @@ func runReviewGroupsGate(t *testing.T, st store.Store) {
 			t.Fatalf("%s: oracle selected no rows", v.name)
 		}
 		for _, dim := range store.ReviewGroupDimensions {
-			want := e.oracle(rows, byID, dim)
+			bq, _ := url.ParseQuery(strings.TrimPrefix(v.qs, "&"))
+			want := e.oracle(rows, byID, dim, bq["trigger_reason"])
 			code, res := e.get(v.token, "/api/v1/reviews/groups?group_by="+dim+"&limit=200"+v.qs)
 			if code != 200 {
 				t.Fatalf("%s/%s: %d %v", v.name, dim, code, res)
@@ -370,19 +386,11 @@ func runReviewGroupsGate(t *testing.T, st store.Store) {
 					t.Fatalf("%s/%s %s: empty label", v.name, dim, key)
 				}
 				// Drill-down: REST list with group filter + the same base filters.
-				dq := url.Values{}
-				for k, val := range f {
-					switch x := val.(type) {
-					case string:
-						dq.Set(k, x)
-					case float64:
-						dq.Set(k, strconv.Itoa(int(x)))
-					}
-				}
+				dq := filterQuery(f)
 				base, _ := url.ParseQuery(strings.TrimPrefix(v.qs, "&"))
 				for k, vals := range base {
-					if dq.Get(k) == "" {
-						dq.Set(k, vals[0])
+					if _, has := dq[k]; !has {
+						dq[k] = vals
 					}
 				}
 				if dq.Get("status") == "" {
@@ -404,19 +412,8 @@ func runReviewGroupsGate(t *testing.T, st store.Store) {
 					}
 				}
 				// Same drill-down through MCP list_review_items.
-				margs := map[string]any{"limit": 200}
-				for k, vals := range dq {
-					if k == "limit" || k == "with_total" {
-						continue
-					}
-					if n, err := strconv.Atoi(vals[0]); err == nil && (k == "dst_port" || k == "ids_sid" || k == "min_risk") {
-						margs[k] = n
-					} else if k == "status" && vals[0] == "all" {
-						continue
-					} else {
-						margs[k] = vals[0]
-					}
-				}
+				margs := mcpListArgs(dq)
+				margs["limit"] = 200
 				m, errObj := e.mcp(v.token, "list_review_items", margs)
 				if errObj != nil || int(m["total_count"].(float64)) != len(w.ids) || int(m["count"].(float64)) != len(w.ids) {
 					t.Fatalf("%s/%s %s MCP drill-down: %v %v want %d (%v)", v.name, dim, key, errObj, m["total_count"], len(w.ids), margs)
@@ -699,4 +696,47 @@ func runReviewGroupsGate(t *testing.T, st store.Store) {
 	if i := sort.SearchStrings(names, "group_reviews"); i >= len(names) || names[i] != "group_reviews" {
 		t.Fatalf("group_reviews not listed: %v", names)
 	}
+}
+
+// filterQuery maps a group's structured filter onto GET /api/v1/reviews
+// parameters (lists repeat; l4_proto "" stays present = blank protocol).
+func filterQuery(f map[string]any) url.Values {
+	dq := url.Values{}
+	names := map[string]string{"trigger_reasons": "trigger_reason", "domains": "domain"}
+	for k, val := range f {
+		if n, ok := names[k]; ok {
+			k = n
+		}
+		switch x := val.(type) {
+		case string:
+			dq.Set(k, x)
+		case float64:
+			dq.Set(k, strconv.Itoa(int(x)))
+		case []any:
+			for _, v := range x {
+				dq.Add(k, v.(string))
+			}
+		}
+	}
+	return dq
+}
+
+// mcpListArgs maps list query parameters onto list_review_items arguments.
+func mcpListArgs(dq url.Values) map[string]any {
+	margs := map[string]any{}
+	for k, vals := range dq {
+		switch k {
+		case "limit", "with_total":
+		case "trigger_reason":
+			margs["trigger_reasons"] = vals
+		case "domain":
+			margs["domains"] = vals
+		case "dst_port", "ids_sid", "min_risk":
+			n, _ := strconv.Atoi(vals[0])
+			margs[k] = n
+		default:
+			margs[k] = vals[0]
+		}
+	}
+	return margs
 }

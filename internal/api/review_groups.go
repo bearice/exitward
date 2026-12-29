@@ -148,14 +148,14 @@ func (s *Server) handleReviewGroups(w http.ResponseWriter, r *http.Request) {
 	}
 	gq := store.ReviewGroupQuery{NetworkIDs: nets, GroupBy: q.Get("group_by"), Sort: q.Get("sort"), Statuses: statuses,
 		HostID: strings.TrimSpace(q.Get("host_id")), Role: strings.TrimSpace(q.Get("role")), TargetType: strings.TrimSpace(q.Get("target_type")),
-		TriggerReason: strings.TrimSpace(q.Get("trigger_reason")), L4Proto: strings.TrimSpace(q.Get("l4_proto")), Search: q.Get("search")}
+		TriggerReasons: listParam(q, "trigger_reason"), L4Proto: l4ProtoParam(q), Search: q.Get("search"),
+		Target: q.Get("target"), Domains: listParam(q, "domain")}
 	if gq.DstPort, ok = strictInt(w, q, "dst_port"); !ok {
 		return
 	}
 	if gq.IDSSID, ok = strictInt(w, q, "ids_sid"); !ok {
 		return
 	}
-	gq.Target, gq.Domain = q.Get("target"), q.Get("domain")
 	for _, f := range []struct {
 		key string
 		dst *int
@@ -188,8 +188,34 @@ func (s *Server) handleReviewGroups(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, res)
 }
 
-// reviewListFilters parses GET /api/v1/reviews drill-down filters into q
-// (strict: 400 on bad integers or unknown enum values).
+// listParam reads a multi-valued (AND) filter: repeated and/or
+// comma-separated values; empty entries are ignored.
+func listParam(q url.Values, key string) []string {
+	var out []string
+	for _, v := range store.SplitFilterValues(q[key]) {
+		if v = strings.TrimSpace(v); v != "" {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+// l4ProtoParam distinguishes an absent l4_proto (nil = any protocol) from an
+// explicit blank protocol: "l4_proto=" or "l4_proto=none" select reviews
+// whose protocol is "" exactly.
+func l4ProtoParam(q url.Values) *string {
+	if !q.Has("l4_proto") {
+		return nil
+	}
+	v := strings.TrimSpace(q.Get("l4_proto"))
+	if strings.EqualFold(v, "none") {
+		v = ""
+	}
+	return &v
+}
+
+// reviewListFilters parses every GET /api/v1/reviews filter into q (strict:
+// 400 on malformed integers, out-of-range values, or unknown enums).
 func reviewListFilters(w http.ResponseWriter, r *http.Request, q *store.ReviewQuery) bool {
 	v := r.URL.Query()
 	statuses, err := reviewStatuses(v.Get("status"), false)
@@ -198,17 +224,45 @@ func reviewListFilters(w http.ResponseWriter, r *http.Request, q *store.ReviewQu
 		return false
 	}
 	q.Statuses = statuses
+	q.HostID = v.Get("host_id")
+	q.TargetType = v.Get("target_type")
 	q.Role = strings.TrimSpace(v.Get("role"))
-	q.L4Proto = strings.TrimSpace(v.Get("l4_proto"))
+	q.L4Proto = l4ProtoParam(v)
 	q.Target = v.Get("target")
-	q.Domain = strings.TrimSpace(v.Get("domain"))
 	q.Search = strings.TrimSpace(v.Get("search"))
+	if q.TriggerReasons, err = store.CleanFilterList("trigger_reason", listParam(v, "trigger_reason")); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return false
+	}
+	if q.Domains, err = store.CleanFilterList("domain", listParam(v, "domain")); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return false
+	}
 	var ok bool
 	if q.DstPort, ok = strictInt(w, v, "dst_port"); !ok {
 		return false
 	}
 	if q.IDSSID, ok = strictInt(w, v, "ids_sid"); !ok {
 		return false
+	}
+	q.Limit = 50
+	for _, f := range []struct {
+		key      string
+		dst      *int
+		min, max int
+	}{{"min_risk", &q.MinRisk, 0, 100}, {"limit", &q.Limit, 1, 200}, {"offset", &q.Offset, 0, 1 << 30}} {
+		n, ok := strictInt(w, v, f.key)
+		if !ok {
+			return false
+		}
+		if n == nil {
+			continue
+		}
+		if *n < f.min || *n > f.max {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("%s must be %d-%d", f.key, f.min, f.max))
+			return false
+		}
+		*f.dst = *n
 	}
 	if err := store.ValidateReviewFilters(q.Role, q.TargetType, q.DstPort, q.MinRisk, q.Search, q.IDSSID); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())

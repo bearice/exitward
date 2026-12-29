@@ -436,11 +436,13 @@
       title ? h('div', { class: 'card-head' }, h('h3', null, title), h('span', { class: 'spacer' }), actions || null) : null,
       h('div', { class: 'card-body' + (flush ? ' flush' : '') }, body));
   }
-  function pager({ offset, count, limit, onPage }) {
+  // hasMore (when the server reports it) is authoritative for Next.
+  function pager({ offset, count, limit, onPage, hasMore }) {
+    const more = hasMore === undefined ? count >= limit : !!hasMore;
     return h('div', { class: 'pager' },
       h('span', { class: 'muted small' }, count ? `Rows ${offset + 1}–${offset + count}` : 'No rows'),
-      h('button', { class: 'btn btn-sm', disabled: offset === 0, onclick: () => onPage(Math.max(0, offset - limit)) }, '← Prev'),
-      h('button', { class: 'btn btn-sm', disabled: count < limit, onclick: () => onPage(offset + limit) }, 'Next →'));
+      h('button', { class: 'btn btn-sm', dataset: { page: 'prev' }, disabled: offset === 0, onclick: () => onPage(Math.max(0, offset - limit)) }, '← Prev'),
+      h('button', { class: 'btn btn-sm', dataset: { page: 'next' }, disabled: !more, onclick: () => onPage(offset + limit) }, 'Next →'));
   }
   function debounce(fn, ms) {
     let t;
@@ -1318,19 +1320,43 @@
       search: params.q || '',
     };
   }
-  // The exact reviews of one group: its structured filter over the base query.
+  // Comma-separated AND lists (trigger_reason, domain) as arrays.
+  const splitAnd = v => String(v || '').split(',').map(x => x.trim()).filter(Boolean);
+  // Union (intersection semantics: every value is required), base first.
+  const unionList = (...lists) => [...new Set(lists.flat().filter(Boolean))];
+  // Route/query spelling of an explicit blank protocol (api() drops '').
+  const L4_BLANK = 'none';
+  // The group's own value for each drill key, in query spelling.
+  function drillValues(filter) {
+    const out = {};
+    if (!filter) return out;
+    for (const k of DRILL_KEYS) {
+      if (k === 'l4_proto') { if (filter.l4_proto !== undefined && filter.l4_proto !== null) out.l4_proto = filter.l4_proto === '' ? L4_BLANK : String(filter.l4_proto); continue; }
+      if (present(filter[k])) out[k] = String(filter[k]);
+    }
+    if (Array.isArray(filter.trigger_reasons)) out.trigger_reason = filter.trigger_reasons;
+    if (Array.isArray(filter.domains)) out.domain = filter.domains;
+    return out;
+  }
+  // The exact reviews of one group: its filter INTERSECTED with the base
+  // query (list filters are unioned = every value required; a group never
+  // replaces a narrower base filter).
   function groupDrillQuery(base, filter) {
     const q = { ...base };
-    for (const k of DRILL_KEYS) if (filter && present(filter[k])) q[k] = String(filter[k]);
+    for (const [k, v] of Object.entries(drillValues(filter))) {
+      if (k === 'trigger_reason' || k === 'domain') q[k] = unionList(splitAnd(base[k]), v).join(',');
+      else q[k] = v;
+    }
     return q;
   }
   // Flat-view route params selecting exactly one group (the Filter action).
   function groupFilterParams(params, filter) {
     const p = { ...params };
     for (const k of ['group_by', 'gsort', 'goffset', 'offset', 'review']) delete p[k];
-    for (const k of DRILL_KEYS) {
-      if (!filter || !present(filter[k])) continue;
-      p[k === 'trigger_reason' ? 'reason' : k] = String(filter[k]);
+    for (const [k, v] of Object.entries(drillValues(filter))) {
+      if (k === 'trigger_reason') p.reason = unionList(splitAnd(params.reason), v).join(',');
+      else if (k === 'domain') p.domain = unionList(splitAnd(params.domain), v).join(',');
+      else p[k] = v;
     }
     return p;
   }
@@ -1342,15 +1368,11 @@
     const limit = PAGE_MAX;
     if (params.group_by) return viewReviewGroups();
     const base = reviewBaseQuery(params, status, state.net);
-    const data = await api('/api/v1/reviews', {
-      ...base,
-      // Open is filtered client-side (below); the server also accepts the alias.
-      status: status === 'open' || status === 'all' ? '' : status,
-      search: '', // flat-view text search stays client-side
-      limit, offset,
-    }, signal);
+    // status (incl. the open/all aliases) and text search are server-side, so
+    // a page is never re-filtered client-side into a partial view.
+    const data = await api('/api/v1/reviews', { ...base, limit, offset }, signal);
     const fetched = data.items || [];
-    let rows = status === 'open' ? fetched.filter(r => OPEN_STATUSES.includes(r.status)) : fetched;
+    const rows = fetched;
     const bulk = canBulkDismiss();
 
     // Multi-select state (active reviews only; cleared on every re-render).
@@ -1365,18 +1387,18 @@
     const tableBox = h('div');
     const selBtn = h('button', { class: 'btn btn-sm btn-primary', id: 'bulkDismissSelected', disabled: true, onclick: () => dismissSelected() }, 'Dismiss selected (0)');
     const filterBtn = h('button', { class: 'btn btn-sm', id: 'bulkDismissFilter', onclick: () => dismissMatching() }, 'Dismiss matching filter…');
-    const search = h('input', { type: 'search', class: 'search', placeholder: 'Filter target, host, reason…  ( / )', value: params.q || '', id: 'viewSearch' });
+    const search = h('input', { type: 'search', class: 'search', placeholder: 'Search target, host, name, reason… (Enter)  ( / )', value: params.q || '', id: 'viewSearch' });
     const filterBlocker = () => {
       if (!bulkNetwork()) return 'Select a single network first';
-      if (search.value.trim()) return 'Clear the text search (it is client-side only) to dismiss by server filter';
+      if (search.value.trim() || params.q) return 'Text search is not a bulk-filter field; clear it or use explicit selection';
+      if (splitAnd(params.reason).length > 1) return 'Multiple required reasons are not a bulk-filter field; use explicit selection or Dismiss group…';
       if (params.min_risk) return 'Minimum-risk filter cannot be used for bulk dismiss (use explicit selection)';
       if (DRILL_ONLY.some(k => present(params[k]))) return 'Drill-down filters (network, role, target, domain, port, SID) are not bulk-filter fields; use explicit selection or Dismiss group…';
       if (status !== 'open' && !OPEN_STATUSES.includes(status)) return 'Switch to Open to dismiss active reviews';
       return '';
     };
     const redraw = () => {
-      const q = search.value.trim().toLowerCase();
-      shown = q ? rows.filter(r => [r.target, r.host_id, r.network_id, r.status, ...(r.trigger_reasons || [])].join(' ').toLowerCase().includes(q)) : rows;
+      shown = rows;
       for (const id of [...selected]) if (!shown.some(r => r.id === id)) selected.delete(id);
       tableBox.replaceChildren(reviewTable(shown, { selection }), pager({ offset, count: fetched.length, limit, onPage: o => go('reviews', { ...params, offset: o }) }));
       selBtn.textContent = `Dismiss selected (${selected.size})`;
@@ -1385,7 +1407,7 @@
       filterBtn.disabled = !!blocker;
       filterBtn.title = blocker || 'Preview (dry run) then dismiss every active review matching the server-side filters';
     };
-    search.addEventListener('input', debounce(() => { if (!alive()) return; setParams({ q: search.value.trim() }); redraw(); }, 150));
+    search.addEventListener('change', () => { if (alive()) go('reviews', { ...params, q: search.value.trim(), offset: '' }); });
 
     // Confirmation modal driven by a dry-run preview. Resolves {reason, token} or null.
     function bulkConfirmModal(pv, describe) {
@@ -1503,10 +1525,12 @@
     // Active drill-down filters (from a group's Filter action) as removable chips.
     function drillBar() {
       const active = DRILL_ONLY.filter(k => present(params[k]));
+      if (splitAnd(params.reason).length > 1) active.push('reason');
       if (!active.length) return null;
+      const show = k => k === 'l4_proto' && params[k] === L4_BLANK ? '(blank)' : k === 'reason' ? splitAnd(params.reason).join(' & ') : params[k];
       return h('div', { class: 'toolbar drill-bar', id: 'drillBar' }, h('span', { class: 'muted small' }, 'Drill-down:'),
         active.map(k => h('button', { class: 'chip active', title: 'Remove filter', dataset: { drill: k }, onclick: () => go('reviews', { ...params, [k]: '', offset: '', goffset: '' }) },
-          `${k}=${params[k]} ×`)));
+          `${k === 'reason' ? 'trigger_reason' : k}=${show(k)} ×`)));
     }
 
     // ---- grouped Review Inbox (GET /api/v1/reviews/groups)
@@ -1554,8 +1578,8 @@
             loaded = true;
             const items = d.items || [];
             const total = d.total_count ?? items.length;
-            body.replaceChildren(reviewTable(items, {}),
-              total > items.length ? h('div', { class: 'muted small rg-more' }, `Showing ${items.length} of ${fmtNum(total)} — use Filter to page through all.`) : null);
+            body.replaceChildren(...[reviewTable(items, {}),
+              total > items.length ? h('div', { class: 'muted small rg-more' }, `Showing ${items.length} of ${fmtNum(total)} — use Filter to page through all.`) : null].filter(Boolean));
           } catch (err) {
             if (ctrl === c) ctrl = null;
             if (err.name === 'AbortError' || !alive()) return;
@@ -1616,14 +1640,19 @@
         data.note ? h('div', { class: 'muted small rg-note' }, data.note) : null);
       const list = groups.length ? h('div', { class: 'rg-list', id: 'reviewGroups' }, cards) : emptyState('No review items match');
       return h('div', null, toolbar, h('div', { class: 'card' }, list,
-        pager({ offset: goffset, count: groups.length, limit: GROUP_PAGE, onPage: o => go('reviews', { ...params, goffset: o }) })));
+        pager({ offset: goffset, count: groups.length, limit: GROUP_PAGE, hasMore: !!data.has_more, onPage: o => go('reviews', { ...params, goffset: o }) })));
     }
   }
 
   async function viewHosts({ signal, params }) {
-    const data = await api('/api/v1/hosts', { limit: PAGE_MAX }, signal);
+    const data = await api('/api/v1/hosts', { ...netParam(), limit: PAGE_MAX }, signal);
     updateNetworks(data.hosts, null);
     const all = (data.hosts || []).filter(inNet);
+    // The hosts endpoint returns at most PAGE_MAX rows: never present a
+    // capped list (or its role counts) as totals.
+    const capped = (data.hosts || []).length >= PAGE_MAX;
+    const capNote = capped ? h('span', { class: 'warn-text small', id: 'hostsCapNote', title: 'Counts cover only the hosts loaded' },
+      `showing first ${PAGE_MAX} hosts — counts are partial`) : null;
     const roles = [...new Set(all.map(x => x.role).filter(Boolean))].sort();
 
     const tableBox = h('div');
@@ -1659,7 +1688,7 @@
           },
         });
         const caret = h('span', { class: 'caret' }, collapsed ? '▸' : '▾');
-        appendChildren(head, [caret, h('span', { class: 'role-name' }, role), h('span', { class: 'count-pill' }, String(rr.length)),
+        appendChildren(head, [caret, h('span', { class: 'role-name' }, role), h('span', { class: 'count-pill', title: capped ? 'partial: first ' + PAGE_MAX + ' hosts' : '' }, capped && rr.length ? rr.length + '+' : String(rr.length)),
           rr.some(x => x.pending_reviews > 0) ? badge(`${fmtNum(rr.reduce((a, x) => a + (x.pending_reviews || 0), 0))} pending`, 'b-high') : null]);
         return h('section', { class: 'role-section', dataset: { role } }, head, body);
       }));
@@ -1696,7 +1725,7 @@
       ? h('button', { class: 'btn btn-sm btn-primary', onclick: () => newHostDialog(writableNets()) }, 'New host…') : null;
     return h('div', null,
       h('div', { class: 'toolbar' }, search, roleSel, h('label', { class: 'toggle' }, pendingOnly, 'Pending only'), h('label', { class: 'toggle' }, byRole, 'Group by Role'),
-        h('span', { class: 'spacer' }), newHost, h('span', { class: 'muted small' }, `${all.length} hosts`)),
+        h('span', { class: 'spacer' }), newHost, capNote, h('span', { class: 'muted small' }, capped ? `${all.length}+ hosts` : `${all.length} hosts`)),
       h('div', { class: 'card' }, tableBox));
   }
 
@@ -2220,6 +2249,20 @@
   }
 
   // ------------------------------------------------------------------ meta
+  // Top network selector: the new scope wins over any network_id pinned by a
+  // group drill-down (route params), so the next fetch queries the new network.
+  function onNetworkChange(net) {
+    state.net = net;
+    localStorage.setItem('exitward_net', state.net);
+    if (state.params && present(state.params.network_id)) {
+      delete state.params.network_id;
+      delete state.params.offset;
+      delete state.params.goffset;
+      history.replaceState(null, '', buildHash(state.route, state.params));
+    }
+    refreshMeta();
+    return render();
+  }
   function updateNetworks(hosts, agents) {
     const set = new Set(state.networks);
     for (const r of [...(hosts || []), ...(agents || [])]) if (r.network_id) set.add(r.network_id);
@@ -2335,12 +2378,7 @@
   });
   $('#refreshBtn').addEventListener('click', () => { render({ silent: true }); refreshMeta(); });
   $('#logoutBtn').addEventListener('click', () => logout());
-  $('#netFilter').addEventListener('change', e => {
-    state.net = e.target.value;
-    localStorage.setItem('exitward_net', state.net);
-    refreshMeta();
-    render();
-  });
+  $('#netFilter').addEventListener('change', e => onNetworkChange(e.target.value));
   $('#menuBtn').addEventListener('click', () => $('#shell').classList.toggle('nav-open'));
   $('#drawerClose').addEventListener('click', closeDrawer);
   $('#drawerBackdrop').addEventListener('click', closeDrawer);
@@ -2368,7 +2406,7 @@
   // pre-define this object to reach the host context editor; browsers never do.
   if (globalThis.__exitwardConsoleTest && typeof globalThis.__exitwardConsoleTest === 'object') {
     Object.assign(globalThis.__exitwardConsoleTest, {
-      hostContextModal, hostContextView, viewReviews, viewHosts, reviewBaseQuery, groupDrillQuery, groupFilterParams, bulkFilterRequest, state,
+      hostContextModal, hostContextView, viewReviews, viewHosts, reviewBaseQuery, groupDrillQuery, groupFilterParams, bulkFilterRequest, state, onNetworkChange,
     });
   }
 

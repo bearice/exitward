@@ -19,7 +19,7 @@ class Node {
   constructor() { this.parentNode = null; this.childNodes = []; }
   appendChild(c) { if (c.parentNode) c.remove(); c.parentNode = this; this.childNodes.push(c); return c; }
   remove() { const p = this.parentNode; if (!p) return; p.childNodes = p.childNodes.filter(x => x !== this); this.parentNode = null; }
-  replaceChildren(...cs) { for (const c of [...this.childNodes]) c.remove(); for (const c of cs) this.appendChild(typeof c === 'string' ? new Text(c) : c); }
+  replaceChildren(...cs) { for (const c of [...this.childNodes]) c.remove(); for (const c of cs) this.appendChild(c instanceof Node ? c : new Text(String(c))); }
   replaceWith(n) { const p = this.parentNode; if (!p) return; const i = p.childNodes.indexOf(this); this.parentNode = null; if (n.parentNode) n.remove(); n.parentNode = p; p.childNodes.splice(i, 1, n); }
   get textContent() { return this.childNodes.map(c => c.textContent).join(''); }
   set textContent(v) { this.replaceChildren(new Text(String(v))); }
@@ -133,8 +133,17 @@ const GROUP_PARAMS = new Set(['network_id', 'group_by', 'sort', 'status', 'host_
   const q = T.groupDrillQuery(base, { network_id: 'net-p', host_id: 'srv-1', ids_sid: 0 });
   assert.equal(q.host_id, 'srv-1');
   assert.equal(q.ids_sid, '0', 'ids_sid 0 must survive');
-  const p = T.groupFilterParams({ status: 'open', group_by: 'port', gsort: 'risk', goffset: '50', reason: 'x' }, { l4_proto: 'udp', dst_port: 0, trigger_reason: 'raw_ip' });
-  assert.deepEqual(p, { status: 'open', reason: 'raw_ip', l4_proto: 'udp', dst_port: '0' });
+  // Filter intersects (never replaces) the base reasons/domains.
+  const p = T.groupFilterParams({ status: 'open', group_by: 'port', gsort: 'risk', goffset: '50', reason: 'x', domain: 'a.example.com' },
+    { l4_proto: 'udp', dst_port: 0, trigger_reasons: ['raw_ip'], domains: ['example.com'] });
+  assert.deepEqual(p, { status: 'open', reason: 'x,raw_ip', domain: 'a.example.com,example.com', l4_proto: 'udp', dst_port: '0' });
+  // Explicit blank protocol survives as the "none" spelling; absent stays absent.
+  assert.equal(T.groupDrillQuery(base, { l4_proto: '', dst_port: 0 }).l4_proto, 'none');
+  assert.equal(T.groupDrillQuery(base, { dst_port: 0 }).l4_proto, '');
+  assert.equal(T.groupFilterParams({}, { l4_proto: '', dst_port: 0 }).l4_proto, 'none');
+  const dq = T.groupDrillQuery({ ...base, domain: 'a.example.com' }, { trigger_reasons: ['ids_alert'], domains: ['a.example.com', 'example.com'] });
+  assert.equal(T.groupDrillQuery({ ...base, trigger_reason: 'first_seen' }, { trigger_reasons: ['ids_alert'] }).trigger_reason, 'first_seen,ids_alert');
+  assert.equal(dq.domain, 'a.example.com,example.com');
 }
 
 // ------------------------------------------------------------ flat view drill-down params
@@ -149,7 +158,8 @@ const GROUP_PARAMS = new Set(['network_id', 'group_by', 'sort', 'status', 'host_
   assert.equal(c.query.dst_port, '0');
   assert.equal(c.query.ids_sid, '0');
   assert.equal(c.query.network_id, 'net-p');
-  assert.ok(!('search' in c.query), 'flat search stays client-side');
+  assert.equal(c.query.status, 'open', 'open status is sent to the server');
+  assert.ok(!('search' in c.query), 'no search when none is set');
   const filterBtn = byAttrId(node, 'bulkDismissFilter');
   assert.equal(filterBtn.disabled, true, 'drill-down filters must block filter-based bulk dismiss');
   assert.match(filterBtn.attrs.title || filterBtn.title || '', /Drill-down/);
@@ -393,6 +403,179 @@ handlers.push((c, signal) => {
   const secs2 = find(node, e => e.className === 'role-section');
   assert.equal(find(secs2[0], e => e.className === 'role-body')[0].hidden, true, 'server stays collapsed');
   assert.equal(find(secs2.find(s => s.dataset.role === 'mobile'), e => e.className === 'role-body')[0].hidden, false);
+}
+
+// ------------------------------------------------------------ follow-up probes
+// A tiny server emulation for GET /api/v1/reviews (AND lists, exact blank
+// protocol, status alias, search over display name).
+const dataset = [
+  { ...review('A', 'ws-2'), target: 'a.example.com', target_type: 'domain', trigger_reasons: ['first_seen', 'ids_alert'], display: 'WS 2' },
+  { ...review('B', 'ws-2'), target: 'b.example.com', target_type: 'domain', trigger_reasons: ['ids_alert'], display: 'WS 2' },
+  { ...review('P0', 'ws-1'), target: 'blank.example.com', l4_proto: '', dst_port: 0, display: 'WS 1' },
+  { ...review('U0', 'ws-1'), target: 'udp.example.com', l4_proto: 'udp', dst_port: 0, display: 'WS 1' },
+  { ...review('CAM', 'cam-1'), target: '203.0.113.9', display: 'Lobby Camera' },
+];
+const and = v => String(v || '').split(',').filter(Boolean);
+function serveReviews(q) {
+  const items = dataset.filter(r =>
+    (!q.network_id || r.network_id === q.network_id) && (!q.host_id || r.host_id === q.host_id)
+    && and(q.trigger_reason).every(x => r.trigger_reasons.includes(x))
+    && and(q.domain).every(d => r.target === d || r.target.endsWith('.' + d))
+    && (q.l4_proto === undefined || r.l4_proto === (q.l4_proto === 'none' ? '' : q.l4_proto))
+    && (q.dst_port === undefined || r.dst_port === Number(q.dst_port))
+    && (!q.status || q.status === 'all' || (q.status === 'open' ? ['new', 'enriching', 'agent_triaged', 'needs_human'].includes(r.status) : r.status === q.status))
+    && (!q.search || [r.target, r.host_id, r.display].join(' ').toLowerCase().includes(q.search.toLowerCase())));
+  return { items: items.slice(0, Number(q.limit) || 50).map(({ display, ...r }) => r), total_count: items.length };
+}
+const grp = (key, label, filter, n = 1) => ({ key, label, subtitle: '', review_count: n, total_occurrences: n, host_count: 1, max_risk: 80,
+  oldest_created_at: '2026-12-01T00:00:00Z', newest_updated_at: '2026-12-02T00:00:00Z', sample_targets: [], filter });
+let groupsReply = null;
+const dry = [], exec = [];
+handlers.length = 0;
+handlers.push(c => {
+  if (c.path === '/api/v1/reviews/groups') return json(200, groupsReply);
+  if (c.path === '/api/v1/reviews' && c.method === 'GET') return json(200, serveReviews(c.query));
+  if (c.path === '/api/v1/reviews/bulk-dismiss') {
+    if (c.body.dry_run) { dry.push(c.body); return json(200, { selected_count: c.body.review_ids.length, matched_count: c.body.review_ids.length, protected_hosts: [], selection_digest: 'd' }); }
+    exec.push(c.body); return json(200, { dismissed_count: c.body.review_ids.length });
+  }
+  return json(200, {}); // meta refreshes etc.
+});
+const groupedView = async (params, me) => {
+  state.params = params; state.route = 'reviews';
+  return T.viewReviews({ signal: new AbortController().signal, params, alive: () => true });
+};
+const dismissVia = async (card, reason) => {
+  const done = find(card, e => e.dataset.act === 'dismiss')[0].click();
+  for (let i = 0; i < 10 && !byAttrId(modal(), 'bulkReason'); i++) await tick();
+  const r = byAttrId(modal(), 'bulkReason'); r.value = reason; await r.dispatch('input');
+  await byAttrId(modal(), 'bulkConfirm').click();
+  await done;
+};
+
+// P1: trigger_reason group under a trigger_reason filter selects exactly [A].
+{
+  // Server filter already carries the base reason; also tolerate one that does not.
+  for (const filter of [{ trigger_reasons: ['first_seen', 'ids_alert'] }, { trigger_reasons: ['ids_alert'] }]) {
+    groupsReply = { total_groups: 1, total_reviews: 1, has_more: false, groups: [grp('reason:ids_alert', 'ids_alert', filter)] };
+    const node = await groupedView({ status: 'open', group_by: 'trigger_reason', reason: 'first_seen', network_id: 'net-p' });
+    const card = find(node, e => e.className === 'rg-card')[0];
+    await find(card, e => e.dataset.act === 'expand')[0].click();
+    const eq = lastCall(x => x.path === '/api/v1/reviews').query;
+    assert.equal(eq.trigger_reason, 'first_seen,ids_alert', 'expand intersects reasons');
+    assert.doesNotMatch(find(card, e => e.className === 'rg-body')[0].textContent, /null/); assert.equal(find(card, e => e.tagName === 'TR' && e.className.includes('clickable')).length, 1, 'expand shows only [A]');
+    const before = dry.length;
+    await dismissVia(card, 'noise');
+    assert.deepEqual(dry[before].review_ids, ['A'], 'dry run selects exactly [A]');
+    assert.deepEqual(exec[exec.length - 1].review_ids, ['A'], 'execution selects exactly [A]');
+    await find(card, e => e.dataset.act === 'filter')[0].click();
+    assert.equal(new URLSearchParams(location.hash.split('?')[1]).get('reason'), 'first_seen,ids_alert');
+  }
+  // Flat view with an intersected reason list: chips + bulk-filter guard, server gets the list.
+  const params = { status: 'open', reason: 'first_seen,ids_alert', network_id: 'net-p' };
+  state.params = params;
+  const node = await T.viewReviews({ signal: new AbortController().signal, params, alive: () => true });
+  assert.equal(lastCall(x => x.path === '/api/v1/reviews').query.trigger_reason, 'first_seen,ids_alert');
+  assert.equal(find(node, e => e.tagName === 'TR' && e.className.includes('clickable')).length, 1);
+  assert.equal(byAttrId(node, 'bulkDismissFilter').disabled, true);
+  assert.ok(find(byAttrId(node, 'drillBar'), e => e.dataset.drill === 'reason').length);
+}
+// P1: domain group under a narrower domain filter selects exactly [A].
+{
+  groupsReply = { total_groups: 1, total_reviews: 1, has_more: false, groups: [grp('domain:example.com', 'example.com', { domains: ['a.example.com', 'example.com'] })] };
+  const node = await groupedView({ status: 'open', group_by: 'domain', domain: 'a.example.com', network_id: 'net-p' });
+  const card = find(node, e => e.className === 'rg-card')[0];
+  const before = dry.length;
+  await dismissVia(card, 'noise');
+  assert.equal(lastCall(x => x.path === '/api/v1/reviews').query.domain, 'a.example.com,example.com');
+  assert.deepEqual(dry[before].review_ids, ['A'], 'domain dry run selects exactly [A], not [A, B]');
+  await find(card, e => e.dataset.act === 'filter')[0].click();
+  assert.equal(new URLSearchParams(location.hash.split('?')[1]).get('domain'), 'a.example.com,example.com');
+}
+// P1: blank protocol port 0 selects only the blank-protocol review.
+{
+  groupsReply = { total_groups: 2, total_reviews: 2, has_more: false, groups: [
+    grp('port:/0', '(none)/0', { l4_proto: '', dst_port: 0 }), grp('port:udp/0', 'udp/0', { l4_proto: 'udp', dst_port: 0 })] };
+  const node = await groupedView({ status: 'open', group_by: 'port', host_id: 'ws-1' });
+  const cards = find(node, e => e.className === 'rg-card');
+  await find(cards[0], e => e.dataset.act === 'expand')[0].click();
+  const eq = lastCall(x => x.path === '/api/v1/reviews').query;
+  assert.equal(eq.l4_proto, 'none');
+  assert.equal(eq.dst_port, '0');
+  assert.equal(find(cards[0], e => e.tagName === 'TR' && e.className.includes('clickable')).length, 1, 'blank/0 shows 1, not 2');
+  const net = state.net; state.net = 'net-p';
+  const before = dry.length;
+  await dismissVia(cards[0], 'noise');
+  assert.deepEqual(dry[before].review_ids, ['P0']);
+  state.net = net;
+  await find(cards[0], e => e.dataset.act === 'filter')[0].click();
+  const hp = new URLSearchParams(location.hash.split('?')[1]);
+  assert.equal(hp.get('l4_proto'), 'none');
+  const fparams = Object.fromEntries(hp);
+  state.params = fparams;
+  const flat = await T.viewReviews({ signal: new AbortController().signal, params: fparams, alive: () => true });
+  assert.equal(lastCall(x => x.path === '/api/v1/reviews').query.l4_proto, 'none');
+  assert.equal(find(flat, e => e.tagName === 'TR' && e.className.includes('clickable')).length, 1);
+  assert.match(byAttrId(flat, 'drillBar').textContent, /l4_proto=\(blank\)/);
+}
+// P2: flat search and status go to the server (display-name match is kept).
+{
+  for (const [status, sent] of [['open', 'open'], ['all', 'all'], ['needs_human', 'needs_human']]) {
+    const params = { status, q: 'Lobby Camera' };
+    state.params = params;
+    const node = await T.viewReviews({ signal: new AbortController().signal, params, alive: () => true });
+    const q = lastCall(x => x.path === '/api/v1/reviews').query;
+    assert.equal(q.search, 'Lobby Camera');
+    assert.equal(q.status, sent);
+    assert.equal(find(node, e => e.tagName === 'TR' && e.className.includes('clickable')).length, 1, 'server match is not re-filtered away');
+    assert.equal(byAttrId(node, 'bulkDismissFilter').disabled, true, 'search is not a bulk-filter field');
+  }
+}
+// P2: switching networks drops a pinned drill-down network_id.
+{
+  state.route = 'reviews';
+  state.params = { status: 'open', network_id: 'net-p', host_id: 'ws-1' };
+  state.net = 'net-p';
+  await T.onNetworkChange('net-q');
+  assert.equal(state.params.network_id, undefined);
+  assert.equal(state.params.host_id, 'ws-1');
+  assert.equal(lastCall(x => x.path === '/api/v1/reviews').query.network_id, 'net-q');
+  assert.doesNotMatch(location.hash, /network_id=net-p/);
+  state.net = '';
+}
+// P3: grouped Next follows has_more (exact 50/50 boundary).
+{
+  const fifty = Array.from({ length: 50 }, (_, i) => grp('role:r' + i, 'r' + i, { role: 'server' }));
+  for (const more of [false, true]) {
+    groupsReply = { total_groups: more ? 51 : 50, total_reviews: 50, has_more: more, groups: fifty };
+    const node = await groupedView({ status: 'open', group_by: 'role' });
+    const next = find(node, e => e.dataset.page === 'next')[0];
+    assert.equal(next.disabled, !more, `Next disabled=${!more} when has_more=${more}`);
+  }
+}
+// P3: Inventory scopes to the selected network and discloses a capped list.
+{
+  const mk = (n, net) => Array.from({ length: n }, (_, i) => ({ id: 'h' + i, network_id: net, display_name: 'H' + i, role: i % 2 ? 'server' : 'iot', mode: 'observe',
+    pending_reviews: 0, active_ips: [], baseline_count: 0, updated_at: '2026-12-01T00:00:00Z' }));
+  for (const n of [200, 5]) {
+    handlers.unshift(c => c.path === '/api/v1/hosts' ? json(200, { hosts: mk(n, 'net-p') }) : undefined);
+    state.net = 'net-p'; state.route = 'hosts';
+    const params = { group: 'role' };
+    state.params = params;
+    const node = await T.viewHosts({ signal: new AbortController().signal, params });
+    assert.equal(lastCall(x => x.path === '/api/v1/hosts').query.network_id, 'net-p');
+    const note = byAttrId(node, 'hostsCapNote');
+    if (n === 200) {
+      assert.ok(note, 'capped host list is disclosed');
+      assert.match(note.textContent, /showing first 200/);
+      const pill = find(node, e => e.className === 'count-pill')[0];
+      assert.equal(pill.textContent, '100+');
+    } else {
+      assert.equal(note, undefined);
+    }
+    handlers.shift();
+  }
+  state.net = '';
 }
 
 console.log('review groups ui: ok');

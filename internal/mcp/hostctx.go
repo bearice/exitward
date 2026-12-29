@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
@@ -180,25 +181,56 @@ func (s *Server) executeHostContextTool(ctx context.Context, p *authz.Principal,
 // ---------------------------------------------------------------- list_review_items
 
 type listReviewArgs struct {
-	NetworkID     string `json:"network_id"`
-	HostID        string `json:"host_id"`
-	Status        string `json:"status"`
-	TriggerReason string `json:"trigger_reason"`
-	MinRisk       int    `json:"min_risk"`
-	Role          string `json:"role"`
-	TargetType    string `json:"target_type"`
-	Target        string `json:"target"`
-	Domain        string `json:"domain"`
-	L4Proto       string `json:"l4_proto"`
-	DstPort       *int   `json:"dst_port"`
-	IDSSID        *int   `json:"ids_sid"`
-	Search        string `json:"search"`
-	Limit         int    `json:"limit"`
-	Cursor        string `json:"cursor"`
-	Compact       *bool  `json:"compact"`
-	Order         string `json:"order"`
+	NetworkID      string   `json:"network_id"`
+	HostID         string   `json:"host_id"`
+	Status         string   `json:"status"`
+	TriggerReason  string   `json:"trigger_reason"`
+	TriggerReasons []string `json:"trigger_reasons"`
+	MinRisk        int      `json:"min_risk"`
+	Role           string   `json:"role"`
+	TargetType     string   `json:"target_type"`
+	Target         string   `json:"target"`
+	Domain         string   `json:"domain"`
+	Domains        []string `json:"domains"`
+	L4Proto        *string  `json:"l4_proto"`
+	DstPort        *int     `json:"dst_port"`
+	IDSSID         *int     `json:"ids_sid"`
+	Search         string   `json:"search"`
+	Limit          *int     `json:"limit"`
+	Cursor         string   `json:"cursor"`
+	Compact        *bool    `json:"compact"`
+	Order          string   `json:"order"`
 	// Sort is an alias of Order.
 	Sort string `json:"sort"`
+}
+
+// decodeStrictArgs decodes tool arguments rejecting unknown fields and
+// explicit JSON null values (omit an argument instead) with -32602.
+func decodeStrictArgs(raw json.RawMessage, dst any) error {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return invalidArgs("arguments must be a JSON object: %v", err)
+	}
+	for k, v := range fields {
+		if strings.TrimSpace(string(v)) == "null" {
+			return invalidArgs("argument %q must not be null (omit it instead)", k)
+		}
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		return invalidArgs("%v", err)
+	}
+	return nil
+}
+
+// mergeList merges a single-valued and a multi-valued (AND) argument.
+func mergeList(name, one string, many []string) ([]string, error) {
+	vals := append([]string{}, many...)
+	if strings.TrimSpace(one) != "" {
+		vals = append(vals, one)
+	}
+	return store.CleanFilterList(name, vals)
 }
 
 // reviewPageCursor is the opaque list_review_items cursor: a keyset position
@@ -208,9 +240,9 @@ type reviewPageCursor struct {
 	F string             `json:"f"`
 }
 
-func filterFingerprint(nets []string, a listReviewArgs, statuses []string, order string) string {
-	b, _ := json.Marshal([]any{nets, a.HostID, statuses, a.TriggerReason, a.MinRisk, order,
-		a.Role, a.TargetType, a.Target, a.Domain, a.L4Proto, a.DstPort, a.IDSSID, a.Search})
+func filterFingerprint(nets []string, q store.ReviewQuery, order string) string {
+	b, _ := json.Marshal([]any{nets, q.HostID, q.Statuses, q.TriggerReasons, q.MinRisk, order,
+		q.Role, q.TargetType, q.Target, q.Domains, q.L4Proto, q.DstPort, q.IDSSID, q.Search})
 	sum := sha256.Sum256(b)
 	return hex.EncodeToString(sum[:8])
 }
@@ -340,7 +372,7 @@ func envelopeSize(ctx context.Context, result any) int {
 
 func (s *Server) listReviewItems(ctx context.Context, p *authz.Principal, rawArgs json.RawMessage) (any, error) {
 	var a listReviewArgs
-	if err := json.Unmarshal(rawArgs, &a); err != nil {
+	if err := decodeStrictArgs(rawArgs, &a); err != nil {
 		return nil, err
 	}
 	nets := p.AllowedNetworks()
@@ -350,9 +382,14 @@ func (s *Server) listReviewItems(ctx context.Context, p *authz.Principal, rawArg
 		}
 		nets = []string{a.NetworkID}
 	}
-	statuses, err := store.ResolveReviewStatusFilter(a.Status)
-	if err != nil {
-		return nil, invalidArgs("%v", err)
+	var statuses []string
+	switch st := strings.ToLower(strings.TrimSpace(a.Status)); st {
+	case "all", "any":
+	default:
+		var err error
+		if statuses, err = store.ResolveReviewStatusFilter(st); err != nil {
+			return nil, invalidArgs("%v (or all)", err)
+		}
 	}
 	if strings.TrimSpace(a.Order) == "" {
 		a.Order = a.Sort
@@ -367,20 +404,34 @@ func (s *Server) listReviewItems(ctx context.Context, p *authz.Principal, rawArg
 	default:
 		return nil, invalidArgs("order (sort) must be risk or newest")
 	}
-	if a.Limit < 0 || a.Limit > 200 {
-		return nil, invalidArgs("limit must be 1-200")
+	limit := 50
+	if a.Limit != nil {
+		if *a.Limit < 1 || *a.Limit > 200 {
+			return nil, invalidArgs("limit must be 1-200")
+		}
+		limit = *a.Limit
 	}
-	limit := store.NormalizeLimit(a.Limit, 50, 200)
 	compact := a.Compact == nil || *a.Compact
-	fp := filterFingerprint(nets, a, statuses, order)
-	a.Role, a.TargetType, a.Domain, a.L4Proto, a.Search = strings.TrimSpace(a.Role), strings.TrimSpace(a.TargetType),
-		strings.TrimSpace(a.Domain), strings.TrimSpace(a.L4Proto), strings.TrimSpace(a.Search)
+	reasons, err := mergeList("trigger_reason", a.TriggerReason, a.TriggerReasons)
+	if err != nil {
+		return nil, invalidArgs("%v", err)
+	}
+	domains, err := mergeList("domain", a.Domain, a.Domains)
+	if err != nil {
+		return nil, invalidArgs("%v", err)
+	}
+	if a.L4Proto != nil {
+		v := strings.TrimSpace(*a.L4Proto)
+		a.L4Proto = &v
+	}
+	a.Role, a.TargetType, a.Search = strings.TrimSpace(a.Role), strings.TrimSpace(a.TargetType), strings.TrimSpace(a.Search)
 	if err := store.ValidateReviewFilters(a.Role, a.TargetType, a.DstPort, a.MinRisk, a.Search, a.IDSSID); err != nil {
 		return nil, invalidArgs("%v", err)
 	}
-	q := store.ReviewQuery{NetworkIDs: nets, HostID: a.HostID, Statuses: statuses, TriggerReason: a.TriggerReason,
+	q := store.ReviewQuery{NetworkIDs: nets, HostID: a.HostID, Statuses: statuses, TriggerReasons: reasons,
 		MinRisk: a.MinRisk, Order: order, Limit: limit, Role: a.Role, TargetType: a.TargetType, Target: a.Target,
-		Domain: a.Domain, L4Proto: a.L4Proto, DstPort: a.DstPort, IDSSID: a.IDSSID, Search: a.Search}
+		Domains: domains, L4Proto: a.L4Proto, DstPort: a.DstPort, IDSSID: a.IDSSID, Search: a.Search}
+	fp := filterFingerprint(nets, q, order)
 	if a.Cursor != "" {
 		c, err := decodeCursor(a.Cursor)
 		if err != nil {
@@ -399,6 +450,19 @@ func (s *Server) listReviewItems(ctx context.Context, p *authz.Principal, rawArg
 	if err != nil {
 		return nil, err
 	}
+	// Exact has_more: a full page peeks one matching row past its last item,
+	// so a terminal page never hands out a cursor to an empty page.
+	more := false
+	if len(items) == limit {
+		peek := q
+		c := store.CursorFor(order, items[len(items)-1])
+		peek.After, peek.Limit = &c, 1
+		next, err := s.store.ListReviewItems(ctx, peek)
+		if err != nil {
+			return nil, err
+		}
+		more = len(next) > 0
+	}
 	rows := make([]any, len(items))
 	for i, it := range items {
 		if compact {
@@ -408,11 +472,12 @@ func (s *Server) listReviewItems(ctx context.Context, p *authz.Principal, rawArg
 		}
 	}
 	page := func(n int) map[string]any {
+		hasMore := n < len(rows) || more
 		out := map[string]any{
 			"items": rows[:n], "count": n, "total_count": total, "compact": compact, "order": order,
-			"truncated": n < len(rows), "statuses": statuses,
+			"truncated": n < len(rows), "has_more": hasMore, "statuses": statuses,
 		}
-		if n > 0 && (n < len(rows) || len(items) == limit) {
+		if n > 0 && hasMore {
 			out["next_cursor"] = encodeCursor(reviewPageCursor{C: store.CursorFor(order, items[n-1]), F: fp})
 		}
 		return out

@@ -477,15 +477,17 @@ type ReviewQuery struct {
 	HostID     string
 	Target     string
 	TargetType string
-	// L4Proto / DstPort (when non-nil) restrict to the exact review key.
-	L4Proto string
+	// L4Proto / DstPort (when non-nil) restrict to the exact review key;
+	// a non-nil empty L4Proto matches only reviews with a blank protocol.
+	L4Proto *string
 	DstPort *int
 	// Role restricts to reviews whose host has this role (a missing host
 	// counts as "unknown").
 	Role string
-	// Domain (Go-side filter) matches the domain-dimension bucket
-	// (registrable domain, "(raw_ip)", "(other)") or an exact domain target.
-	Domain string
+	// Domains (Go-side filter; every entry must match) each match the
+	// domain-dimension bucket (registrable domain, "(raw_ip)", "(other)") or
+	// an exact domain target.
+	Domains []string
 	// IDSSID (Go-side filter, when non-nil) restricts to ids_alert reviews
 	// whose winning evidence SID equals it (0 = unattributed).
 	IDSSID *int
@@ -494,9 +496,11 @@ type ReviewQuery struct {
 	Search        string
 	Status        string
 	TriggerReason string
-	MinRisk       int
-	Limit         int
-	Offset        int
+	// TriggerReasons (AND, with TriggerReason) requires every listed reason.
+	TriggerReasons []string
+	MinRisk        int
+	Limit          int
+	Offset         int
 	// ActiveOnly restricts to non-terminal statuses.
 	ActiveOnly bool
 	// ByID orders by the immutable id for keyset pagination after AfterID
