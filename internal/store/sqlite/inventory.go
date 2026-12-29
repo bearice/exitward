@@ -56,15 +56,19 @@ func (s *Store) SetObservedHostName(ctx context.Context, networkID, hostID, name
 	return changed, err
 }
 
-func (p *policyTx) SetHostProfile(ctx context.Context, networkID, hostID, displayName, role, notes, by string, at time.Time) error {
+func (p *policyTx) SetHostProfile(ctx context.Context, networkID, hostID, displayName, role, notes string, protected bool, by string, at time.Time) error {
 	atS := store.FormatTime(at)
+	prot := 0
+	if protected {
+		prot = 1
+	}
 	// SET expressions read the pre-update row, so "notes <> ?" compares the old notes.
 	res, err := p.tx.ExecContext(ctx, `
-		UPDATE hosts SET display_name = ?, role = ?, notes = ?, name_source = 'operator', updated_at = ?,
+		UPDATE hosts SET display_name = ?, role = ?, notes = ?, protected = ?, name_source = 'operator', updated_at = ?,
 			context_version = CASE WHEN notes <> ? THEN context_version + 1 ELSE context_version END,
 			context_updated_at = CASE WHEN notes <> ? THEN ? ELSE context_updated_at END,
 			context_updated_by = CASE WHEN notes <> ? THEN ? ELSE context_updated_by END
-		WHERE network_id = ? AND id = ?`, displayName, role, notes, atS, notes, notes, atS, notes, by, networkID, hostID)
+		WHERE network_id = ? AND id = ?`, displayName, role, notes, prot, atS, notes, notes, atS, notes, by, networkID, hostID)
 	if err != nil {
 		return err
 	}
@@ -316,6 +320,9 @@ func (p *policyTx) MergeHost(ctx context.Context, networkID, sourceID, targetID 
 	if err := exec(&st.ExemptionsMoved, `UPDATE flow_exemptions SET scope_id = ? WHERE network_id = ? AND scope_type = 'host' AND scope_id = ?`, targetID, networkID, sourceID); err != nil {
 		return st, err
 	}
+	if err := exec(&st.CIDRsMoved, `UPDATE host_cidr_bindings SET host_id = ? WHERE network_id = ? AND host_id = ?`, targetID, networkID, sourceID); err != nil {
+		return st, err
+	}
 
 	// 4b. Advisory host context: keep the target's runtime-edited context;
 	// a target without one (context_version 0) inherits the source's.
@@ -439,7 +446,21 @@ func (s *Store) GetHostSummary(ctx context.Context, networkID, hostID string) (*
 			hs.ActiveMACs = append(hs.ActiveMACs, mac)
 		}
 	}
-	return hs, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	rows.Close()
+	if hs.StaticIPs, err = sqliteStrings(ctx, q, `SELECT ip FROM host_address_bindings WHERE network_id = ? AND host_id = ? AND valid_to IS NULL AND source = 'static_inventory' ORDER BY ip`, networkID, hostID); err != nil {
+		return nil, err
+	}
+	if hs.MACs, err = sqliteStrings(ctx, q, `SELECT mac FROM host_mac_aliases WHERE network_id = ? AND host_id = ? AND source <> 'merge' ORDER BY mac`, networkID, hostID); err != nil {
+		return nil, err
+	}
+	if hs.CIDRs, err = sqliteStrings(ctx, q, `SELECT cidr FROM host_cidr_bindings WHERE network_id = ? AND host_id = ?`, networkID, hostID); err != nil {
+		return nil, err
+	}
+	store.SortCIDRs(hs.CIDRs)
+	return hs, nil
 }
 
 func (s *Store) CloseHostAddress(ctx context.Context, networkID, ip, hostID string, at time.Time) (bool, error) {

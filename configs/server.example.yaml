@@ -54,6 +54,13 @@ networks:
 # changes egress policy) and `notes` are seeded only until the host context is
 # first edited at runtime (PUT /api/v1/hosts/{net}/{host}/context or MCP
 # update_host_context); afterwards the DB copy wins.
+# static_hosts is an OPTIONAL BOOTSTRAP SEED (migration 0010). The database is
+# the source of truth for hosts and their IP / MAC / CIDR bindings: manage them
+# at runtime with update_host / create_host / set_host_bindings (REST, MCP or
+# the console). Seeding is insert-if-absent and never overwrites operator
+# changes; once seeded, the recommended steady state is `static_hosts: []`
+# (emptying the list never deletes DB hosts, bindings, roles, protected flags
+# or contexts, and the hosts keep attributing live flows).
 static_hosts:
   - id: "app-srv-01"
     network_id: "corp-lan"

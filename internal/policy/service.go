@@ -101,7 +101,7 @@ func RequiredCapabilities(req Request) [][]authz.Capability {
 		return [][]authz.Capability{{authz.CapGrantTemp}, {authz.CapPolicyAdmin}}
 	case OpRevokeRule:
 		return [][]authz.Capability{{authz.CapPolicyAdmin}}
-	case OpSetHostMode, OpMergeHost, OpUpdateHost:
+	case OpSetHostMode, OpMergeHost, OpUpdateHost, OpCreateHost, OpSetHostBindings:
 		return [][]authz.Capability{{authz.CapModeAdmin}}
 	case OpResolveReview:
 		action := ""
@@ -171,6 +171,8 @@ type plan struct {
 	revoke     []string
 	hostChange *store.HostRecord
 	profile    *store.HostRecord
+	create     *store.HostRecord
+	bindings   *bindingPlan
 	merge      *HostMergeSpec
 	movedRules int
 	// extraCaps lists additional capability requirements (each an any-of set)
@@ -368,6 +370,16 @@ func (s *Service) buildPlan(ctx context.Context, tx store.PolicyTx, p *authz.Pri
 
 	case OpUpdateHost:
 		if err := planUpdateHost(req, pl, now); err != nil {
+			return nil, err
+		}
+
+	case OpCreateHost:
+		if err := planCreateHost(ctx, tx, req, pl, now); err != nil {
+			return nil, err
+		}
+
+	case OpSetHostBindings:
+		if err := planSetHostBindings(ctx, tx, req, pl); err != nil {
 			return nil, err
 		}
 
@@ -728,10 +740,22 @@ func (s *Service) Apply(ctx context.Context, p *authz.Principal, req Request) (*
 			}
 		}
 		if h := pl.profile; h != nil {
-			if err := tx.SetHostProfile(ctx, req.NetworkID, h.ID, h.DisplayName, h.Role, h.Notes, principalRef(p), now); err != nil {
+			if err := tx.SetHostProfile(ctx, req.NetworkID, h.ID, h.DisplayName, h.Role, h.Notes, h.Protected, principalRef(p), now); err != nil {
 				return err
 			}
 			res.HostID = h.ID
+		}
+		if h := pl.create; h != nil {
+			if err := tx.CreateHost(ctx, *h, principalRef(p)); err != nil {
+				return err
+			}
+			res.HostID = h.ID
+		}
+		if b := pl.bindings; b != nil {
+			if err := applyBindings(ctx, tx, req.NetworkID, b, principalRef(p), now); err != nil {
+				return err
+			}
+			res.HostID = b.hostID
 		}
 		if m := pl.merge; m != nil {
 			stats, err := tx.MergeHost(ctx, req.NetworkID, m.SourceHostID, m.TargetHostID, now)

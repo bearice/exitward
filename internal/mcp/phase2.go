@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -25,17 +26,49 @@ func toolError(err error) *rpcError {
 		// Argument decoding failures are JSON-RPC Invalid Params.
 		return &rpcError{Code: -32602, Message: "invalid params: " + err.Error()}
 	case errors.As(err, &cre):
-		return &rpcError{Code: -32010, Message: err.Error() + "; re-call with confirmation_token from data.confirmation_token", Data: cre.Preview}
+		return &rpcError{Code: -32010, Message: confirmationMessage(err, cre.Preview), Data: cre.Preview}
 	case errors.Is(err, authz.ErrForbidden), errors.Is(err, authz.ErrUnauthenticated), errors.Is(err, policy.ErrProtectedHost), errors.Is(err, policy.ErrProtectedMerge):
 		return &rpcError{Code: -32003, Message: err.Error()}
 	case errors.Is(err, store.ErrIdempotencyConflict), errors.Is(err, store.ErrStaleReview), errors.Is(err, store.ErrStateConflict),
 		errors.Is(err, policy.ErrConfirmationInvalid), errors.Is(err, store.ErrNonceReused), errors.Is(err, policy.ErrDenyShadow),
-		errors.Is(err, policy.ErrHostChanged), errors.Is(err, policy.ErrSelectionChanged):
+		errors.Is(err, policy.ErrHostChanged), errors.Is(err, policy.ErrSelectionChanged),
+		errors.Is(err, store.ErrBindingConflict), errors.Is(err, store.ErrHostExists):
 		return &rpcError{Code: -32009, Message: err.Error()}
 	case errors.Is(err, policy.ErrInvalid), errors.Is(err, policy.ErrRenewalCap), errors.Is(err, errInvalidArgs), errors.Is(err, hostctx.ErrInvalid):
 		return &rpcError{Code: -32602, Message: err.Error()}
 	}
 	return &rpcError{Code: -32000, Message: err.Error()}
+}
+
+// confirmationMessage renders a -32010 message that carries the token
+// itself: many MCP clients show only error.message and hide error.data, so
+// the agent must be able to complete the two-step flow from the text alone.
+// error.data still carries the full preview for structured clients.
+func confirmationMessage(err error, pv *policy.PreviewResult) string {
+	if pv == nil || pv.ConfirmationToken == "" {
+		return err.Error() + "; call preview_policy_diff to obtain a confirmation_token"
+	}
+	var b strings.Builder
+	b.WriteString("confirmation required")
+	if len(pv.ProtectedHosts) > 0 {
+		b.WriteString(" for protected host(s) " + strings.Join(pv.ProtectedHosts, ","))
+	}
+	b.WriteString(": confirmation_token=" + pv.ConfirmationToken)
+	if pv.ConfirmationExpires != nil {
+		b.WriteString(" expires_at=" + pv.ConfirmationExpires.UTC().Format(time.RFC3339))
+	}
+	b.WriteString(" operation_digest=" + pv.OperationDigest)
+	if pv.SelectionDigest != "" {
+		b.WriteString(" selection_digest=" + pv.SelectionDigest)
+	}
+	if pv.MovedRules > 0 {
+		fmt.Fprintf(&b, " moved_rules=%d", pv.MovedRules)
+	}
+	if pv.Summary != "" {
+		b.WriteString(" summary=" + strconv.Quote(pv.Summary))
+	}
+	b.WriteString("; re-call the same tool with identical arguments plus confirmation_token (single use, bound to this principal, operation and state)")
+	return b.String()
 }
 
 // writeArgs are transport fields accepted by every write tool.
@@ -93,14 +126,24 @@ func (s *Server) phase2Tools(p *authz.Principal) []map[string]any {
 	var tools []map[string]any
 	if s.policy != nil && p.HasCapability(authz.CapRead) {
 		tools = append(tools, toolDef("preview_policy_diff",
-			"Pure dry-run: compute before/after effective-policy impact of a mutation (incl. indirect role/global/mode effects on protected hosts). Returns a short-lived single-use confirmation_token when protected hosts are affected. Desired policy only; enforcement activates in Phase 3.",
+			"Pure dry-run: compute before/after effective-policy impact of a mutation (incl. indirect role/global/mode effects on protected hosts, moved_rules for merge_host). "+
+				"When requires_confirmation is true the result itself carries confirmation_token, confirmation_expires_at and operation_digest: then call the matching tool with the SAME arguments (incl. reason) plus confirmation_token. "+
+				"Host operations: merge_host uses merge{source_host_id,target_host_id}; update_host uses profile{host_id,display_name,role,protected,notes,expected_updated_at}; "+
+				"create_host uses create{host_id,display_name,role,mode,protected,agent_autonomy,ips,macs,cidrs,notes,context}; set_host_bindings uses bindings{host_id,ips,macs,cidrs,expected_updated_at}. "+
+				"Desired policy only; enforcement activates in Phase 3.",
 			map[string]any{
-				"operation":  map[string]any{"type": "string", "enum": []string{policy.OpUpsertRule, policy.OpGrantTemp, policy.OpRevokeRule, policy.OpSetHostMode, policy.OpResolveReview}},
+				"operation": map[string]any{"type": "string", "enum": []string{policy.OpUpsertRule, policy.OpGrantTemp, policy.OpRevokeRule, policy.OpSetHostMode, policy.OpResolveReview,
+					policy.OpMergeHost, policy.OpUpdateHost, policy.OpCreateHost, policy.OpSetHostBindings}},
 				"network_id": map[string]any{"type": "string"},
 				"rule":       map[string]any{"type": "object", "properties": ruleProps()},
 				"rule_id":    map[string]any{"type": "string"},
 				"host":       map[string]any{"type": "object"},
 				"review":     map[string]any{"type": "object"},
+				"merge":      map[string]any{"type": "object", "properties": map[string]any{"source_host_id": map[string]any{"type": "string"}, "target_host_id": map[string]any{"type": "string"}}},
+				"profile":    map[string]any{"type": "object", "properties": profileProps()},
+				"create":     map[string]any{"type": "object", "properties": createHostProps()},
+				"bindings":   map[string]any{"type": "object", "properties": bindingsProps()},
+				"reason":     map[string]any{"type": "string", "maxLength": 1000, "description": "Must equal the reason later passed to the write tool (part of the operation digest)."},
 			}, []string{"operation", "network_id"}))
 	}
 	if s.enricher != nil && p.HasCapability(authz.CapTriage) {
@@ -157,18 +200,67 @@ func (s *Server) phase2Tools(p *authz.Principal) []map[string]any {
 				"source_host_id": map[string]any{"type": "string", "description": "unknown-* or mac-* host to fold away"},
 				"target_host_id": map[string]any{"type": "string"},
 			}), []string{"network_id", "source_host_id", "target_host_id"}))
-		tools = append(tools, toolDef("update_host", "Rename / re-role / annotate (claim) an auto-created unknown-* or mac-* host. Static hosts are managed in the server config.",
-			withWriteProps(map[string]any{
-				"network_id":   map[string]any{"type": "string"},
-				"host_id":      map[string]any{"type": "string"},
-				"display_name": map[string]any{"type": "string"},
-				"role":         map[string]any{"type": "string", "enum": []string{"server", "workstation", "mobile", "infra", "iot", "container", "vpn_client", "unknown"}},
-				"notes":        map[string]any{"type": "string"},
-				"expected_updated_at": map[string]any{"type": "string", "format": "date-time",
-					"description": "optimistic precondition: the host's updated_at as last read; a mismatch fails with a conflict"},
-			}), []string{"network_id", "host_id"}))
+		updateProps := profileProps()
+		updateProps["network_id"] = map[string]any{"type": "string"}
+		tools = append(tools, toolDef("update_host", "Rename / re-role / (un)protect / annotate ANY host (static_hosts-seeded or observed). Sets name_source=operator so YAML restarts and DHCP never overwrite it. Editing a protected host, or protecting one, requires two-step confirmation (-32010 carries confirmation_token in the message).",
+			withWriteProps(updateProps), []string{"network_id", "host_id"}))
+		createProps := createHostProps()
+		createProps["network_id"] = map[string]any{"type": "string"}
+		tools = append(tools, toolDef("create_host", "Create an operator-managed host with optional static ips, MAC ownership (macs) and CIDR-mapped prefixes (cidrs, e.g. a pod network: every address inside is attributed to this host, longest prefix wins). Rejects duplicate ids, reserved unknown-*/mac-* ids, and IPs/MACs/CIDRs owned by (or CIDRs overlapping those of) another host. Creating a protected host requires two-step confirmation.",
+			withWriteProps(createProps), []string{"network_id", "host_id"}))
+		bindProps := bindingsProps()
+		bindProps["network_id"] = map[string]any{"type": "string"}
+		tools = append(tools, toolDef("set_host_bindings", "Replace a host's operator-managed static ips, macs and/or cidrs. Omit a list to leave it untouched; pass [] to clear it. Takes effect on the next ingest batch (no restart). Never changes egress policy; protected hosts require two-step confirmation.",
+			withWriteProps(bindProps), []string{"network_id", "host_id"}))
 	}
 	return tools
+}
+
+var hostRoles = []string{"server", "workstation", "mobile", "infra", "iot", "container", "vpn_client", "unknown"}
+
+func strListDesc(desc string) map[string]any {
+	return map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": desc}
+}
+
+func profileProps() map[string]any {
+	props := map[string]any{
+		"host_id":      map[string]any{"type": "string"},
+		"display_name": map[string]any{"type": "string"},
+		"role":         map[string]any{"type": "string", "enum": hostRoles},
+		"protected":    map[string]any{"type": "boolean"},
+		"notes":        map[string]any{"type": "string"},
+		"expected_updated_at": map[string]any{"type": "string", "format": "date-time",
+			"description": "optimistic precondition: the host's updated_at as last read; a mismatch fails with a conflict"},
+	}
+	return props
+}
+
+func createHostProps() map[string]any {
+	return map[string]any{
+		"host_id":        map[string]any{"type": "string", "pattern": "^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$"},
+		"display_name":   map[string]any{"type": "string"},
+		"role":           map[string]any{"type": "string", "enum": hostRoles},
+		"mode":           map[string]any{"type": "string", "enum": []string{"observe", "warn", "enforce_whitelist"}},
+		"protected":      map[string]any{"type": "boolean"},
+		"agent_autonomy": map[string]any{"type": "string", "enum": []string{"none", "suggest_only", "auto_low_risk"}},
+		"ips":            strListDesc("static IPv4/IPv6 addresses"),
+		"macs":           strListDesc("48-bit unicast MACs owned by this host"),
+		"cidrs":          strListDesc("CIDR-mapped prefixes (canonicalized to the masked network)"),
+		"notes":          map[string]any{"type": "string"},
+		"context":        map[string]any{"type": "object", "description": "structured advisory context (same shape as update_host_context)"},
+	}
+}
+
+func bindingsProps() map[string]any {
+	props := map[string]any{
+		"host_id": map[string]any{"type": "string"},
+		"ips":     strListDesc("replace operator-managed static IPs (omit = unchanged, [] = clear)"),
+		"macs":    strListDesc("replace operator-managed MAC ownership (omit = unchanged, [] = clear)"),
+		"cidrs":   strListDesc("replace CIDR-mapped prefixes (omit = unchanged, [] = clear)"),
+		"expected_updated_at": map[string]any{"type": "string", "format": "date-time",
+			"description": "optimistic precondition: the host's updated_at as last read"},
+	}
+	return props
 }
 
 func strictUnmarshal(raw json.RawMessage, dst any) error {
@@ -195,7 +287,8 @@ func requireAnyCap(p *authz.Principal, caps ...authz.Capability) error {
 // argument parsing or store access so unauthorized calls are always rejected.
 func (s *Server) executePhase2Tool(ctx context.Context, p *authz.Principal, name string, raw json.RawMessage) (any, bool, error) {
 	switch name {
-	case "preview_policy_diff", "grant_temporary_allow", "resolve_review_item", "upsert_policy_rule", "revoke_policy_rule", "set_host_mode", "merge_host", "update_host":
+	case "preview_policy_diff", "grant_temporary_allow", "resolve_review_item", "upsert_policy_rule", "revoke_policy_rule", "set_host_mode", "merge_host", "update_host",
+		"create_host", "set_host_bindings":
 		if s.policy == nil {
 			return nil, true, fmt.Errorf("unknown or disabled tool %q", name)
 		}
@@ -374,6 +467,7 @@ func (s *Server) executePhase2Tool(ctx context.Context, p *authz.Principal, name
 			HostID      string  `json:"host_id"`
 			DisplayName *string `json:"display_name"`
 			Role        string  `json:"role"`
+			Protected   *bool   `json:"protected"`
 			Notes       *string `json:"notes"`
 			// ExpectedUpdatedAt is an optional optimistic precondition.
 			ExpectedUpdatedAt *time.Time `json:"expected_updated_at"`
@@ -383,7 +477,48 @@ func (s *Server) executePhase2Tool(ctx context.Context, p *authz.Principal, name
 			return nil, true, err
 		}
 		req := policy.Request{Operation: policy.OpUpdateHost, NetworkID: a.NetworkID, Profile: &policy.HostProfileSpec{
-			HostID: a.HostID, DisplayName: a.DisplayName, Role: a.Role, Notes: a.Notes, ExpectedUpdatedAt: a.ExpectedUpdatedAt,
+			HostID: a.HostID, DisplayName: a.DisplayName, Role: a.Role, Protected: a.Protected, Notes: a.Notes, ExpectedUpdatedAt: a.ExpectedUpdatedAt,
+		}}
+		a.writeArgs.apply(&req)
+		res, err := s.policy.Apply(ctx, p, req)
+		return res, true, err
+
+	case "create_host":
+		if err := authz.RequireCap(p, authz.CapModeAdmin); err != nil {
+			return nil, true, err
+		}
+		var a struct {
+			NetworkID string `json:"network_id"`
+			policy.HostCreateSpec
+			writeArgs
+		}
+		if err := strictUnmarshal(raw, &a); err != nil {
+			return nil, true, err
+		}
+		spec := a.HostCreateSpec
+		req := policy.Request{Operation: policy.OpCreateHost, NetworkID: a.NetworkID, Create: &spec}
+		a.writeArgs.apply(&req)
+		res, err := s.policy.Apply(ctx, p, req)
+		return res, true, err
+
+	case "set_host_bindings":
+		if err := authz.RequireCap(p, authz.CapModeAdmin); err != nil {
+			return nil, true, err
+		}
+		var a struct {
+			NetworkID         string     `json:"network_id"`
+			HostID            string     `json:"host_id"`
+			IPs               *[]string  `json:"ips"`
+			MACs              *[]string  `json:"macs"`
+			CIDRs             *[]string  `json:"cidrs"`
+			ExpectedUpdatedAt *time.Time `json:"expected_updated_at"`
+			writeArgs
+		}
+		if err := strictUnmarshal(raw, &a); err != nil {
+			return nil, true, err
+		}
+		req := policy.Request{Operation: policy.OpSetHostBindings, NetworkID: a.NetworkID, Bindings: &policy.HostBindingsSpec{
+			HostID: a.HostID, IPs: a.IPs, MACs: a.MACs, CIDRs: a.CIDRs, ExpectedUpdatedAt: a.ExpectedUpdatedAt,
 		}}
 		a.writeArgs.apply(&req)
 		res, err := s.policy.Apply(ctx, p, req)

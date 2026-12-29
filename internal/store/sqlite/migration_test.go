@@ -465,3 +465,115 @@ func TestMigrateForeignKeyViolationRollsBack(t *testing.T) {
 		t.Fatalf("PRAGMA foreign_keys = %d after failed Migrate, want 1", fk)
 	}
 }
+
+// openV0009 returns a populated database at schema 0009_host_role_mobile (the
+// v0.3.1 seed plus the mobile-role rebuild), applied with foreign_keys off on
+// the single writer connection exactly as Migrate does for table rebuilds.
+func openV0009(t *testing.T) *Store {
+	t.Helper()
+	ctx := context.Background()
+	st, _ := openV031(t)
+	db := st.writer
+	seedV031Inventory(t, db)
+	body, err := store.MigrationsFS.ReadFile("migrations/sqlite/0009_host_role_mobile.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{`PRAGMA foreign_keys = OFF`, string(body), `PRAGMA foreign_keys = ON`} {
+		if _, err := db.ExecContext(ctx, q); err != nil {
+			t.Fatalf("apply 0009: %v", err)
+		}
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO schema_migrations (version, sha256, applied_at) VALUES (?, ?, ?)`,
+		"0009_host_role_mobile.sql", store.SHA256Hex(body), store.FormatTime(time.Now().UTC())); err != nil {
+		t.Fatal(err)
+	}
+	return st
+}
+
+// TestMigration0009To0010DynamicHosts upgrades a populated 0009 database to
+// 0010_dynamic_hosts: every host / binding / alias survives, existing aliases
+// become source 'merge', host_cidr_bindings enforces its FK / CHECK / PK and
+// cascades with its host, and foreign_keys is ON afterwards.
+func TestMigration0009To0010DynamicHosts(t *testing.T) {
+	ctx := context.Background()
+	st := openV0009(t)
+	db := st.writer
+	if _, err := db.Exec(`SELECT 1 FROM host_cidr_bindings`); err == nil {
+		t.Fatal("host_cidr_bindings exists before 0010")
+	}
+	beforeHosts := dumpHosts(t, db)
+	beforeBindings := dumpStrings(t, db, bindingsDump)
+	beforeAliases := dumpStrings(t, db, aliasesDump)
+	if len(beforeHosts) != 3 || len(beforeBindings) != 3 || len(beforeAliases) != 2 {
+		t.Fatalf("seed counts: hosts=%d bindings=%d aliases=%d", len(beforeHosts), len(beforeBindings), len(beforeAliases))
+	}
+
+	if err := st.Migrate(ctx); err != nil {
+		t.Fatalf("Migrate 0009 -> 0010: %v", err)
+	}
+	var n int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM schema_migrations WHERE version = '0010_dynamic_hosts.sql'`).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("0010 not recorded: n=%d err=%v", n, err)
+	}
+	afterHosts := dumpHosts(t, db)
+	for k, b := range beforeHosts {
+		if a, ok := afterHosts[k]; !ok || a != b {
+			t.Fatalf("host %s changed:\nbefore %+v\nafter  %+v", k, b, a)
+		}
+	}
+	if len(afterHosts) != len(beforeHosts) {
+		t.Fatalf("hosts: %d before, %d after", len(beforeHosts), len(afterHosts))
+	}
+	if got := dumpStrings(t, db, bindingsDump); strings.Join(got, "\n") != strings.Join(beforeBindings, "\n") {
+		t.Fatalf("host_address_bindings changed:\nbefore %v\nafter  %v", beforeBindings, got)
+	}
+	if got := dumpStrings(t, db, aliasesDump); strings.Join(got, "\n") != strings.Join(beforeAliases, "\n") {
+		t.Fatalf("host_mac_aliases changed:\nbefore %v\nafter  %v", beforeAliases, got)
+	}
+	if got := dumpStrings(t, db, `SELECT DISTINCT source FROM host_mac_aliases`); len(got) != 1 || got[0] != store.BindingSourceMerge {
+		t.Fatalf("pre-existing alias sources: %v", got)
+	}
+	if got := dumpStrings(t, db, `PRAGMA integrity_check`); len(got) != 1 || got[0] != "ok" {
+		t.Fatalf("integrity_check: %v", got)
+	}
+	if fk := pragmaInt(t, db, "foreign_keys"); fk != 1 {
+		t.Fatalf("PRAGMA foreign_keys = %d after Migrate, want 1", fk)
+	}
+	if got := dumpStrings(t, db, `SELECT "table" || ':' || on_delete FROM pragma_foreign_key_list('host_cidr_bindings')`); len(got) == 0 || got[0] != "hosts:CASCADE" {
+		t.Fatalf("host_cidr_bindings foreign keys: %v", got)
+	}
+
+	ts := "2026-12-10T00:00:00Z"
+	if _, err := db.Exec(`INSERT INTO host_cidr_bindings (network_id, cidr, host_id, created_at) VALUES ('net-a', '198.18.0.0/16', 'mac-02005e000001', ?)`, ts); err != nil {
+		t.Fatalf("insert cidr binding: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO host_mac_aliases (network_id, mac, host_id, created_at, source) VALUES ('net-a', '02:00:5e:00:00:04', 'srv-1', ?, 'operator')`, ts); err != nil {
+		t.Fatalf("insert operator alias: %v", err)
+	}
+	for _, bad := range []string{
+		`INSERT INTO host_cidr_bindings (network_id, cidr, host_id, created_at) VALUES ('net-a', '198.19.0.0/16', 'nope', 'x')`,
+		`INSERT INTO host_cidr_bindings (network_id, cidr, host_id, created_at, source) VALUES ('net-a', '198.20.0.0/16', 'srv-1', 'x', 'merge')`,
+		`INSERT INTO host_cidr_bindings (network_id, cidr, host_id, created_at) VALUES ('net-a', '198.18.0.0/16', 'srv-1', 'x')`,
+		`INSERT INTO host_mac_aliases (network_id, mac, host_id, created_at, source) VALUES ('net-a', '02:00:5e:00:00:05', 'srv-1', 'x', 'bogus')`,
+	} {
+		if _, err := db.Exec(bad); err == nil {
+			t.Fatalf("constraint missing after 0010: %s", bad)
+		}
+	}
+	if _, err := db.Exec(`DELETE FROM hosts WHERE network_id = 'net-a' AND id = 'mac-02005e000001'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRow(`SELECT COUNT(*) FROM host_cidr_bindings WHERE host_id = 'mac-02005e000001'`).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("cascade after 0010: cidr bindings left=%d err=%v", n, err)
+	}
+
+	// Idempotent re-run; the store API reads the new columns.
+	if err := st.Migrate(ctx); err != nil {
+		t.Fatalf("second Migrate: %v", err)
+	}
+	sum, err := st.GetHostSummary(ctx, "net-a", "srv-1")
+	if err != nil || strings.Join(sum.MACs, ",") != "02:00:5e:00:00:04" || strings.Join(sum.StaticIPs, ",") != "192.0.2.10" {
+		t.Fatalf("GetHostSummary after 0010: %+v err=%v", sum, err)
+	}
+}

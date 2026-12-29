@@ -323,10 +323,11 @@ func runInventoryAggregation(t *testing.T, st store.Store) {
 	if h, _ := st.GetHost(ctx, invNet, macID); h.DisplayName != "phone-01" {
 		t.Fatalf("mode-locked host renamed by DHCP: %q", h.DisplayName)
 	}
-	// update_host is refused for config-owned static hosts and for non-mode_admin tokens.
+	// Issue #13: update_host now works on static_hosts-seeded hosts too
+	// (the DB owns inventory); it is still refused for non-mode_admin tokens.
 	if _, err := e.svc.Apply(ctx, admin, policy.Request{Operation: policy.OpUpdateHost, NetworkID: invNet,
-		Profile: &policy.HostProfileSpec{HostID: "ws-1", DisplayName: &name}}); !errors.Is(err, policy.ErrInvalid) {
-		t.Fatalf("static host update should be invalid, got %v", err)
+		Profile: &policy.HostProfileSpec{HostID: "ws-1", DisplayName: &name}}); err != nil {
+		t.Fatalf("static-seeded host update should succeed, got %v", err)
 	}
 	if _, err := e.svc.Apply(ctx, e.principal(t, "policy-secret"), policy.Request{Operation: policy.OpUpdateHost, NetworkID: invNet,
 		Profile: &policy.HostProfileSpec{HostID: mac2ID, DisplayName: &name}}); !errors.Is(err, authz.ErrForbidden) {
@@ -740,7 +741,7 @@ func TestInventoryHTTPAndMCPGate(t *testing.T) {
 			}
 			// MCP: tools are capability-gated and merge works end to end.
 			list := callMCPRaw(t, srv.URL+"/mcp", "reader-secret", "tools/list", map[string]any{})
-			if b, _ := json.Marshal(list); strings.Contains(string(b), "merge_host") {
+			if b, _ := json.Marshal(list); strings.Contains(string(b), `"name":"merge_host"`) {
 				t.Fatal("merge_host advertised to read-only token")
 			}
 			list = callMCPRaw(t, srv.URL+"/mcp", "admin-secret", "tools/list", map[string]any{})

@@ -315,14 +315,17 @@
       const form = h('form', { style: { display: 'grid', gap: '12px' }, onsubmit: e => {
         e.preventDefault();
         const out = {};
-        for (const [k, el] of Object.entries(inputs)) out[k] = el.type === 'number' ? Number(el.value) : el.value;
+        for (const [k, el] of Object.entries(inputs)) out[k] = el.type === 'number' ? Number(el.value) : el.type === 'checkbox' ? el.checked : el.value;
         done(out);
       } },
       fields.map(f => {
         const el = f.type === 'select' ? h('select', null, f.options.map(([v, l]) => h('option', { value: v, selected: v === f.value }, l)))
-          : f.type === 'textarea' ? h('textarea', { maxlength: f.max || 1000, required: f.required || null })
-            : h('input', { type: f.type || 'text', value: f.value ?? '', min: f.min, max: f.max, step: f.step, required: f.required || null });
+          : f.type === 'textarea' ? h('textarea', { maxlength: f.max || 1000, required: f.required || null, rows: f.rows || null, placeholder: f.placeholder || null })
+            : f.type === 'checkbox' ? h('input', { type: 'checkbox', checked: !!f.value })
+              : h('input', { type: f.type || 'text', value: f.value ?? '', min: f.min, max: f.max, step: f.step, required: f.required || null, placeholder: f.placeholder || null });
+        if (f.type === 'textarea') el.value = f.value ?? '';
         inputs[f.key] = el;
+        if (f.type === 'checkbox') return h('label', { class: 'check' }, el, ' ' + f.label);
         return h('label', { class: 'field' }, h('span', null, f.label), el);
       }),
       note ? h('div', { class: 'muted small' }, note) : null,
@@ -732,30 +735,59 @@
           h('button', { class: 'btn btn-primary', onclick: () => done(true) }, 'Merge')));
     });
   }
+  // Bindings are edited as whitespace / comma separated lists.
+  const splitList = v => String(v || '').split(/[\s,]+/).map(x => x.trim()).filter(Boolean);
+  const sameList = (a, b) => a.length === b.length && a.every((x, i) => x === b[i]);
+  // Every host (static_hosts-seeded or observed) is DB-managed: edit its
+  // profile and operator-managed IP / MAC / CIDR bindings; observed
+  // unknown-* / mac-* hosts can additionally be merged into another host.
   function hostInventoryControl(netId, host, ctrl) {
-    if (!can('mode_admin') || !canWrite() || !isObservedHost(host.id)) return null;
+    if (!can('mode_admin') || !canWrite()) return null;
     const base = hostPath(netId, host.id);
     const rename = h('button', { class: 'btn btn-sm', onclick: async () => {
       // Edit against the exact current record, not the (possibly stale) list row.
       const cur = await freshHost(netId, host.id, ctrl);
       if (!cur) return;
-      const v = await promptModal({ title: `Claim ${cur.id}`, submit: 'Save', fields: [
+      const v = await promptModal({ title: `Edit host ${cur.id}`, submit: 'Save', fields: [
         { key: 'display_name', label: 'Display name', value: cur.display_name || '', required: true, max: 128 },
         { key: 'role', label: 'Role', type: 'select', value: cur.role || 'unknown', options: HOST_ROLES.map(r => [r, r]) },
+        { key: 'protected', label: 'Protected (changes require two-step confirmation)', type: 'checkbox', value: !!cur.protected },
         { key: 'notes', label: 'Notes', value: cur.notes || '' },
-      ], note: 'Operator names are never overwritten by DHCP lease hostnames.' });
+      ], note: 'Operator edits are never overwritten by static_hosts seeding or DHCP lease hostnames.' });
       if (!v || ctrl.signal.aborted) return;
-      const body = { expected_updated_at: cur.updated_at, reason: 'console host claim' };
+      const body = { expected_updated_at: cur.updated_at, reason: 'console host edit' };
       if (v.display_name.trim() !== (cur.display_name || '')) body.display_name = v.display_name;
       if (v.role !== (cur.role || 'unknown')) body.role = v.role;
+      if (v.protected !== !!cur.protected) body.protected = v.protected;
       if (v.notes.trim() !== (cur.notes || '')) body.notes = v.notes;
-      if (!('display_name' in body || 'role' in body || 'notes' in body)) {
-        // Claiming without edits still pins the current name as operator-owned.
+      if (!('display_name' in body || 'role' in body || 'notes' in body || 'protected' in body)) {
+        // Saving without edits still pins the current name as operator-owned.
         body.display_name = cur.display_name || cur.id;
       }
       const res = await policyWrite('POST', base + '/profile', body, { success: 'Host updated' });
       if (res) { render({ silent: true }); closeDrawer(); }
-    } }, 'Rename / claim…');
+    } }, 'Edit host…');
+    const bindings = h('button', { class: 'btn btn-sm', onclick: async () => {
+      const cur = await freshHost(netId, host.id, ctrl);
+      if (!cur) return;
+      const curIPs = cur.static_ips || [], curMACs = cur.macs || [], curCIDRs = cur.cidrs || [];
+      const v = await promptModal({ title: `Bindings of ${cur.id}`, submit: 'Save', fields: [
+        { key: 'ips', label: 'Static IPs', type: 'textarea', rows: 3, value: curIPs.join('\n'), max: 20000, placeholder: '192.0.2.10 2001:db8::10' },
+        { key: 'macs', label: 'MACs', type: 'textarea', rows: 2, value: curMACs.join('\n'), max: 20000, placeholder: '02:00:5e:00:00:10' },
+        { key: 'cidrs', label: 'CIDR-mapped prefixes (every address inside belongs to this host)', type: 'textarea', rows: 2, value: curCIDRs.join('\n'), max: 20000, placeholder: '198.51.100.0/24' },
+        { key: 'reason', label: 'Reason', value: 'console bindings change' },
+      ], note: 'Separate entries with spaces, commas or new lines. Addresses owned by another host are rejected (merge it instead). Applies to the next ingest batch.' });
+      if (!v || ctrl.signal.aborted) return;
+      const body = { expected_updated_at: cur.updated_at, reason: v.reason };
+      const ips = splitList(v.ips), macs = splitList(v.macs), cidrs = splitList(v.cidrs);
+      if (!sameList(ips, curIPs)) body.ips = ips;
+      if (!sameList(macs, curMACs)) body.macs = macs;
+      if (!sameList(cidrs, curCIDRs)) body.cidrs = cidrs;
+      if (!('ips' in body || 'macs' in body || 'cidrs' in body)) return toast('No binding changes');
+      const res = await policyWrite('PUT', base + '/bindings', body, { success: 'Bindings updated' });
+      if (res) { render({ silent: true }); closeDrawer(); }
+    } }, 'Manage bindings…');
+    if (!isObservedHost(host.id)) return section('Inventory', h('div', { class: 'action-bar' }, rename, bindings));
     const merge = h('button', { class: 'btn btn-sm', onclick: async () => {
       const cur = await freshHost(netId, host.id, ctrl);
       if (!cur) return;
@@ -789,7 +821,33 @@
       const res = await policyWrite('POST', base + '/merge', v, { success: 'Host merged' });
       if (res) { refreshMeta(); render({ silent: true }); closeDrawer(); }
     } }, 'Merge into…');
-    return section('Inventory', h('div', { class: 'action-bar' }, rename, merge));
+    return section('Inventory', h('div', { class: 'action-bar' }, rename, bindings, merge));
+  }
+
+  // New Host: create a DB-managed host (optionally CIDR-mapped, e.g. a pod network).
+  async function newHostDialog(networks) {
+    if (!networks.length) return toast('No network in scope', true);
+    const v = await promptModal({ title: 'New host', submit: 'Create', fields: [
+      { key: 'network_id', label: 'Network', type: 'select', value: state.net || networks[0], options: networks.map(n => [n, n]) },
+      { key: 'host_id', label: 'Host ID (letters, digits, . _ -)', value: '', required: true, max: 64 },
+      { key: 'display_name', label: 'Display name', value: '', max: 128 },
+      { key: 'role', label: 'Role', type: 'select', value: 'unknown', options: HOST_ROLES.map(r => [r, r]) },
+      { key: 'mode', label: 'Mode', type: 'select', value: 'observe', options: ['observe', 'warn', 'enforce_whitelist'].map(m => [m, m]) },
+      { key: 'protected', label: 'Protected (requires two-step confirmation)', type: 'checkbox', value: false },
+      { key: 'ips', label: 'Static IPs', type: 'textarea', rows: 2, value: '', max: 20000 },
+      { key: 'macs', label: 'MACs', type: 'textarea', rows: 2, value: '', max: 20000 },
+      { key: 'cidrs', label: 'CIDR-mapped prefixes', type: 'textarea', rows: 2, value: '', max: 20000, placeholder: '198.51.100.0/24' },
+      { key: 'notes', label: 'Notes', value: '' },
+      { key: 'reason', label: 'Reason', value: 'console host create' },
+    ], note: 'The database is the source of truth for hosts; static_hosts in server.yaml is only an optional bootstrap seed.' });
+    if (!v) return;
+    const body = { network_id: v.network_id, host_id: v.host_id.trim(), role: v.role, mode: v.mode, reason: v.reason };
+    if (v.display_name.trim()) body.display_name = v.display_name.trim();
+    if (v.protected) body.protected = true;
+    if (v.notes.trim()) body.notes = v.notes.trim();
+    for (const k of ['ips', 'macs', 'cidrs']) { const list = splitList(v[k]); if (list.length) body[k] = list; }
+    const res = await policyWrite('POST', '/api/v1/hosts', body, { success: 'Host created' });
+    if (res) { refreshMeta(); render({ silent: true }); }
   }
 
   // ------------------------------------------------------------------ host context
@@ -996,6 +1054,9 @@
         ['Agent autonomy', host.agent_autonomy || '—'],
         host.notes && ['Notes', host.notes],
         (host.active_macs || []).length && ['Active MACs', h('div', null, host.active_macs.map(tag))],
+        (host.static_ips || []).length && ['Static IPs', h('div', null, host.static_ips.map(tag))],
+        (host.macs || []).length && ['Owned MACs', h('div', null, host.macs.map(tag))],
+        (host.cidrs || []).length && ['CIDR-mapped', h('div', null, host.cidrs.map(tag))],
         ['Created', fmtAbs(host.created_at)],
         ['Updated', fmtAbs(host.updated_at)],
       ])),
@@ -1420,9 +1481,12 @@
       const known = all.find(x => x.network_id === n && x.id === id) || (data.hosts || []).find(x => x.network_id === n && x.id === id);
       setTimeout(() => $('#drawer').hidden && showHost(n, id, known), 0);
     }
+    const writableNets = () => ((state.me && state.me.networks) || state.networks).filter(Boolean);
+    const newHost = can('mode_admin') && canWrite()
+      ? h('button', { class: 'btn btn-sm btn-primary', onclick: () => newHostDialog(writableNets()) }, 'New host…') : null;
     return h('div', null,
       h('div', { class: 'toolbar' }, search, roleSel, h('label', { class: 'toggle' }, pendingOnly, 'Pending only'),
-        h('span', { class: 'spacer' }), h('span', { class: 'muted small' }, `${all.length} hosts`)),
+        h('span', { class: 'spacer' }), newHost, h('span', { class: 'muted small' }, `${all.length} hosts`)),
       h('div', { class: 'card' }, tableBox));
   }
 
