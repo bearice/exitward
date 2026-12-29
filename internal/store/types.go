@@ -2,6 +2,8 @@ package store
 
 import (
 	"errors"
+	"fmt"
+	"strings"
 	"time"
 )
 
@@ -33,16 +35,18 @@ type AgentRecord struct {
 }
 
 type HostRecord struct {
-	ID            string    `json:"id"`
-	NetworkID     string    `json:"network_id"`
-	DisplayName   string    `json:"display_name"`
-	Role          string    `json:"role"`
-	Mode          string    `json:"mode"`
-	Protected     bool      `json:"protected"`
-	AgentAutonomy string    `json:"agent_autonomy"`
-	Notes         string    `json:"notes"`
-	CreatedAt     time.Time `json:"created_at"`
-	UpdatedAt     time.Time `json:"updated_at"`
+	ID            string `json:"id"`
+	NetworkID     string `json:"network_id"`
+	DisplayName   string `json:"display_name"`
+	Role          string `json:"role"`
+	Mode          string `json:"mode"`
+	Protected     bool   `json:"protected"`
+	AgentAutonomy string `json:"agent_autonomy"`
+	Notes         string `json:"notes"`
+	// NameSource is who owns DisplayName: config | auto | dhcp | operator.
+	NameSource string    `json:"name_source,omitempty"`
+	CreatedAt  time.Time `json:"created_at"`
+	UpdatedAt  time.Time `json:"updated_at"`
 }
 
 type HostSummary struct {
@@ -61,6 +65,12 @@ type AddressBinding struct {
 	Source    string     `json:"source"`
 	ValidFrom time.Time  `json:"valid_from"`
 	ValidTo   *time.Time `json:"valid_to,omitempty"`
+	// SupersedeProvisional lets this binding take over an address currently
+	// held by a provisional unknown-* host even when the provisional binding
+	// started at or after ValidFrom (e.g. a backdated neighbor dump arriving
+	// after a cold-start packet). Provisional bindings that start at/after
+	// ValidFrom are deleted; ones that started earlier are closed at ValidFrom.
+	SupersedeProvisional bool `json:"-"`
 }
 
 type DNSObservationRecord struct {
@@ -433,10 +443,61 @@ type RetentionStats struct {
 	IngestBatchesDeleted   int64 `json:"ingest_batches_deleted"`
 	AlertsDeleted          int64 `json:"alerts_deleted"`
 	NoncesDeleted          int64 `json:"nonces_deleted"`
+	OrphanHostsDeleted     int64 `json:"orphan_hosts_deleted"`
 }
 
 func (r RetentionStats) TotalDeleted() int64 {
 	return r.DNSDeleted + r.FlowsDeleted + r.ExternalSignalsDeleted +
 		r.ResolvedReviewsDeleted + r.IngestBatchesDeleted + r.AlertsDeleted +
-		r.NoncesDeleted
+		r.NoncesDeleted + r.OrphanHostsDeleted
+}
+
+// ErrBindingPrecedence is returned (wrapping ErrOverlapBinding) when a binding
+// would close or overlap an open binding owned by a higher-provenance host.
+var ErrBindingPrecedence = fmt.Errorf("%w: address held by a higher-provenance host", ErrOverlapBinding)
+
+// Address-binding provenance ranks. A new binding may close/displace another
+// host's open binding only when its rank is >= the holder's rank.
+const (
+	RankProvisional = 0 // unknown-<ip>
+	RankAutoMAC     = 1 // auto-created mac-* (auto/DHCP-named)
+	RankNamed       = 2 // static host (any source), or a claimed/protected/locked observed host
+	RankStatic      = 3 // static_inventory bindings from the server config
+)
+
+// BindingRank computes the provenance rank of a binding owned by hostID.
+func BindingRank(hostID, source string, protected, modeLocked bool, nameSource string) int {
+	switch {
+	case source == "static_inventory":
+		return RankStatic
+	case !IsObservedHostID(hostID):
+		return RankNamed
+	case protected || modeLocked || nameSource == "operator":
+		return RankNamed
+	case strings.HasPrefix(hostID, "mac-"):
+		return RankAutoMAC
+	}
+	return RankProvisional
+}
+
+// MergeHostStats reports what MergeHost moved from source to target.
+type MergeHostStats struct {
+	BindingsMoved    int64 `json:"bindings_moved"`
+	BaselinesMoved   int64 `json:"baselines_moved"`
+	BaselinesMerged  int64 `json:"baselines_merged"`
+	ReviewsMoved     int64 `json:"reviews_moved"`
+	ReviewsMerged    int64 `json:"reviews_merged"`
+	FlowsMoved       int64 `json:"flows_moved"`
+	DNSMoved         int64 `json:"dns_moved"`
+	SignalsMoved     int64 `json:"signals_moved"`
+	RulesReassigned  int64 `json:"rules_reassigned"`
+	ReviewsRebound   int64 `json:"reviews_rebound"`
+	AliasesRecorded  int64 `json:"mac_aliases_recorded"`
+	SourceHostDelete bool  `json:"source_host_deleted"`
+}
+
+// IsObservedHostID reports whether id is an auto-created inventory host
+// (unknown-<ip> or mac-<hex>) that may be merged, renamed, or garbage-collected.
+func IsObservedHostID(id string) bool {
+	return strings.HasPrefix(id, "unknown-") || strings.HasPrefix(id, "mac-")
 }

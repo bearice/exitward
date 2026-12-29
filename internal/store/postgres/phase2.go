@@ -18,6 +18,23 @@ import (
 type policyTx struct{ tx pgx.Tx }
 
 func (s *Store) WithPolicyTx(ctx context.Context, fn func(tx store.PolicyTx) error) error {
+	// Host merges lock host rows that concurrent evidence writers key-share;
+	// retry the whole unit on deadlock/serialization failure.
+	var err error
+	for attempt := 0; attempt < 3; attempt++ {
+		if err = s.policyTxOnce(ctx, fn); !isPGRetryable(err) {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Duration(attempt+1) * 20 * time.Millisecond):
+		}
+	}
+	return err
+}
+
+func (s *Store) policyTxOnce(ctx context.Context, fn func(tx store.PolicyTx) error) error {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return err
@@ -27,6 +44,11 @@ func (s *Store) WithPolicyTx(ctx context.Context, fn func(tx store.PolicyTx) err
 		return err
 	}
 	return tx.Commit(ctx)
+}
+
+func isPGRetryable(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && (pgErr.Code == "40001" || pgErr.Code == "40P01")
 }
 
 func (p *policyTx) LockNetwork(ctx context.Context, networkID string) (int64, error) {
@@ -98,18 +120,18 @@ func (p *policyTx) ConsumeNonce(ctx context.Context, nonce, principal, networkID
 	return nil
 }
 
-const pgHostCols = "id, network_id, display_name, role, mode, protected, agent_autonomy, notes, created_at, updated_at"
+const pgHostCols = "id, network_id, display_name, role, mode, protected, agent_autonomy, notes, name_source, created_at, updated_at"
 
 func scanPGHost(sc interface{ Scan(...any) error }) (*store.HostRecord, error) {
 	var h store.HostRecord
-	if err := sc.Scan(&h.ID, &h.NetworkID, &h.DisplayName, &h.Role, &h.Mode, &h.Protected, &h.AgentAutonomy, &h.Notes, &h.CreatedAt, &h.UpdatedAt); err != nil {
+	if err := sc.Scan(&h.ID, &h.NetworkID, &h.DisplayName, &h.Role, &h.Mode, &h.Protected, &h.AgentAutonomy, &h.Notes, &h.NameSource, &h.CreatedAt, &h.UpdatedAt); err != nil {
 		return nil, err
 	}
 	return &h, nil
 }
 
 func (p *policyTx) ListHosts(ctx context.Context, networkID string) ([]store.HostRecord, error) {
-	rows, err := p.tx.Query(ctx, `SELECT `+pgHostCols+` FROM hosts WHERE network_id = $1 ORDER BY id ASC`, networkID)
+	rows, err := p.tx.Query(ctx, `SELECT `+pgHostCols+` FROM hosts WHERE network_id = $1 ORDER BY id ASC FOR KEY SHARE`, networkID)
 	if err != nil {
 		return nil, err
 	}
@@ -391,6 +413,9 @@ func (s *Store) UpdateBeaconStats(ctx context.Context, key store.BaselineKey, fl
 		return out, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	if key.HostID, err = lockWriteHost(ctx, tx, key.NetworkID, key.HostID); err != nil {
+		return out, err
+	}
 	var id string
 	var st store.BeaconStats
 	err = tx.QueryRow(ctx, `

@@ -32,8 +32,20 @@ networks:
     local_cidrs:
       - "192.0.2.0/24"
       - "2001:db8:1::/64"
+      - "198.51.100.0/24"
+      - "203.0.113.0/26"
+      - "fd00:db8:7::/64"
 
-# Static host inventory (optional; unknown observed IPs are still tracked per segment).
+# Static host inventory (optional). Attribution precedence for a source address:
+#   1. an exact active address binding (static `ips`, or an observed MAC binding);
+#   2. the most-specific `cidrs` prefix (cidr_map) of a static host — matched in
+#      memory, no per-IP hosts or bindings are created for pool addresses;
+#   3. otherwise a provisional per-IP `unknown-<ip>` host.
+# Unconfigured LAN devices seen by the agent's neighbor/DHCP-lease adapters are
+# aggregated per MAC into stable `mac-<12 hex>` hosts (IPv4 + SLAAC + privacy
+# IPv6 under one host; DHCP hostnames become their display name). Host IDs
+# starting with `unknown-` / `mac-` are reserved. Remember to include cidr_map
+# pools in the agent's local_cidrs so flows from them are collected.
 static_hosts:
   - id: "app-srv-01"
     network_id: "corp-lan"
@@ -56,6 +68,35 @@ static_hosts:
     ips:
       - "192.0.2.50"
       - "2001:db8:1::50"
+    mac: "02:00:5e:00:00:50"   # primary NIC
+    macs:                      # optional additional NICs (Wi-Fi, dock, ...)
+      - "02:00:5e:00:00:51"
+  # cidr_map: every address inside these prefixes is attributed to one logical host.
+  - id: "k8s-pods"
+    network_id: "corp-lan"
+    display_name: "Kubernetes pod network"
+    role: "container"
+    mode: "observe"
+    agent_autonomy: "suggest_only"
+    cidrs:
+      - "198.51.100.0/24"
+  - id: "k8s-batch-pods"         # more specific prefix wins over k8s-pods
+    network_id: "corp-lan"
+    display_name: "Batch job pods"
+    role: "container"
+    mode: "observe"
+    agent_autonomy: "suggest_only"
+    cidrs:
+      - "198.51.100.128/25"
+  - id: "vpn-clients"
+    network_id: "corp-lan"
+    display_name: "Remote-access VPN pool"
+    role: "vpn_client"
+    mode: "observe"
+    agent_autonomy: "suggest_only"
+    cidrs:
+      - "203.0.113.0/26"
+      - "fd00:db8:7::/64"        # RFC 4193 ULA pool
 
 # Pre-configured credentials. Store sha256 hex hashes or supply tokens via env vars in production.
 # Generate hash: printf '%s' 'my-secret-token' | shasum -a 256

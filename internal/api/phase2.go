@@ -26,6 +26,8 @@ func (s *Server) registerPhase2(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/reviews/{id}/triage", s.handleTriageReview)
 	mux.HandleFunc("POST /api/v1/hosts/{network_id}/{host_id}/mode", s.handleSetHostMode)
 	s.registerSuppressions(mux)
+	mux.HandleFunc("POST /api/v1/hosts/{network_id}/{host_id}/merge", s.handleMergeHost)
+	mux.HandleFunc("POST /api/v1/hosts/{network_id}/{host_id}/profile", s.handleUpdateHost)
 }
 
 func (s *Server) authenticate(w http.ResponseWriter, r *http.Request) (*authz.Principal, bool) {
@@ -114,7 +116,7 @@ func writePolicyError(w http.ResponseWriter, err error) {
 		writeJSON(w, http.StatusPreconditionRequired, map[string]any{"error": err.Error(), "code": "confirmation_required", "preview": cre.Preview})
 	case errors.Is(err, authz.ErrUnauthenticated):
 		writeError(w, http.StatusUnauthorized, "unauthorized")
-	case errors.Is(err, authz.ErrForbidden), errors.Is(err, policy.ErrProtectedHost):
+	case errors.Is(err, authz.ErrForbidden), errors.Is(err, policy.ErrProtectedHost), errors.Is(err, policy.ErrProtectedMerge):
 		writeJSON(w, http.StatusForbidden, map[string]any{"error": err.Error(), "code": errCode(err)})
 	case errors.Is(err, store.ErrNotFound):
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": err.Error(), "code": "not_found"})
@@ -123,7 +125,8 @@ func writePolicyError(w http.ResponseWriter, err error) {
 	case errors.Is(err, policy.ErrRenewalCap):
 		writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"error": err.Error(), "code": "renewal_cap"})
 	case errors.Is(err, store.ErrIdempotencyConflict), errors.Is(err, store.ErrStaleReview), errors.Is(err, store.ErrStateConflict),
-		errors.Is(err, policy.ErrConfirmationInvalid), errors.Is(err, store.ErrNonceReused), errors.Is(err, policy.ErrDenyShadow):
+		errors.Is(err, policy.ErrConfirmationInvalid), errors.Is(err, store.ErrNonceReused), errors.Is(err, policy.ErrDenyShadow),
+		errors.Is(err, policy.ErrHostChanged):
 		writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error(), "code": errCode(err)})
 	default:
 		writeError(w, http.StatusInternalServerError, err.Error())
@@ -132,12 +135,14 @@ func writePolicyError(w http.ResponseWriter, err error) {
 
 func errCode(err error) string {
 	switch {
-	case errors.Is(err, policy.ErrProtectedHost):
+	case errors.Is(err, policy.ErrProtectedHost), errors.Is(err, policy.ErrProtectedMerge):
 		return "protected_host"
 	case errors.Is(err, store.ErrIdempotencyConflict):
 		return "idempotency_conflict"
 	case errors.Is(err, store.ErrStaleReview):
 		return "stale_review"
+	case errors.Is(err, policy.ErrHostChanged):
+		return "stale_host"
 	case errors.Is(err, store.ErrStateConflict):
 		return "state_conflict"
 	case errors.Is(err, policy.ErrConfirmationInvalid):
@@ -478,6 +483,58 @@ func (s *Server) handleSetHostMode(w http.ResponseWriter, r *http.Request) {
 		Operation: policy.OpSetHostMode,
 		NetworkID: r.PathValue("network_id"),
 		Host:      &policy.HostPostureSpec{HostID: r.PathValue("host_id"), Mode: body.Mode, Protected: body.Protected, AgentAutonomy: body.AgentAutonomy},
+	}
+	body.writeMeta.apply(r, &req)
+	s.applyAndRespond(w, r, p, req, http.StatusOK)
+}
+
+type hostMergeBody struct {
+	TargetHostID string `json:"target_host_id"`
+	writeMeta
+}
+
+// handleMergeHost folds the path host (an unknown-* / mac-* host) into
+// target_host_id. Requires mode_admin scoped to network_id.
+func (s *Server) handleMergeHost(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.authenticate(w, r)
+	if !ok || !s.requirePolicy(w) || !s.checkWriteOrigin(w, r) {
+		return
+	}
+	var body hostMergeBody
+	if !decodeBody(w, r, &body) {
+		return
+	}
+	req := policy.Request{
+		Operation: policy.OpMergeHost,
+		NetworkID: r.PathValue("network_id"),
+		Merge:     &policy.HostMergeSpec{SourceHostID: r.PathValue("host_id"), TargetHostID: body.TargetHostID},
+	}
+	body.writeMeta.apply(r, &req)
+	s.applyAndRespond(w, r, p, req, http.StatusOK)
+}
+
+type hostProfileBody struct {
+	DisplayName       *string    `json:"display_name,omitempty"`
+	Role              string     `json:"role,omitempty"`
+	Notes             *string    `json:"notes,omitempty"`
+	ExpectedUpdatedAt *time.Time `json:"expected_updated_at,omitempty"`
+	writeMeta
+}
+
+// handleUpdateHost renames / re-roles / annotates an observed host.
+func (s *Server) handleUpdateHost(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.authenticate(w, r)
+	if !ok || !s.requirePolicy(w) || !s.checkWriteOrigin(w, r) {
+		return
+	}
+	var body hostProfileBody
+	if !decodeBody(w, r, &body) {
+		return
+	}
+	req := policy.Request{
+		Operation: policy.OpUpdateHost,
+		NetworkID: r.PathValue("network_id"),
+		Profile:   &policy.HostProfileSpec{HostID: r.PathValue("host_id"), DisplayName: body.DisplayName, Role: body.Role, Notes: body.Notes, ExpectedUpdatedAt: body.ExpectedUpdatedAt},
 	}
 	body.writeMeta.apply(r, &req)
 	s.applyAndRespond(w, r, p, req, http.StatusOK)

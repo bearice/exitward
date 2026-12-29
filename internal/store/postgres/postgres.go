@@ -21,6 +21,7 @@ const migrationLockID int64 = 7351904412398
 
 type Store struct {
 	pool *pgxpool.Pool
+	gc   store.GCCursor
 }
 
 func Open(ctx context.Context, cfg config.DatabaseConfig) (*Store, error) {
@@ -208,9 +209,9 @@ func (s *Store) UpsertHost(ctx context.Context, h store.HostRecord) error {
 func (s *Store) GetHost(ctx context.Context, networkID, hostID string) (*store.HostRecord, error) {
 	var h store.HostRecord
 	err := s.pool.QueryRow(ctx, `
-		SELECT id, network_id, display_name, role, mode, protected, agent_autonomy, notes, created_at, updated_at
+		SELECT id, network_id, display_name, role, mode, protected, agent_autonomy, notes, name_source, created_at, updated_at
 		FROM hosts WHERE network_id = $1 AND id = $2`, networkID, hostID).
-		Scan(&h.ID, &h.NetworkID, &h.DisplayName, &h.Role, &h.Mode, &h.Protected, &h.AgentAutonomy, &h.Notes, &h.CreatedAt, &h.UpdatedAt)
+		Scan(&h.ID, &h.NetworkID, &h.DisplayName, &h.Role, &h.Mode, &h.Protected, &h.AgentAutonomy, &h.Notes, &h.NameSource, &h.CreatedAt, &h.UpdatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, store.ErrNotFound
 	}
@@ -226,7 +227,7 @@ func (s *Store) ListHosts(ctx context.Context, networkIDs []string, limit int) (
 	}
 	limit = store.NormalizeLimit(limit, 50, 200)
 	rows, err := s.pool.Query(ctx, `
-		SELECT h.id, h.network_id, h.display_name, h.role, h.mode, h.protected, h.agent_autonomy, h.notes, h.created_at, h.updated_at,
+		SELECT h.id, h.network_id, h.display_name, h.role, h.mode, h.protected, h.agent_autonomy, h.notes, h.name_source, h.created_at, h.updated_at,
 		       (SELECT COUNT(*) FROM egress_baselines b WHERE b.network_id = h.network_id AND b.host_id = h.id) AS baseline_cnt,
 		       (SELECT COUNT(*) FROM review_items r WHERE r.network_id = h.network_id AND r.host_id = h.id AND r.status IN ('new','enriching','agent_triaged','needs_human')) AS pending_cnt
 		FROM hosts h
@@ -240,7 +241,7 @@ func (s *Store) ListHosts(ctx context.Context, networkIDs []string, limit int) (
 	out := make([]store.HostSummary, 0)
 	for rows.Next() {
 		var hs store.HostSummary
-		if err := rows.Scan(&hs.ID, &hs.NetworkID, &hs.DisplayName, &hs.Role, &hs.Mode, &hs.Protected, &hs.AgentAutonomy, &hs.Notes, &hs.CreatedAt, &hs.UpdatedAt, &hs.BaselineCount, &hs.PendingReviews); err != nil {
+		if err := rows.Scan(&hs.ID, &hs.NetworkID, &hs.DisplayName, &hs.Role, &hs.Mode, &hs.Protected, &hs.AgentAutonomy, &hs.Notes, &hs.NameSource, &hs.CreatedAt, &hs.UpdatedAt, &hs.BaselineCount, &hs.PendingReviews); err != nil {
 			return nil, err
 		}
 		out = append(out, hs)
@@ -289,6 +290,9 @@ func (s *Store) BindHostAddress(ctx context.Context, b store.AddressBinding) err
 	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))`, b.NetworkID, b.IP); err != nil {
 		return err
 	}
+	if b.HostID, err = lockWriteHost(ctx, tx, b.NetworkID, b.HostID); err != nil {
+		return err
+	}
 	var sameID string
 	err = tx.QueryRow(ctx, `
 		SELECT id FROM host_address_bindings
@@ -298,6 +302,57 @@ func (s *Store) BindHostAddress(ctx context.Context, b store.AddressBinding) err
 		return tx.Commit(ctx)
 	}
 
+	// Provenance preflight under the address lock (before any mutation): never
+	// displace an open binding owned by a higher-provenance host.
+	inRank, err := pgHostRank(ctx, tx, b.NetworkID, b.HostID, b.Source)
+	if err != nil {
+		return err
+	}
+	prows, err := tx.Query(ctx, `
+		SELECT x.host_id, x.source, COALESCE(h.protected, false), COALESCE(h.mode_locked, false), COALESCE(h.name_source, 'config')
+		FROM host_address_bindings x
+		LEFT JOIN hosts h ON h.network_id = x.network_id AND h.id = x.host_id
+		WHERE x.network_id = $1 AND x.ip = $2 AND x.host_id <> $3 AND x.valid_to IS NULL`,
+		b.NetworkID, b.IP, b.HostID)
+	if err != nil {
+		return err
+	}
+	higher := false
+	for prows.Next() {
+		var hid, src, ns string
+		var prot, locked bool
+		if err := prows.Scan(&hid, &src, &prot, &locked, &ns); err != nil {
+			prows.Close()
+			return err
+		}
+		if store.BindingRank(hid, src, prot, locked, ns) > inRank {
+			higher = true
+		}
+	}
+	prows.Close()
+	if err := prows.Err(); err != nil {
+		return err
+	}
+	if higher {
+		return store.ErrBindingPrecedence
+	}
+	if b.SupersedeProvisional && b.ValidTo == nil {
+		// See sqlite.BindHostAddress: provisional unknown-* bindings fully
+		// covered by the new binding are dropped; straddling ones truncated.
+		if _, err := tx.Exec(ctx, `
+			DELETE FROM host_address_bindings
+			WHERE network_id = $1 AND ip = $2 AND host_id <> $3 AND host_id LIKE 'unknown-%' AND valid_from >= $4`,
+			b.NetworkID, b.IP, b.HostID, b.ValidFrom.UTC()); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `
+			UPDATE host_address_bindings SET valid_to = $4
+			WHERE network_id = $1 AND ip = $2 AND host_id <> $3 AND host_id LIKE 'unknown-%'
+			  AND valid_from < $4 AND valid_to IS NOT NULL AND valid_to > $4`,
+			b.NetworkID, b.IP, b.HostID, b.ValidFrom.UTC()); err != nil {
+			return err
+		}
+	}
 	if _, err := tx.Exec(ctx, `
 		UPDATE host_address_bindings SET valid_to = $1
 		WHERE network_id = $2 AND ip = $3 AND valid_to IS NULL AND valid_from < $1`,
@@ -433,13 +488,23 @@ func (s *Store) InsertDNSObservation(ctx context.Context, obs store.DNSObservati
 	if obs.CNAMEJSON == "" {
 		obs.CNAMEJSON = "[]"
 	}
-	_, err := s.pool.Exec(ctx, `
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if obs.HostID, err = lockWriteHost(ctx, tx, obs.NetworkID, obs.HostID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `
 		INSERT INTO dns_observations (id, agent_id, network_id, host_id, client_ip, resolver_ip, sensor_source, qname, rrtype, rcode, resolved_ip, cname_chain_json, dns_ttl_sec, observed_at, expires_at)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::jsonb, $13, $14, $15)`,
 		obs.ID, obs.AgentID, obs.NetworkID, obs.HostID, obs.ClientIP, obs.ResolverIP, obs.SensorSource,
 		obs.QName, obs.RRType, obs.RCode, obs.ResolvedIP, obs.CNAMEJSON, obs.DNSTTLSec,
-		obs.ObservedAt.UTC(), obs.ExpiresAt.UTC())
-	return err
+		obs.ObservedAt.UTC(), obs.ExpiresAt.UTC()); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
 
 func (s *Store) LookupRecentDNS(ctx context.Context, networkID, hostID, resolvedIP string, at time.Time, maxLookback time.Duration) ([]store.DNSObservationRecord, error) {
@@ -487,6 +552,9 @@ func (s *Store) UpsertFlowSummary(ctx context.Context, f store.FlowSummaryRecord
 
 	// Serialize per-flow updates cleanly via transaction-scoped advisory lock.
 	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))`, f.NetworkID+":"+f.SensorInstanceID, f.SensorRunID+":"+f.SensorFlowID); err != nil {
+		return res, err
+	}
+	if f.HostID, err = lockWriteHost(ctx, tx, f.NetworkID, f.HostID); err != nil {
 		return res, err
 	}
 	var prevOut, prevIn int64
@@ -626,7 +694,15 @@ func (s *Store) InsertExternalSignal(ctx context.Context, sig store.ExternalSign
 	if sig.RawSummaryJSON == "" {
 		sig.RawSummaryJSON = "{}"
 	}
-	tag, err := s.pool.Exec(ctx, `
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if sig.HostID, err = lockWriteHost(ctx, tx, sig.NetworkID, sig.HostID); err != nil {
+		return false, err
+	}
+	tag, err := tx.Exec(ctx, `
 		INSERT INTO external_signals (id, agent_id, sensor_instance_id, sensor_run_id, source_event_id, network_id, host_id, source, signal_type, sensor_flow_id, indicator, domain, domain_source, severity, signature_or_scenario, raw_summary_json, observed_at, suppressed_by)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16::jsonb, $17, $18)
 		ON CONFLICT (network_id, agent_id, sensor_instance_id, sensor_run_id, source_event_id) DO NOTHING`,
@@ -636,7 +712,7 @@ func (s *Store) InsertExternalSignal(ctx context.Context, sig store.ExternalSign
 	if err != nil {
 		return false, err
 	}
-	return tag.RowsAffected() > 0, nil
+	return tag.RowsAffected() > 0, tx.Commit(ctx)
 }
 
 func (s *Store) ListExternalSignalsForHost(ctx context.Context, networkID, hostID string, limit int, includeSuppressed bool) ([]store.ExternalSignalRecord, error) {
@@ -693,6 +769,9 @@ func (s *Store) UpsertBaseline(ctx context.Context, b store.BaselineRecord) (boo
 		return false, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	if b.HostID, err = lockWriteHost(ctx, tx, b.NetworkID, b.HostID); err != nil {
+		return false, err
+	}
 
 	err = tx.QueryRow(ctx, `
 		INSERT INTO egress_baselines (id, network_id, host_id, target_type, target, etld_plus_one, l4_proto, dst_port, signal_sources, first_seen, last_seen, hit_count, bytes_out_total, bytes_in_total, max_flow_duration_sec, beacon_score)
@@ -800,6 +879,9 @@ func (s *Store) UpsertActiveReview(ctx context.Context, r store.ReviewItemRecord
 		return false, nil, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	if r.HostID, err = lockWriteHost(ctx, tx, r.NetworkID, r.HostID); err != nil {
+		return false, nil, err
+	}
 
 	var (
 		existingID, existingReasons string
@@ -1383,6 +1465,14 @@ func (s *Store) PruneRetention(ctx context.Context, cfg config.RetentionConfig, 
 		if chunksUsed >= maxChunks {
 			break
 		}
+	}
+
+	// Orphan unknown-* GC: provisional per-IP hosts that no longer hold an
+	// active address binding and are referenced by no baseline, flow, review,
+	// signal, DNS observation, or host-scoped policy rule (history included).
+	// Closed bindings are removed by ON DELETE CASCADE.
+	if stats.OrphanHostsDeleted, err = s.pruneOrphanHosts(ctx, nowUTC.AddDate(0, 0, -max(flowDays, 7))); err != nil {
+		return stats, err
 	}
 
 	alertCutoff := nowUTC.Add(-alertRetention)

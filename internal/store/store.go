@@ -26,6 +26,24 @@ type Store interface {
 	ListHosts(ctx context.Context, networkIDs []string, limit int) ([]HostSummary, error)
 	BindHostAddress(ctx context.Context, b AddressBinding) error
 	ResolveHostAt(ctx context.Context, networkID, ip string, at time.Time) (*HostRecord, error)
+	// EnsureObservedHost inserts an auto-created inventory host (mac-*) if it
+	// does not exist yet; an existing row is never modified. NameSource
+	// defaults to "auto".
+	EnsureObservedHost(ctx context.Context, h HostRecord) (created bool, err error)
+	// SetObservedHostName refreshes display_name from a sanitized DHCP hostname
+	// only for hosts whose name is still auto/dhcp-owned and whose posture is
+	// not operator-locked (mode_locked = 0). Returns true when a row changed.
+	SetObservedHostName(ctx context.Context, networkID, hostID, name string, at time.Time) (bool, error)
+	// LookupMACAlias returns the host a merged mac-* host's MAC now belongs to (ErrNotFound if none).
+	LookupMACAlias(ctx context.Context, networkID, mac string) (string, error)
+	// CurrentHost returns hostID's record, following host_merges tombstones
+	// when the host was merged away (ErrNotFound when neither exists).
+	CurrentHost(ctx context.Context, networkID, hostID string) (*HostRecord, error)
+	// GetHostSummary returns one host with active IPs and counters.
+	GetHostSummary(ctx context.Context, networkID, hostID string) (*HostSummary, error)
+	// CloseHostAddress ends hostID's open binding for ip at `at` (lease
+	// expiry/release). Returns true when a binding was closed.
+	CloseHostAddress(ctx context.Context, networkID, ip, hostID string, at time.Time) (bool, error)
 
 	// WithBatchTx groups an ingest batch into a single atomic write transaction on
 	// engines where per-event commits cause excessive fsync amplification (e.g. SQLite).
@@ -122,6 +140,14 @@ type PolicyTx interface {
 	ListHosts(ctx context.Context, networkID string) ([]HostRecord, error)
 	GetHost(ctx context.Context, networkID, hostID string) (*HostRecord, error)
 	SetHostPosture(ctx context.Context, networkID, hostID, mode string, protected bool, autonomy string, at time.Time) error
+	// SetHostProfile sets operator-owned display_name/role/notes (name_source=operator).
+	SetHostProfile(ctx context.Context, networkID, hostID, displayName, role, notes string, at time.Time) error
+	// MergeHost folds every row owned by sourceID (address bindings, baselines,
+	// reviews, flows, DNS observations, external signals, host-scoped policy
+	// rules) into targetID and deletes the source host. Colliding baselines are
+	// aggregated; colliding active reviews are folded into the target's active
+	// review and the source duplicate is closed as suppressed/merged.
+	MergeHost(ctx context.Context, networkID, sourceID, targetID string, at time.Time) (MergeHostStats, error)
 
 	ListActiveRules(ctx context.Context, networkID string, now time.Time) ([]PolicyRuleRecord, error)
 	ListTempGrantsForKey(ctx context.Context, networkID, hostID, pattern, l4Proto string, dstPort int, since time.Time) ([]PolicyRuleRecord, error)

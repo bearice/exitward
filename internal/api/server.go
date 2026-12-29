@@ -56,6 +56,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/ingest", s.handleIngest)
 	mux.HandleFunc("GET /api/v1/gateways", s.handleListGateways)
 	mux.HandleFunc("GET /api/v1/hosts", s.handleListHosts)
+	mux.HandleFunc("GET /api/v1/hosts/{network_id}/{host_id}", s.handleGetHost)
 	mux.HandleFunc("GET /api/v1/hosts/{network_id}/{host_id}/baselines", s.handleHostBaselines)
 	mux.HandleFunc("GET /api/v1/flows", s.handleListFlows)
 	mux.HandleFunc("GET /api/v1/reviews", s.handleListReviews)
@@ -165,12 +166,44 @@ func (s *Server) handleListHosts(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	limit := parseIntParam(r, "limit", 50)
-	hosts, err := s.store.ListHosts(r.Context(), p.AllowedNetworks(), limit)
+	nets := p.AllowedNetworks()
+	if want := r.URL.Query().Get("network_id"); want != "" {
+		if err := authz.RequireNetwork(p, authz.CapRead, want); err != nil {
+			writeError(w, http.StatusForbidden, err.Error())
+			return
+		}
+		nets = []string{want}
+	}
+	hosts, err := s.store.ListHosts(r.Context(), nets, limit)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"hosts": hosts})
+}
+
+// handleGetHost returns the exact current record of one host (read + network
+// scope), so clients can edit against a fresh updated_at precondition.
+func (s *Server) handleGetHost(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.authenticateRead(w, r)
+	if !ok {
+		return
+	}
+	netID := r.PathValue("network_id")
+	if err := authz.RequireNetwork(p, authz.CapRead, netID); err != nil {
+		writeError(w, http.StatusForbidden, err.Error())
+		return
+	}
+	h, err := s.store.GetHostSummary(r.Context(), netID, r.PathValue("host_id"))
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "host not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"host": h})
 }
 
 func (s *Server) handleHostBaselines(w http.ResponseWriter, r *http.Request) {

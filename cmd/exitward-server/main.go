@@ -208,6 +208,7 @@ func main() {
 					"batches", stats.IngestBatchesDeleted,
 					"alerts", stats.AlertsDeleted,
 					"nonces", stats.NoncesDeleted,
+					"orphan_hosts", stats.OrphanHostsDeleted,
 				)
 			}
 			// Signal caller to schedule a bounded catch-up pass if any table hit its per-run cap.

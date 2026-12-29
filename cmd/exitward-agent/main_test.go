@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
@@ -169,5 +170,27 @@ func TestFlushEventsToSpoolDropsOnlyIndividuallyOversizedEvent(t *testing.T) {
 	}
 	if sp.Cursor() != finalCur {
 		t.Fatalf("expected final cursor %+v, got %+v", finalCur, sp.Cursor())
+	}
+}
+
+func TestSerializedEventBytesChargesWireSize(t *testing.T) {
+	long := strings.Repeat("h", protocol.MaxHostnameLen)
+	evs := []protocol.TelemetryEvent{
+		{Kind: protocol.EventKindHostBinding, EventID: "lease-1", HostBinding: &protocol.HostBindingObservation{IP: "192.0.2.10", MAC: "02:00:5e:10:00:01", Hostname: long}},
+		{Kind: protocol.EventKindHostBinding, EventID: "lease-2", HostBinding: &protocol.HostBindingObservation{IP: "2001:db8::1", MAC: "02:00:5e:10:00:02", Withdrawn: true}},
+	}
+	var want int64
+	for i := range evs {
+		b, err := json.Marshal(&evs[i])
+		if err != nil {
+			t.Fatal(err)
+		}
+		want += int64(len(b)) + 1
+	}
+	if got := serializedEventBytes(evs); got != want {
+		t.Fatalf("serializedEventBytes = %d, want %d", got, want)
+	}
+	if one := serializedEventBytes(evs[:1]); one > 768 {
+		t.Fatalf("max-size host_binding event %d bytes exceeds the drain sizing bound", one)
 	}
 }

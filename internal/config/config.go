@@ -233,7 +233,33 @@ type StaticHostConfig struct {
 	Notes         string   `yaml:"notes"`
 	IPs           []string `yaml:"ips"`
 	MAC           string   `yaml:"mac"`
+	// MACs lists additional NIC MACs (multi-homed hosts); MAC stays supported.
+	MACs []string `yaml:"macs"`
+	// CIDRs attributes every source address inside these prefixes to this host
+	// (container/pod pools, VPN pools) without per-IP bindings. Most-specific
+	// prefix wins; exact address bindings always take precedence.
+	CIDRs []string `yaml:"cidrs"`
 }
+
+// AllMACs returns MAC followed by MACs (raw, unnormalized, empties skipped).
+func (h StaticHostConfig) AllMACs() []string {
+	out := make([]string, 0, 1+len(h.MACs))
+	if strings.TrimSpace(h.MAC) != "" {
+		out = append(out, h.MAC)
+	}
+	for _, m := range h.MACs {
+		if strings.TrimSpace(m) != "" {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+// Reserved host-ID prefixes used for auto-created inventory hosts.
+const (
+	UnknownHostPrefix = "unknown-"
+	MACHostPrefix     = "mac-"
+)
 
 type AgentCredConfig struct {
 	ID          string `yaml:"id"`
@@ -311,7 +337,16 @@ type AgentConfig struct {
 	Spool            SpoolConfig        `yaml:"spool"`
 	Suricata         SuricataConfig     `yaml:"suricata"`
 	Neighbors        NeighborSyncConfig `yaml:"neighbors"`
+	Leases           LeasesConfig       `yaml:"leases"`
 	AlertControl     AlertControlConfig `yaml:"alert_control"`
+}
+
+// LeasesConfig enables the DHCP lease-file hostname adapter.
+type LeasesConfig struct {
+	Enabled         bool   `yaml:"enabled"`
+	Format          string `yaml:"format"` // "auto" | "dnsmasq" | "kea"
+	Path            string `yaml:"path"`
+	PollIntervalSec int    `yaml:"poll_interval_sec"`
 }
 
 // AlertControlConfig configures L2 edge filtering and burst coalescing of
@@ -678,6 +713,9 @@ func (c *ServerConfig) Validate() error {
 			}
 		}
 	}
+	if err := c.validateStaticHosts(knownNets); err != nil {
+		return err
+	}
 	if c.Export.CrowdSec.Enabled && strings.TrimSpace(c.Export.CrowdSec.Path) == "" {
 		return errors.New("export.crowdsec.path is required when export.crowdsec.enabled is true")
 	}
@@ -743,6 +781,12 @@ func (c *AgentConfig) ApplyDefaults() {
 	if c.AlertControl.MaxCoalesceKeys == 0 {
 		c.AlertControl.MaxCoalesceKeys = DefaultMaxCoalesceKeys
 	}
+	if strings.TrimSpace(c.Leases.Format) == "" {
+		c.Leases.Format = "auto"
+	}
+	if c.Leases.PollIntervalSec <= 0 {
+		c.Leases.PollIntervalSec = 30
+	}
 }
 
 func (c *AgentConfig) Validate() error {
@@ -756,6 +800,16 @@ func (c *AgentConfig) Validate() error {
 	}
 	if err := c.AlertControl.Validate(); err != nil {
 		return err
+	}
+	if c.Leases.Enabled {
+		switch strings.ToLower(strings.TrimSpace(c.Leases.Format)) {
+		case "auto", "dnsmasq", "kea":
+		default:
+			return fmt.Errorf("leases.format must be auto, dnsmasq, or kea (got %q)", c.Leases.Format)
+		}
+		if strings.TrimSpace(c.Leases.Path) == "" {
+			return errors.New("leases.path is required when leases.enabled is true")
+		}
 	}
 	return nil
 }
@@ -786,4 +840,57 @@ func ResolveTokenHash(raw, envName, shaHex string) (string, error) {
 	}
 	sum := sha256.Sum256([]byte(secret))
 	return hex.EncodeToString(sum[:]), nil
+}
+
+// validateStaticHosts checks static_hosts identity, MACs and cidr_map prefixes.
+func (c *ServerConfig) validateStaticHosts(knownNets map[string]struct{}) error {
+	type netKey struct{ network, key string }
+	seenIDs := map[netKey]struct{}{}
+	macOwner := map[netKey]string{}
+	cidrOwner := map[netKey]string{}
+	for i, sh := range c.StaticHosts {
+		id := strings.TrimSpace(sh.ID)
+		if id == "" || strings.TrimSpace(sh.NetworkID) == "" {
+			return fmt.Errorf("static_hosts[%d] id and network_id are required", i)
+		}
+		if strings.HasPrefix(id, UnknownHostPrefix) || strings.HasPrefix(id, MACHostPrefix) {
+			return fmt.Errorf("static_hosts[%d] id %q uses a reserved prefix (%s / %s)", i, id, UnknownHostPrefix, MACHostPrefix)
+		}
+		if len(knownNets) > 0 {
+			if _, ok := knownNets[sh.NetworkID]; !ok {
+				return fmt.Errorf("static_hosts[%d] references unknown network_id %q", i, sh.NetworkID)
+			}
+		}
+		k := netKey{sh.NetworkID, id}
+		if _, dup := seenIDs[k]; dup {
+			return fmt.Errorf("duplicate static_hosts id %q in network %q", id, sh.NetworkID)
+		}
+		seenIDs[k] = struct{}{}
+		for _, raw := range sh.AllMACs() {
+			norm, ok := domain.NormalizeUnicastMAC(raw)
+			if !ok {
+				return fmt.Errorf("static_hosts[%d] (%s) invalid mac %q: want a 48-bit unicast, non-zero MAC", i, id, raw)
+			}
+			mk := netKey{sh.NetworkID, norm}
+			if owner, dup := macOwner[mk]; dup && owner != id {
+				return fmt.Errorf("static_hosts[%d] (%s) mac %s already assigned to %q", i, id, mk.key, owner)
+			}
+			macOwner[mk] = id
+		}
+		for _, raw := range sh.CIDRs {
+			p, err := netip.ParsePrefix(strings.TrimSpace(raw))
+			if err != nil {
+				return fmt.Errorf("static_hosts[%d] (%s) invalid cidr %q: %w", i, id, raw, err)
+			}
+			if p.Addr().Is4In6() {
+				return fmt.Errorf("static_hosts[%d] (%s) cidr %q: use a plain IPv4 prefix", i, id, raw)
+			}
+			ck := netKey{sh.NetworkID, p.Masked().String()}
+			if owner, dup := cidrOwner[ck]; dup && owner != id {
+				return fmt.Errorf("static_hosts[%d] (%s) cidr %s already mapped to %q", i, id, ck.key, owner)
+			}
+			cidrOwner[ck] = id
+		}
+	}
+	return nil
 }
