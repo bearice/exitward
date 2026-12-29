@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"math/rand/v2"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -78,6 +79,32 @@ func (s *Store) WithBatchTx(ctx context.Context, fn func(ctx context.Context) er
 	if tx, ok := ctx.Value(batchTxKey{}).(pgx.Tx); ok && tx != nil {
 		return fn(ctx)
 	}
+	// The outermost batch is retried as a whole on PostgreSQL contention
+	// (40P01 deadlock / 40001 serialization failure). This is safe because
+	// callers stage every in-memory side effect (enrichment enqueues, DNS
+	// grace buffering) until the transaction commits and reset that staging
+	// at the start of fn, so a rolled-back attempt leaves no trace.
+	var err error
+	for attempt := 1; ; attempt++ {
+		err = s.runBatchTx(ctx, fn)
+		if err == nil || !isPGRetryable(err) || attempt >= batchTxMaxAttempts {
+			return err
+		}
+		backoff := time.Duration(attempt)*5*time.Millisecond + time.Duration(rand.Int64N(int64(5*time.Millisecond)))
+		t := time.NewTimer(backoff)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return err
+		case <-t.C:
+		}
+	}
+}
+
+// batchTxMaxAttempts bounds whole-batch retries on retryable contention.
+const batchTxMaxAttempts = 5
+
+func (s *Store) runBatchTx(ctx context.Context, fn func(ctx context.Context) error) error {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return err
@@ -812,6 +839,18 @@ func (s *Store) UpsertBaseline(ctx context.Context, b store.BaselineRecord) (boo
 	if b.HostID, err = lockWriteHost(ctx, tx, b.NetworkID, b.HostID); err != nil {
 		return false, err
 	}
+	// Lock any existing row to observe the exempt_only -> eligible
+	// transition (the first eligible sighting is reported as new).
+	var prevExempt bool
+	if !b.ExemptOnly {
+		err = tx.QueryRow(ctx, `
+			SELECT exempt_only FROM egress_baselines
+			WHERE network_id = $1 AND host_id = $2 AND target_type = $3 AND target = $4 AND l4_proto = $5 AND dst_port = $6
+			FOR UPDATE`, b.NetworkID, b.HostID, b.TargetType, b.Target, b.L4Proto, b.DstPort).Scan(&prevExempt)
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return false, err
+		}
+	}
 
 	err = tx.QueryRow(ctx, `
 		INSERT INTO egress_baselines (id, network_id, host_id, target_type, target, etld_plus_one, l4_proto, dst_port, signal_sources, first_seen, last_seen, hit_count, bytes_out_total, bytes_in_total, max_flow_duration_sec, beacon_score, exempt_only)
@@ -832,7 +871,9 @@ func (s *Store) UpsertBaseline(ctx context.Context, b store.BaselineRecord) (boo
 	if err != nil {
 		return false, err
 	}
-	if !isNew && normSources != "" {
+	inserted := isNew
+	isNew = isNew || prevExempt
+	if !inserted && normSources != "" {
 		merged := store.MergeCSV(existingSources, normSources)
 		if merged != existingSources {
 			if _, err := tx.Exec(ctx, `UPDATE egress_baselines SET signal_sources = $1 WHERE id = $2`, merged, existingID); err != nil {

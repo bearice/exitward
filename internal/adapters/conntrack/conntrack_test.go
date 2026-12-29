@@ -671,19 +671,19 @@ func TestParseDeleteAck(t *testing.T) {
 		binary.NativeEndian.PutUint32(b[20+8:20+12], seq) // echoed request header
 		return b
 	}
-	if done, err := ParseDeleteAck(ack(7, 0), 7); !done || err != nil {
+	if done, err := ParseDeleteAck(ack(7, 0), 7, 0); !done || err != nil {
 		t.Fatalf("ack ok: %v %v", done, err)
 	}
-	if done, err := ParseDeleteAck(ack(7, int32(syscall.ENOENT)), 7); !done || !errors.Is(err, ErrNotFound) {
+	if done, err := ParseDeleteAck(ack(7, int32(syscall.ENOENT)), 7, 0); !done || !errors.Is(err, ErrNotFound) {
 		t.Fatalf("enoent: %v %v", done, err)
 	}
-	if done, err := ParseDeleteAck(ack(7, int32(syscall.EPERM)), 7); !done || !errors.Is(err, syscall.EPERM) {
+	if done, err := ParseDeleteAck(ack(7, int32(syscall.EPERM)), 7, 0); !done || !errors.Is(err, syscall.EPERM) {
 		t.Fatalf("eperm: %v %v", done, err)
 	}
-	if done, _ := ParseDeleteAck(ack(6, 0), 7); done {
+	if done, _ := ParseDeleteAck(ack(6, 0), 7, 0); done {
 		t.Fatal("stale seq must not complete")
 	}
-	if done, _ := ParseDeleteAck(nil, 7); done {
+	if done, _ := ParseDeleteAck(nil, 7, 0); done {
 		t.Fatal("empty datagram must not complete")
 	}
 	// L3: a matching header without a complete nlmsgerr must not be success.
@@ -691,35 +691,47 @@ func TestParseDeleteAck(t *testing.T) {
 	binary.NativeEndian.PutUint32(header, nlmsgHdrLen)
 	binary.NativeEndian.PutUint16(header[4:], nlmsgError)
 	binary.NativeEndian.PutUint32(header[8:], 33)
-	if done, err := ParseDeleteAck(header, 33); !done || err == nil {
+	if done, err := ParseDeleteAck(header, 33, 0); !done || err == nil {
 		t.Fatalf("header-only ack: done=%v err=%v, want error", done, err)
 	}
 	short := ack(9, 0)[:nlmsgHdrLen+4]
 	binary.NativeEndian.PutUint32(short, uint32(len(short)))
-	if done, err := ParseDeleteAck(short, 9); !done || err == nil {
+	if done, err := ParseDeleteAck(short, 9, 0); !done || err == nil {
 		t.Fatalf("errno without echoed header: done=%v err=%v", done, err)
 	}
 	// Truncated datagram claiming a longer message.
 	trunc := ack(10, 0)
-	if done, err := ParseDeleteAck(trunc[:len(trunc)-4], 10); !done || err == nil {
+	if done, err := ParseDeleteAck(trunc[:len(trunc)-4], 10, 0); !done || err == nil {
 		t.Fatalf("truncated reply: done=%v err=%v", done, err)
 	}
-	// Non-kernel sender pid is ignored.
+	// Linux netlink_ack sets nlmsg_pid to the requester's local port: a
+	// realistic nonzero port must complete, a different port is ignored.
+	port := ack(11, 0)
+	binary.NativeEndian.PutUint32(port[12:16], 12345)
+	if done, err := ParseDeleteAck(port, 11, 12345); !done || err != nil {
+		t.Fatalf("ack addressed to local port 12345: done=%v err=%v", done, err)
+	}
+	if done, err := ParseDeleteAck(ack(11, int32(syscall.ENOENT)), 11, 12345); !done || !errors.Is(err, ErrNotFound) {
+		t.Fatalf("pid-0 header with known local port: done=%v err=%v", done, err)
+	}
 	spoof := ack(11, 0)
 	binary.NativeEndian.PutUint32(spoof[12:16], 4242)
-	if done, _ := ParseDeleteAck(spoof, 11); done {
-		t.Fatal("ack from non-kernel pid must not complete")
+	if done, _ := ParseDeleteAck(spoof, 11, 12345); done {
+		t.Fatal("ack addressed to another port must not complete")
+	}
+	if done, _ := ParseDeleteAck(port, 11, 0); done {
+		t.Fatal("nonzero port with unknown local port must not complete")
 	}
 	// Positive errno is malformed.
 	bad := ack(12, 0)
 	binary.NativeEndian.PutUint32(bad[16:20], 5)
-	if done, err := ParseDeleteAck(bad, 12); !done || err == nil {
+	if done, err := ParseDeleteAck(bad, 12, 0); !done || err == nil {
 		t.Fatalf("positive errno: done=%v err=%v", done, err)
 	}
 	// Echoed header seq mismatch.
 	mis := ack(13, 0)
 	binary.NativeEndian.PutUint32(mis[20+8:20+12], 99)
-	if done, err := ParseDeleteAck(mis, 13); !done || err == nil {
+	if done, err := ParseDeleteAck(mis, 13, 0); !done || err == nil {
 		t.Fatalf("echo mismatch: done=%v err=%v", done, err)
 	}
 }

@@ -191,7 +191,8 @@ func New(opts Options) (*Receiver, error) {
 }
 
 // Listen opens the socket. An existing Unix socket file is removed only when
-// it is verifiably stale (a dial is refused); a socket with a live listener
+// it is owned by the current effective UID and verifiably stale (a dial is
+// refused); a socket owned by another UID is never unlinked, a socket with a live listener
 // (e.g. another receiver) is refused, and any other file type at the path is
 // left alone and reported as an error.
 func (r *Receiver) Listen() error {
@@ -200,8 +201,21 @@ func (r *Receiver) Listen() error {
 			if fi.Mode()&os.ModeSocket == 0 {
 				return fmt.Errorf("dnstap: %s exists and is not a socket", r.address)
 			}
+			// Only a socket owned by our effective UID may be unlinked.
+			if err := verifySocketOwner(r.address, fi); err != nil {
+				return err
+			}
 			if err := probeStaleUnixSocket(r.address); err != nil {
 				return err
+			}
+			// Re-check right before unlinking that the path still names the
+			// same verified socket (it may have been replaced meanwhile).
+			again, err := os.Lstat(r.address)
+			if err != nil {
+				return fmt.Errorf("dnstap: re-check stale socket: %w", err)
+			}
+			if !os.SameFile(fi, again) {
+				return fmt.Errorf("dnstap: %s changed while verifying it is stale; refusing to remove it", r.address)
 			}
 			if err := os.Remove(r.address); err != nil {
 				return fmt.Errorf("dnstap: remove stale socket: %w", err)

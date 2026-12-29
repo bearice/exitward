@@ -93,6 +93,13 @@ func (d *NetlinkDeleter) DeleteFlow(ctx context.Context, orig Tuple) error {
 		return fmt.Errorf("open ctnetlink request socket: %w", err)
 	}
 	defer syscall.Close(fd)
+	// The kernel addresses the ACK header to our autobound local port ID.
+	var localPort uint32
+	if sa, err := syscall.Getsockname(fd); err == nil {
+		if nl, ok := sa.(*syscall.SockaddrNetlink); ok {
+			localPort = nl.Pid
+		}
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -114,7 +121,7 @@ func (d *NetlinkDeleter) DeleteFlow(ctx context.Context, orig Tuple) error {
 		if sa, ok := from.(*syscall.SockaddrNetlink); !ok || sa.Pid != 0 {
 			continue // only the kernel may acknowledge the request
 		}
-		if done, err := ParseDeleteAck(buf[:n], seq); done {
+		if done, err := ParseDeleteAck(buf[:n], seq, localPort); done {
 			return err
 		}
 	}

@@ -14,11 +14,14 @@ type queueSource interface {
 	Pending() int
 }
 
-// readFunc reads up to maxEvents / ~maxBytes from a cursor-backed source (the
+// readFunc reads up to maxEvents / maxBytes from a cursor-backed source (the
 // EVE follower). Returned events are always staged: a cursor-backed read can
 // not defer part of its result without risking a committed cursor past
-// unspooled events, so the reader itself must honour the limits.
-type readFunc func(maxEvents int, maxBytes int64) (events []protocol.TelemetryEvent, more bool)
+// unspooled events, so the reader itself must honour the limits exactly
+// (charging eventSize and never advancing its cursor past an event that does
+// not fit). allowOversizeFirst is true only when nothing is staged yet, so a
+// single event larger than the whole budget cannot wedge the reader.
+type readFunc func(maxEvents int, maxBytes int64, allowOversizeFirst bool) (events []protocol.TelemetryEvent, more bool)
 
 // fairSource is one collector input with its carry-over buffer.
 type fairSource struct {
@@ -31,6 +34,10 @@ type fairSource struct {
 	// remaining byte budget; they are offered first on the next fill, so
 	// nothing is lost and FIFO order is preserved per source.
 	deferred []protocol.TelemetryEvent
+	// headWaiting is set when a deferred head event was left unstaged at
+	// the end of a fill; the next fill serves such heads first (rotating),
+	// so a large event can never be starved by sources with small events.
+	headWaiting bool
 
 	staged      int64 // cumulative staged events (lag/fairness monitoring)
 	unencodable int64 // events dropped because they cannot be serialized
@@ -43,6 +50,10 @@ func (s *fairSource) backlog() bool {
 // fairCollector shares one staged batch budget (event count AND serialized
 // bytes) among all sources with rotating per-source reservations:
 //
+//  0. Head pass: sources whose head event was deferred by the previous fill
+//     (it exceeded their share) get rotating first access to the budget for
+//     that head, so a large DNS/EVE event cannot be starved indefinitely by
+//     a backlogged source of small events.
 //  1. Reservation pass: the remaining budget is split evenly among sources
 //     with pending work (the cursor-backed reader always counts as active);
 //     the remainder units rotate between ticks, so even budget=1 is served
@@ -89,7 +100,7 @@ func (c *fairCollector) fill(maxEvents int, maxBytes int64, stagedNow int) ([]pr
 			return s.backlog()
 		}
 		if s.read != nil {
-			evs, rmore := s.read(evLimit, byteLimit)
+			evs, rmore := s.read(evLimit, byteLimit, stagedNow+len(out) == 0)
 			for i := range evs {
 				size, ok := eventSize(&evs[i])
 				if !ok {
@@ -153,6 +164,13 @@ func (c *fairCollector) fill(maxEvents int, maxBytes int64, stagedNow int) ([]pr
 		return s.backlog()
 	}
 
+	// Pass 0: previously deferred heads first, in rotating order.
+	for _, s := range order {
+		if s.headWaiting && len(s.deferred) > 0 {
+			take(s, 1, remBytes)
+		}
+		s.headWaiting = false
+	}
 	// Pass 1: rotating per-source reservations among active sources.
 	var active []*fairSource
 	for _, s := range order {
@@ -199,6 +217,7 @@ func (c *fairCollector) fill(maxEvents int, maxBytes int64, stagedNow int) ([]pr
 		if s.backlog() {
 			more = true
 		}
+		s.headWaiting = len(s.deferred) > 0
 	}
 	return out, outBytes, more
 }

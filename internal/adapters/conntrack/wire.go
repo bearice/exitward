@@ -641,11 +641,17 @@ func BuildDeleteMessage(orig Tuple, seq uint32) ([]byte, error) {
 // request seq. done is false when the datagram holds no matching ack. A
 // zero errno is success; ENOENT maps to ErrNotFound.
 //
-// Parsing is strict: a matching message must come from the kernel (nlmsg_pid
-// 0) and carry a complete struct nlmsgerr (errno plus the echoed request
-// header). A truncated or malformed matching reply, or a malformed datagram,
-// completes with an error instead of being treated as success.
-func ParseDeleteAck(raw []byte, seq uint32) (done bool, err error) {
+// Parsing is strict: a matching message must carry a complete struct
+// nlmsgerr (errno plus the echoed request header). A truncated or malformed
+// matching reply, or a malformed datagram, completes with an error instead of
+// being treated as success.
+//
+// Linux netlink_ack addresses the reply header to the requester, so its
+// nlmsg_pid is the request socket's local port ID (localPort), not 0; a
+// header pid of 0 is also accepted. Any other pid belongs to a different
+// socket and is ignored. Kernel origin itself is authenticated by the caller
+// from the datagram's source address (nl_pid 0).
+func ParseDeleteAck(raw []byte, seq, localPort uint32) (done bool, err error) {
 	off := 0
 	for off < len(raw) {
 		if off+nlmsgHdrLen > len(raw) {
@@ -666,8 +672,8 @@ func ParseDeleteAck(raw []byte, seq uint32) (done bool, err error) {
 		if msgType != nlmsgError || msgSeq != seq {
 			continue
 		}
-		if msgPid != 0 {
-			// Not from the kernel; ignore spoofed or unrelated replies.
+		if msgPid != localPort && msgPid != 0 {
+			// Addressed to another netlink socket: not our ack.
 			continue
 		}
 		if len(payload) < 4+nlmsgHdrLen {

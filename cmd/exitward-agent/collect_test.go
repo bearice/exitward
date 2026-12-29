@@ -52,22 +52,20 @@ func testEvent(id string, pad int) protocol.TelemetryEvent {
 		DNS: &protocol.DNSObservation{ClientIP: "192.0.2.10", QName: strings.Repeat("a", pad) + ".example.org", RRType: "A", RCode: "NOERROR"}}
 }
 
-// fakeEVE is an always-backlogged cursor reader honouring the limits.
+// fakeEVE is an always-backlogged cursor reader honouring the limits exactly
+// (an event that does not fit stays unread for the next call).
 func fakeEVE(count *int) readFunc {
 	seq := 0
-	return func(maxEvents int, maxBytes int64) ([]protocol.TelemetryEvent, bool) {
+	return func(maxEvents int, maxBytes int64, allowOversizeFirst bool) ([]protocol.TelemetryEvent, bool) {
 		var out []protocol.TelemetryEvent
 		var used int64
 		for len(out) < maxEvents {
-			seq++
-			ev := testEvent(fmt.Sprintf("eve-%d", seq), 10)
+			ev := testEvent(fmt.Sprintf("eve-%d", seq+1), 10)
 			sz, _ := eventSize(&ev)
-			if used+sz > maxBytes && len(out) > 0 {
+			if used+sz > maxBytes && (len(out) > 0 || !allowOversizeFirst) {
 				break
 			}
-			if used+sz > maxBytes {
-				break
-			}
+			seq++
 			used += sz
 			out = append(out, ev)
 		}
@@ -192,7 +190,7 @@ func TestUnencodableEventIsolated(t *testing.T) {
 	bad.ObservedAt = time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC)
 	q := &listQueue{evs: []protocol.TelemetryEvent{bad, testEvent("dns-ok", 3)}}
 	eve := 0
-	fc := &fairCollector{sources: []*fairSource{{name: "dnstap", queue: q, estBytes: 4096}, {name: "eve", read: func(n int, b int64) ([]protocol.TelemetryEvent, bool) {
+	fc := &fairCollector{sources: []*fairSource{{name: "dnstap", queue: q, estBytes: 4096}, {name: "eve", read: func(n int, b int64, _ bool) ([]protocol.TelemetryEvent, bool) {
 		if eve > 0 {
 			return nil, false
 		}

@@ -930,14 +930,15 @@ func (s *Store) UpsertBaseline(ctx context.Context, b store.BaselineRecord) (boo
 	var isNew bool
 	err := s.withWriteTx(ctx, func(tx *sql.Tx) error {
 		var existingID, existingSources string
+		var existingExempt bool
 		var err error
 		if b.HostID, err = resolveWriteHost(ctx, tx, b.NetworkID, b.HostID); err != nil {
 			return err
 		}
 		err = tx.QueryRowContext(ctx, `
-			SELECT id, signal_sources FROM egress_baselines
+			SELECT id, signal_sources, exempt_only FROM egress_baselines
 			WHERE network_id = ? AND host_id = ? AND target_type = ? AND target = ? AND l4_proto = ? AND dst_port = ?`,
-			b.NetworkID, b.HostID, b.TargetType, b.Target, b.L4Proto, b.DstPort).Scan(&existingID, &existingSources)
+			b.NetworkID, b.HostID, b.TargetType, b.Target, b.L4Proto, b.DstPort).Scan(&existingID, &existingSources, &existingExempt)
 		if errors.Is(err, sql.ErrNoRows) {
 			isNew = true
 			if b.HitCount <= 0 {
@@ -954,6 +955,9 @@ func (s *Store) UpsertBaseline(ctx context.Context, b store.BaselineRecord) (boo
 		if err != nil {
 			return err
 		}
+		// The first eligible sighting of an exempt-only key is its first
+		// reviewable sighting: report it as new.
+		isNew = existingExempt && !b.ExemptOnly
 		inc := b.HitCount
 		if inc <= 0 {
 			inc = 1

@@ -147,6 +147,12 @@ type Store interface {
 	// reasons, or risk. Returns false when the review is no longer active or
 	// its evidence changed concurrently.
 	UpdateReviewEvidence(ctx context.Context, networkID, id, expectedDigest, evidenceJSON, newDigest string, at time.Time) (bool, error)
+	// UpdateReviewReasonsEvidence atomically replaces an active review's
+	// trigger reasons, risk score and evidence in one compare-and-set on
+	// (expectedVersion, expectedDigest), bumping version but not
+	// occurrence_count. Returns false when the review is no longer active or
+	// changed concurrently (callers re-read, re-merge and retry).
+	UpdateReviewReasonsEvidence(ctx context.Context, networkID, id string, expectedVersion int64, expectedDigest string, reasons []string, risk int, evidenceJSON, newDigest string, at time.Time) (bool, error)
 
 	ConsumeLLMBudget(ctx context.Context, day string, limit int) (bool, error)
 	ListReviewsPendingTriage(ctx context.Context, limit int) ([]ReviewItemRecord, error)

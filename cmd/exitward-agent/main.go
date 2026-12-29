@@ -268,12 +268,13 @@ func main() {
 			fc.sources = append(fc.sources, &fairSource{name: "dnstap", queue: dnstapRecv, estBytes: dnsEventMaxBytes})
 		}
 		if follower != nil {
-			fc.sources = append(fc.sources, &fairSource{name: "suricata_eve", read: func(maxEvents int, maxBytes int64) ([]protocol.TelemetryEvent, bool) {
+			fc.sources = append(fc.sources, &fairSource{name: "suricata_eve", read: func(maxEvents int, maxBytes int64, allowOversizeFirst bool) ([]protocol.TelemetryEvent, bool) {
 				readStart := follower.Cursor()
 				if stagedCur != nil {
 					readStart = *stagedCur
 				}
-				res, err := follower.ReadBatchFrom(readStart, maxEvents, maxBytes)
+				res, err := follower.ReadBatchLimited(readStart, suricata.ReadLimits{MaxEvents: maxEvents, MaxBytes: maxBytes,
+					EventSize: eventSize, AllowOversizeFirst: allowOversizeFirst})
 				if err != nil {
 					lastReadErr = err.Error()
 					logger.Warn("read suricata eve batch failed", "err", err)

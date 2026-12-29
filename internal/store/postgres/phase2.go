@@ -511,6 +511,18 @@ func (s *Store) UpdateReviewEvidence(ctx context.Context, networkID, id, expecte
 	return tag.RowsAffected() == 1, nil
 }
 
+func (s *Store) UpdateReviewReasonsEvidence(ctx context.Context, networkID, id string, expectedVersion int64, expectedDigest string, reasons []string, risk int, evidenceJSON, newDigest string, at time.Time) (bool, error) {
+	tag, err := s.db(ctx).Exec(ctx, `
+		UPDATE review_items SET trigger_reasons_json = $1::jsonb, risk_score = $2, evidence_json = $3::jsonb, evidence_digest = $4, version = version + 1, updated_at = $5
+		WHERE network_id = $6 AND id = $7 AND version = $8 AND evidence_digest = $9
+		  AND status IN ('new', 'enriching', 'agent_triaged', 'needs_human')`,
+		store.MarshalStringSlice(reasons), risk, evidenceJSON, newDigest, at.UTC(), networkID, id, expectedVersion, expectedDigest)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() == 1, nil
+}
+
 func (s *Store) ConsumeLLMBudget(ctx context.Context, day string, limit int) (bool, error) {
 	if _, err := s.db(ctx).Exec(ctx, `INSERT INTO llm_budget (day, used) VALUES ($1, 0) ON CONFLICT DO NOTHING`, day); err != nil {
 		return false, err

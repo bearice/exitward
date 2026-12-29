@@ -334,8 +334,17 @@ func mergeEnrichmentEvidence(evidence map[string]any, summary map[string]any, ti
 	}
 	old, _ := next["enrichment"].(map[string]any)
 	oldTI, hadTI := old["ti_matches"]
-	_, hasNewTI := summary["ti_matches"]
-	if hadTI && !hasNewTI && tiCurrent {
+	if hadTI && tiCurrent {
+		// Diff individual matches: only those absent from the current
+		// verdict move to history; still-active matches stay current.
+		current := map[string]bool{}
+		if newTI, ok := summary["ti_matches"]; ok {
+			for _, m := range anyList(newTI) {
+				if b, ok := canonicalJSON(m); ok {
+					current[string(b)] = true
+				}
+			}
+		}
 		hist, _ := next[historicalTIKey].([]any)
 		seen := map[string]bool{}
 		for _, h := range hist {
@@ -343,12 +352,10 @@ func mergeEnrichmentEvidence(evidence map[string]any, summary map[string]any, ti
 				seen[string(b)] = true
 			}
 		}
-		if list, ok := oldTI.([]any); ok {
-			for _, m := range list {
-				if b, ok := canonicalJSON(m); ok && !seen[string(b)] {
-					seen[string(b)] = true
-					hist = append(hist, m)
-				}
+		for _, m := range anyList(oldTI) {
+			if b, ok := canonicalJSON(m); ok && !current[string(b)] && !seen[string(b)] {
+				seen[string(b)] = true
+				hist = append(hist, m)
 			}
 		}
 		if len(hist) > 0 {
@@ -375,6 +382,22 @@ func mergeEnrichmentEvidence(evidence map[string]any, summary map[string]any, ti
 	}
 	after, _ := canonicalJSON(next)
 	return next, !bytes.Equal(before, after)
+}
+
+// anyList flattens a decoded or typed JSON list into generic elements.
+func anyList(v any) []any {
+	if l, ok := v.([]any); ok {
+		return l
+	}
+	b, err := json.Marshal(v)
+	if err != nil {
+		return nil
+	}
+	var out []any
+	if json.Unmarshal(b, &out) != nil {
+		return nil
+	}
+	return out
 }
 
 // maxEvidenceCASAttempts bounds read/merge/CAS retries for one review.
@@ -414,6 +437,56 @@ func (e *Engine) refreshReviewEvidence(ctx context.Context, it store.ReviewItemR
 		it = d.Item
 	}
 	return fmt.Errorf("apply enrichment: review %s evidence kept changing concurrently", it.ID)
+}
+
+// addReviewReasons escalates an active review with new enrichment reasons.
+// Reasons, risk and evidence are merged and written together under a
+// bounded read/merge/CAS loop (on version + evidence digest), so a
+// concurrent evidence or reason write is re-read and merged rather than
+// overwritten by the stale pre-read row.
+func (e *Engine) addReviewReasons(ctx context.Context, host *store.HostRecord, it store.ReviewItemRecord, reasons []string, risk int, sev string, summary map[string]any, tiCurrent bool, now time.Time) error {
+	for attempt := 0; attempt < maxEvidenceCASAttempts; attempt++ {
+		var missing []string
+		for _, r := range reasons {
+			if !slices.Contains(it.TriggerReasons, r) {
+				missing = append(missing, r)
+			}
+		}
+		if len(missing) == 0 {
+			return e.refreshReviewEvidence(ctx, it, summary, tiCurrent, now)
+		}
+		evidence := map[string]any{}
+		_ = json.Unmarshal([]byte(it.EvidenceJSON), &evidence)
+		evidence, _ = mergeEnrichmentEvidence(evidence, summary, tiCurrent)
+		evidence["host_id"] = host.ID
+		evBytes, _ := json.Marshal(evidence)
+		merged := store.MergeStringSlices(it.TriggerReasons, missing)
+		newRisk := max(it.RiskScore, risk)
+		ok, err := e.store.UpdateReviewReasonsEvidence(ctx, it.NetworkID, it.ID, it.Version, it.EvidenceDigest, merged, newRisk, string(evBytes), store.SHA256Hex(evBytes), now)
+		if err != nil {
+			return err
+		}
+		if ok {
+			trig := &anomalyTrigger{reasons: missing, risk: newRisk, severity: sev, evidence: evidence}
+			return e.enqueueReviewAlert(ctx, host, it.TargetType, it.Target, it.L4Proto, it.DstPort, trig, it.ID, evBytes, now)
+		}
+		d, err := e.store.GetReviewDetail(ctx, []string{it.NetworkID}, it.ID)
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
+			return err
+		}
+		if err != nil || !store.IsActiveReviewStatus(d.Item.Status) {
+			// Resolved meanwhile: raise a fresh review as before.
+			evidence := map[string]any{}
+			_ = json.Unmarshal([]byte(it.EvidenceJSON), &evidence)
+			evidence, _ = mergeEnrichmentEvidence(evidence, summary, tiCurrent)
+			evidence["host_id"] = host.ID
+			return e.raiseReviewAndAlert(ctx, host, it.TargetType, it.Target, it.L4Proto, it.DstPort, &anomalyTrigger{
+				reasons: missing, risk: max(it.RiskScore, risk), severity: sev, evidence: evidence,
+			}, now)
+		}
+		it = d.Item
+	}
+	return fmt.Errorf("apply enrichment: review %s kept changing concurrently", it.ID)
 }
 
 type reviewKey struct {
@@ -501,13 +574,7 @@ func (e *Engine) ApplyEnrichment(ctx context.Context, target string, rec *store.
 			if err != nil {
 				continue
 			}
-			evidence := map[string]any{}
-			_ = json.Unmarshal([]byte(it.EvidenceJSON), &evidence)
-			evidence, _ = mergeEnrichmentEvidence(evidence, summary, tiCurrent)
-			evidence["host_id"] = host.ID
-			if err := e.raiseReviewAndAlert(ctx, host, it.TargetType, it.Target, it.L4Proto, it.DstPort, &anomalyTrigger{
-				reasons: missing, risk: max(it.RiskScore, risk), severity: sev, evidence: evidence,
-			}, now); err != nil {
+			if err := e.addReviewReasons(ctx, host, it, reasons, risk, sev, summary, tiCurrent, now); err != nil {
 				return err
 			}
 		}

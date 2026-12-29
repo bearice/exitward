@@ -542,6 +542,24 @@ func (s *Store) UpdateReviewEvidence(ctx context.Context, networkID, id, expecte
 	return ok, err
 }
 
+func (s *Store) UpdateReviewReasonsEvidence(ctx context.Context, networkID, id string, expectedVersion int64, expectedDigest string, reasons []string, risk int, evidenceJSON, newDigest string, at time.Time) (bool, error) {
+	var ok bool
+	err := s.withWriteTx(ctx, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx, `
+			UPDATE review_items SET trigger_reasons_json = ?, risk_score = ?, evidence_json = ?, evidence_digest = ?, version = version + 1, updated_at = ?
+			WHERE network_id = ? AND id = ? AND version = ? AND evidence_digest = ?
+			  AND status IN ('new', 'enriching', 'agent_triaged', 'needs_human')`,
+			store.MarshalStringSlice(reasons), risk, evidenceJSON, newDigest, store.FormatTime(at), networkID, id, expectedVersion, expectedDigest)
+		if err != nil {
+			return err
+		}
+		n, _ := res.RowsAffected()
+		ok = n == 1
+		return nil
+	})
+	return ok, err
+}
+
 func (s *Store) ConsumeLLMBudget(ctx context.Context, day string, limit int) (bool, error) {
 	var ok bool
 	err := s.withWriteTx(ctx, func(tx *sql.Tx) error {
