@@ -125,6 +125,9 @@ type Store interface {
 	CountReviewItems(ctx context.Context, q ReviewQuery) (int, error)
 	// SummarizeReviews returns exact aggregate counts over q's review items.
 	SummarizeReviews(ctx context.Context, q ReviewSummaryQuery) (*ReviewSummary, error)
+	// GroupReviews buckets every review matching q by q.GroupBy (exact
+	// counts; q must be normalized by NormalizeReviewGroupQuery).
+	GroupReviews(ctx context.Context, q ReviewGroupQuery) (*ReviewGroupResult, error)
 	GetReviewDetail(ctx context.Context, networkIDs []string, reviewID string) (*ReviewDetail, error)
 
 	InsertAssessment(ctx context.Context, a AssessmentRecord) error

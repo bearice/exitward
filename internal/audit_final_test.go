@@ -244,7 +244,7 @@ func TestFinalCapAbove200(t *testing.T) {
 		}
 		e.send(t, e.flow("cap201", "192.0.2.23", target, "tcp", 41201, 8201))
 		port := 8201
-		items, err := db.ListReviewItems(ctx, store.ReviewQuery{NetworkIDs: []string{"net-p"}, HostID: "ws-2", Target: target, L4Proto: "tcp", DstPort: &port, ActiveOnly: true})
+		items, err := db.ListReviewItems(ctx, store.ReviewQuery{NetworkIDs: []string{"net-p"}, HostID: "ws-2", Target: target, L4Proto: store.StrPtr("tcp"), DstPort: &port, ActiveOnly: true})
 		if err != nil || len(items) != 1 || items[0].OccurrenceCount != 2 {
 			t.Fatalf("201st key review: %v %+v (want occurrence 2)", err, items)
 		}

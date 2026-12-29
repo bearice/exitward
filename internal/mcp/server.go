@@ -218,17 +218,27 @@ func (s *Server) visibleTools(p *authz.Principal) []map[string]any {
 			"l4_proto":    map[string]any{"type": "string"},
 			"dst_port":    map[string]any{"type": "integer"},
 		}, []string{"network_id", "host_id", "target_type", "target"}),
-		toolDef("list_review_items", "List egress review items scoped to allowed networks with keyset pagination. compact (default true) omits raw evidence_json but keeps every key field plus a bounded evidence_summary; pages are trimmed to the response budget (truncated=true) and continue via next_cursor. Returns total_count for the filter set. order/sort=risk (default) is a LIVE view: risk scores and updates that change between pages can shift rows (a promoted review may be skipped or repeated); for a complete walk use order/sort=newest (immutable created_at, id keys).", map[string]any{
-			"network_id":     map[string]any{"type": "string"},
-			"host_id":        map[string]any{"type": "string"},
-			"status":         map[string]any{"type": "string", "description": "Exact status (new, enriching, agent_triaged, needs_human, approved, denied, suppressed) or alias open/pending/active (all active), triaged (agent_triaged), resolved/closed (all terminal). Unknown values are rejected."},
-			"trigger_reason": map[string]any{"type": "string"},
-			"min_risk":       map[string]any{"type": "integer"},
-			"limit":          map[string]any{"type": "integer", "minimum": 1, "maximum": 200},
-			"cursor":         map[string]any{"type": "string", "description": "next_cursor from the previous page (same filters)."},
-			"compact":        map[string]any{"type": "boolean", "default": true},
-			"order":          map[string]any{"type": "string", "enum": []string{"risk", "newest"}, "default": "risk", "description": "risk = live view (may shift between pages); newest = immutable keys, use for complete walks."},
-			"sort":           map[string]any{"type": "string", "enum": []string{"risk", "newest"}, "description": "Alias of order."},
+		toolDef("list_review_items", "List egress review items scoped to allowed networks with keyset pagination. Accepts every group_reviews drill-down filter (role, target_type, target, domain/domains, trigger_reasons, l4_proto, dst_port, ids_sid, search). Unknown or null arguments are rejected. has_more is exact (next_cursor only when more rows exist). compact (default true) omits raw evidence_json but keeps every key field plus a bounded evidence_summary; pages are trimmed to the response budget (truncated=true) and continue via next_cursor. Returns total_count for the filter set. order/sort=risk (default) is a LIVE view: risk scores and updates that change between pages can shift rows (a promoted review may be skipped or repeated); for a complete walk use order/sort=newest (immutable created_at, id keys).", map[string]any{
+			"network_id":      map[string]any{"type": "string"},
+			"host_id":         map[string]any{"type": "string"},
+			"status":          map[string]any{"type": "string", "description": "Exact status (new, enriching, agent_triaged, needs_human, approved, denied, suppressed) or alias open/pending/active (all active), triaged (agent_triaged), resolved/closed (all terminal), all (every status, same as omitting it). Unknown values are rejected."},
+			"trigger_reason":  map[string]any{"type": "string"},
+			"trigger_reasons": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "maxItems": store.MaxFilterListLen, "description": "Every listed reason is required (AND, with trigger_reason); group_reviews filter.trigger_reasons."},
+			"domains":         map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "maxItems": store.MaxFilterListLen, "description": "Every listed domain filter must match (AND, with domain); group_reviews filter.domains."},
+			"min_risk":        map[string]any{"type": "integer", "minimum": 0, "maximum": 100},
+			"role":            map[string]any{"type": "string", "enum": store.HostRoles, "description": "Host role (a missing host counts as unknown)."},
+			"target_type":     map[string]any{"type": "string", "enum": store.ReviewTargetTypes},
+			"target":          map[string]any{"type": "string", "description": "Exact target."},
+			"domain":          map[string]any{"type": "string", "description": "Registrable domain (eTLD+1) bucket, '(raw_ip)', or an exact domain target (group_reviews group_by=domain drill-down)."},
+			"l4_proto":        map[string]any{"type": "string", "description": "Exact protocol; \"\" selects reviews with a blank protocol. Omit for any protocol."},
+			"dst_port":        map[string]any{"type": "integer", "minimum": 0, "maximum": 65535},
+			"ids_sid":         map[string]any{"type": "integer", "minimum": 0, "description": "ids_alert reviews whose winning evidence SID equals this (0 = unattributed)."},
+			"search":          map[string]any{"type": "string", "maxLength": store.MaxReviewSearchLen},
+			"limit":           map[string]any{"type": "integer", "minimum": 1, "maximum": 200},
+			"cursor":          map[string]any{"type": "string", "description": "next_cursor from the previous page (same filters)."},
+			"compact":         map[string]any{"type": "boolean", "default": true},
+			"order":           map[string]any{"type": "string", "enum": []string{"risk", "newest"}, "default": "risk", "description": "risk = live view (may shift between pages); newest = immutable keys, use for complete walks."},
+			"sort":            map[string]any{"type": "string", "enum": []string{"risk", "newest"}, "description": "Alias of order."},
 		}, nil),
 		toolDef("get_review_detail", "Get evidence, correlated external signals, and assessments for one review item.", map[string]any{
 			"review_item_id": map[string]any{"type": "string"},
@@ -252,6 +262,7 @@ func (s *Server) visibleTools(p *authz.Principal) []map[string]any {
 	tools = append(tools, s.dynamicTriageTools(p)...)
 	tools = append(tools, s.bulkTools(p)...)
 	tools = append(tools, s.hostContextTools(p)...)
+	tools = append(tools, s.reviewGroupTools()...)
 	if p.HasCapability(authz.CapTriage) {
 		tools = append(tools, toolDef("submit_triage_note", "Attach a recommendation-only assessment bound to expected_evidence_digest (does not mutate live policy).", map[string]any{
 			"review_item_id":           map[string]any{"type": "string"},
@@ -442,6 +453,9 @@ func (s *Server) executeTool(ctx context.Context, p *authz.Principal, name strin
 
 	case "list_review_items":
 		return s.listReviewItems(ctx, p, rawArgs)
+
+	case "group_reviews":
+		return s.groupReviews(ctx, p, rawArgs)
 
 	case "get_review_detail":
 		var a struct {

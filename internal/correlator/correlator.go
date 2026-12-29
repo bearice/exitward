@@ -1599,7 +1599,7 @@ func (e *Engine) activeReviewExists(ctx context.Context, host *store.HostRecord,
 	// Query the complete active-review key so the check can never be
 	// truncated by a page limit (at most one active review per key).
 	items, err := e.store.ListReviewItems(ctx, store.ReviewQuery{NetworkIDs: []string{host.NetworkID}, HostID: host.ID,
-		Target: target, TargetType: targetType, L4Proto: proto, DstPort: &port, ActiveOnly: true, Limit: 10})
+		Target: target, TargetType: targetType, L4Proto: &proto, DstPort: &port, ActiveOnly: true, Limit: 10})
 	if err != nil {
 		return false, err
 	}

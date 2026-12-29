@@ -351,3 +351,30 @@ td.sel-cell, th:first-child input[type=checkbox] { width: 28px; }
 td.sel-cell input, th input[type=checkbox] { accent-color: var(--accent); cursor: pointer; }
 .bulk-count { margin: 10px 0; font-size: 15px; }
 .bulk-sample { max-height: 160px; overflow: auto; }
+
+/* Review Inbox group_by view (Issue #14) */
+.rg-list { display: flex; flex-direction: column; }
+.rg-card { border-bottom: 1px solid var(--border); padding: 12px 16px; }
+.rg-card:last-child { border-bottom: 0; }
+.rg-head { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
+.rg-title { flex: 1 1 240px; min-width: 0; }
+.rg-title .primary { font-weight: 600; }
+.rg-stats { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; color: var(--muted); font-size: 12px; }
+.rg-stat b { color: var(--text); font-weight: 650; }
+.rg-actions { display: flex; gap: 6px; }
+.rg-samples { display: flex; gap: 4px; flex-wrap: wrap; margin-top: 6px; }
+.rg-body { margin-top: 10px; border: 1px solid var(--border); border-radius: 10px; overflow: hidden; }
+.rg-body > .muted { padding: 10px 12px; }
+.rg-more { padding: 8px 12px; border-top: 1px solid var(--border); }
+.rg-note { margin: -6px 0 12px; }
+.drill-bar { margin-top: -6px; }
+
+/* Hosts: Group by Role */
+.role-sections { display: flex; flex-direction: column; }
+.role-section { border-bottom: 1px solid var(--border); }
+.role-section:last-child { border-bottom: 0; }
+.role-head { display: flex; align-items: center; gap: 8px; width: 100%; padding: 10px 16px; background: var(--panel-2); border: 0; color: var(--text); font: inherit; font-weight: 600; cursor: pointer; text-align: left; }
+.role-head.empty { cursor: default; color: var(--muted); font-weight: 500; }
+.role-head .caret { width: 12px; color: var(--muted); }
+.count-pill { font-size: 11px; font-weight: 650; padding: 1px 8px; border-radius: 999px; border: 1px solid var(--border-2); color: var(--muted); }
+.warn-text { color: var(--high); font-weight: 600; }

@@ -1093,8 +1093,8 @@ func pgReviewWhere(q store.ReviewQuery) (where []string, args []any, idx int) {
 	if q.TargetType != "" {
 		add("target_type = $%d", q.TargetType)
 	}
-	if q.L4Proto != "" {
-		add("l4_proto = $%d", q.L4Proto)
+	if q.L4Proto != nil {
+		add("l4_proto = $%d", *q.L4Proto)
 	}
 	if q.DstPort != nil {
 		add("dst_port = $%d", *q.DstPort)
@@ -1102,11 +1102,21 @@ func pgReviewWhere(q store.ReviewQuery) (where []string, args []any, idx int) {
 	if q.MinRisk > 0 {
 		add("risk_score >= $%d", q.MinRisk)
 	}
-	if q.TriggerReason != "" {
-		add("trigger_reasons_json ? $%d", q.TriggerReason)
+	for _, reason := range q.AllTriggerReasons() {
+		add("trigger_reasons_json ? $%d", reason)
 	}
 	if q.ActiveOnly {
 		where = append(where, "status IN ('new', 'enriching', 'agent_triaged', 'needs_human')")
+	}
+	if q.Role != "" {
+		add(store.ReviewHostRoleSQL+" = $%d", q.Role)
+	}
+	// SQL supersets of the Go-side post filters (ReviewMatchesPost).
+	if q.IDSSID != nil {
+		where = append(where, "trigger_reasons_json ? 'ids_alert'")
+	}
+	for _, d := range q.Domains {
+		where = append(where, store.ReviewDomainPrefilterSQL(d))
 	}
 	return where, args, idx
 }
@@ -1116,6 +1126,16 @@ func (s *Store) CountReviewItems(ctx context.Context, q store.ReviewQuery) (int,
 		return 0, nil
 	}
 	where, args, _ := pgReviewWhere(q)
+	if q.NeedsPostFilter() {
+		n := 0
+		err := s.streamReviews(ctx, where, args, "id ASC", "evidence_json::text", "", func(r store.ReviewItemRecord, name, _ string) bool {
+			if store.ReviewMatchesPost(q, r, name) {
+				n++
+			}
+			return true
+		})
+		return n, err
+	}
 	var n int
 	err := s.db(ctx).QueryRow(ctx, `SELECT COUNT(*) FROM review_items WHERE `+strings.Join(where, " AND "), args...).Scan(&n)
 	return n, err
@@ -1152,28 +1172,85 @@ func (s *Store) ListReviewItems(ctx context.Context, q store.ReviewQuery) ([]sto
 			idx += 3
 		}
 	}
-	args = append(args, limit, reviewOffset)
-	rows, err := s.db(ctx).Query(ctx, fmt.Sprintf(`
-		SELECT id, network_id, host_id, target_type, target, l4_proto, dst_port, trigger_reasons_json::text, status, risk_score, version, evidence_digest, evidence_json::text, occurrence_count, created_at, updated_at, resolved_at, resolved_by, resolution, resolution_note
-		FROM review_items WHERE %s ORDER BY %s LIMIT $%d OFFSET $%d`,
-		strings.Join(where, " AND "), reviewOrder, idx, idx+1), args...)
+	out := make([]store.ReviewItemRecord, 0)
+	if q.NeedsPostFilter() {
+		// Go-side filters: stream candidates in order, paginate after matching.
+		skipped := 0
+		err := s.streamReviews(ctx, where, args, reviewOrder, "evidence_json::text", "", func(r store.ReviewItemRecord, name, _ string) bool {
+			if !store.ReviewMatchesPost(q, r, name) {
+				return true
+			}
+			if skipped < reviewOffset {
+				skipped++
+				return true
+			}
+			out = append(out, r)
+			return len(out) < limit
+		})
+		return out, err
+	}
+	err := s.streamReviews(ctx, where, append(args, limit, reviewOffset), reviewOrder, "evidence_json::text",
+		fmt.Sprintf("LIMIT $%d OFFSET $%d", idx, idx+1), func(r store.ReviewItemRecord, _, _ string) bool {
+			out = append(out, r)
+			return true
+		})
+	return out, err
+}
+
+// streamReviews runs one review_items query (with each row's host display
+// name and role bucket) and calls fn per row until it returns false.
+// evidenceCol is the SQL expression read into EvidenceJSON.
+func (s *Store) streamReviews(ctx context.Context, where []string, args []any, order, evidenceCol, tail string, fn func(r store.ReviewItemRecord, name, role string) bool) error {
+	rows, err := s.db(ctx).Query(ctx, `
+		SELECT id, network_id, host_id, target_type, target, l4_proto, dst_port, trigger_reasons_json::text, status, risk_score, version, evidence_digest, `+evidenceCol+`, occurrence_count, created_at, updated_at, resolved_at, resolved_by, resolution, resolution_note,
+		       `+store.ReviewHostNameSQL+`, `+store.ReviewHostRoleSQL+`
+		FROM review_items WHERE `+strings.Join(where, " AND ")+` ORDER BY `+order+" "+tail, args...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var r store.ReviewItemRecord
+		var reasonsRaw, name, role string
+		if err := rows.Scan(&r.ID, &r.NetworkID, &r.HostID, &r.TargetType, &r.Target, &r.L4Proto, &r.DstPort,
+			&reasonsRaw, &r.Status, &r.RiskScore, &r.Version, &r.EvidenceDigest, &r.EvidenceJSON,
+			&r.OccurrenceCount, &r.CreatedAt, &r.UpdatedAt, &r.ResolvedAt, &r.ResolvedBy, &r.Resolution, &r.ResolutionNote, &name, &role); err != nil {
+			return err
+		}
+		r.TriggerReasons = store.UnmarshalStringSlice(reasonsRaw)
+		if !fn(r, name, role) {
+			break
+		}
+	}
+	return rows.Err()
+}
+
+// GroupReviews streams every matching review row once (exact counts) into the
+// dialect-neutral store.ReviewGrouper.
+func (s *Store) GroupReviews(ctx context.Context, q store.ReviewGroupQuery) (*store.ReviewGroupResult, error) {
+	if err := store.NormalizeReviewGroupQuery(&q); err != nil {
+		return nil, err
+	}
+	g := store.NewReviewGrouper(q)
+	if len(q.NetworkIDs) == 0 {
+		return g.Finish(), nil
+	}
+	rq := q.RowQuery()
+	where, args, _ := pgReviewWhere(rq)
+	evidence := "''"
+	if q.ReadsIDSEvidence() {
+		evidence = "CASE WHEN trigger_reasons_json ? 'ids_alert' THEN evidence_json::text ELSE '' END"
+	}
+	err := s.streamReviews(ctx, where, args, "id ASC", evidence, "", func(r store.ReviewItemRecord, name, role string) bool {
+		if store.ReviewMatchesPost(rq, r, name) {
+			g.Add(r, name, role)
+		}
+		return true
+	})
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	out := make([]store.ReviewItemRecord, 0)
-	for rows.Next() {
-		var r store.ReviewItemRecord
-		var reasonsRaw string
-		if err := rows.Scan(&r.ID, &r.NetworkID, &r.HostID, &r.TargetType, &r.Target, &r.L4Proto, &r.DstPort,
-			&reasonsRaw, &r.Status, &r.RiskScore, &r.Version, &r.EvidenceDigest, &r.EvidenceJSON,
-			&r.OccurrenceCount, &r.CreatedAt, &r.UpdatedAt, &r.ResolvedAt, &r.ResolvedBy, &r.Resolution, &r.ResolutionNote); err != nil {
-			return nil, err
-		}
-		r.TriggerReasons = store.UnmarshalStringSlice(reasonsRaw)
-		out = append(out, r)
-	}
-	return out, rows.Err()
+	return g.Finish(), nil
 }
 
 func (s *Store) GetReviewDetail(ctx context.Context, networkIDs []string, reviewID string) (*store.ReviewDetail, error) {

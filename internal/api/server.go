@@ -61,6 +61,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/flows", s.handleListFlows)
 	mux.HandleFunc("GET /api/v1/reviews", s.handleListReviews)
 	mux.HandleFunc("GET /api/v1/reviews/{id}", s.handleGetReview)
+	s.registerReviewGroups(mux)
 	mux.HandleFunc("GET /api/v1/policies", s.handleListPolicies)
 	mux.HandleFunc("GET /api/v1/audit", s.handleListAudit)
 	s.registerPhase2(mux)
@@ -272,21 +273,27 @@ func (s *Server) handleListReviews(w http.ResponseWriter, r *http.Request) {
 		}
 		nets = []string{qNet}
 	}
-	items, err := s.store.ListReviewItems(r.Context(), store.ReviewQuery{
-		NetworkIDs:    nets,
-		HostID:        r.URL.Query().Get("host_id"),
-		Status:        r.URL.Query().Get("status"),
-		TriggerReason: r.URL.Query().Get("trigger_reason"),
-		TargetType:    r.URL.Query().Get("target_type"),
-		MinRisk:       parseIntParam(r, "min_risk", 0),
-		Limit:         parseIntParam(r, "limit", 50),
-		Offset:        parseIntParam(r, "offset", 0),
-	})
+	q := store.ReviewQuery{NetworkIDs: nets}
+	// Strict filters: status (exact or alias), host_id, target_type, every
+	// GET /api/v1/reviews/groups drill-down filter, min_risk/limit/offset.
+	if !reviewListFilters(w, r, &q) {
+		return
+	}
+	items, err := s.store.ListReviewItems(r.Context(), q)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+	out := map[string]any{"items": items}
+	if r.URL.Query().Get("with_total") == "1" {
+		total, err := s.store.CountReviewItems(r.Context(), q)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		out["total_count"] = total
+	}
+	writeJSON(w, http.StatusOK, out)
 }
 
 func (s *Server) handleGetReview(w http.ResponseWriter, r *http.Request) {
