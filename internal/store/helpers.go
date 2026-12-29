@@ -235,3 +235,41 @@ func MACFromHostID(id string) (string, bool) {
 	}
 	return strings.Join(parts, ":"), true
 }
+
+// MarshalIntSlice encodes ints as a JSON array ("[]" for nil).
+func MarshalIntSlice(v []int) string {
+	if len(v) == 0 {
+		return "[]"
+	}
+	b, _ := json.Marshal(v)
+	return string(b)
+}
+
+// UnmarshalIntSlice decodes a JSON int array, returning an empty slice on error.
+func UnmarshalIntSlice(raw string) []int {
+	out := []int{}
+	_ = json.Unmarshal([]byte(raw), &out)
+	if out == nil {
+		out = []int{}
+	}
+	return out
+}
+
+// MarshalStringList encodes strings as a JSON array preserving order ("[]" for nil).
+func MarshalStringList(v []string) string {
+	if len(v) == 0 {
+		return "[]"
+	}
+	b, _ := json.Marshal(v)
+	return string(b)
+}
+
+// UnmarshalStringList decodes a JSON string array, returning an empty slice on error.
+func UnmarshalStringList(raw string) []string {
+	out := []string{}
+	_ = json.Unmarshal([]byte(raw), &out)
+	if out == nil {
+		out = []string{}
+	}
+	return out
+}

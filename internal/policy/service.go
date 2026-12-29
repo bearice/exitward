@@ -30,6 +30,9 @@ type Service struct {
 	signer *Signer
 	cfg    config.PolicyConfig
 	now    func() time.Time
+	// triage holds the static YAML triage defaults used to render the
+	// effective per-network triage settings (see SetTriageDefaults).
+	triage config.TriageConfig
 }
 
 func NewService(st store.Store, signer *Signer, cfg config.PolicyConfig) *Service {

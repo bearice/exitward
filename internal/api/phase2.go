@@ -26,6 +26,7 @@ func (s *Server) registerPhase2(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/reviews/{id}/triage", s.handleTriageReview)
 	mux.HandleFunc("POST /api/v1/hosts/{network_id}/{host_id}/mode", s.handleSetHostMode)
 	s.registerSuppressions(mux)
+	s.registerDynamicTriage(mux)
 	mux.HandleFunc("POST /api/v1/hosts/{network_id}/{host_id}/merge", s.handleMergeHost)
 	mux.HandleFunc("POST /api/v1/hosts/{network_id}/{host_id}/profile", s.handleUpdateHost)
 }
@@ -182,6 +183,7 @@ func (s *Server) handleWhoAmI(w http.ResponseWriter, r *http.Request) {
 		"features": map[string]bool{
 			"policy_writes":       s.policy != nil,
 			"signal_suppressions": s.policy != nil,
+			"dynamic_triage":      s.policy != nil,
 			"enrichment":          s.enricher != nil,
 			"llm_triage":          s.cfg.LLM.Enabled,
 		},

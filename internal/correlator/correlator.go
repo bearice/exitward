@@ -15,6 +15,7 @@ import (
 	"github.com/bearice/exitward/internal/authz"
 	"github.com/bearice/exitward/internal/config"
 	"github.com/bearice/exitward/internal/domain"
+	"github.com/bearice/exitward/internal/dyntriage"
 	"github.com/bearice/exitward/internal/protocol"
 	"github.com/bearice/exitward/internal/store"
 	"github.com/bearice/exitward/internal/suppression"
@@ -61,12 +62,6 @@ type ExportedAnomaly struct {
 	Evidence   map[string]any
 }
 
-type compiledExempt struct {
-	rule      config.FlowExemptRule
-	srcRanges []config.PortRange
-	dstRanges []config.PortRange
-}
-
 // cidrHost maps a configured static_hosts[].cidrs prefix onto its logical host.
 type cidrHost struct {
 	prefix netip.Prefix
@@ -80,8 +75,8 @@ type Engine struct {
 	macToHost    map[string]map[string]string // network_id -> lowercase MAC -> host_id
 	cidrHosts    map[string][]cidrHost        // network_id -> cidr_map, most-specific first
 	ignoreSIDs   map[int]struct{}
-	exempt       []compiledExempt
-	beacon       config.BeaconConfig
+	exempt       []dyntriage.CompiledExemption // static YAML triage.exempt_flows (read-only fallback)
+	triageYAML   dyntriage.Effective           // static YAML triage defaults
 	networkIDs   []string
 	// tiNetworks lists networks with a read-only external decision feed
 	// (crowdsec_lapi); ti_hit lookups are skipped entirely elsewhere.
@@ -134,14 +129,7 @@ func New(st store.Store, cfg *config.ServerConfig) *Engine {
 	for _, sid := range cfg.Triage.IgnoreAlertSIDs {
 		ignoreSIDs[sid] = struct{}{}
 	}
-	exempt := make([]compiledExempt, 0, len(cfg.Triage.ExemptFlows))
-	for _, r := range cfg.Triage.ExemptFlows {
-		ce := compiledExempt{rule: r}
-		// Config validation rejects malformed ranges at load; ignore here defensively.
-		ce.srcRanges, _ = config.ParsePortRanges(r.SrcPortRanges)
-		ce.dstRanges, _ = config.ParsePortRanges(r.DstPortRanges)
-		exempt = append(exempt, ce)
-	}
+	exempt := dyntriage.CompileStatic(cfg.Triage.ExemptFlows)
 	netSet := map[string]struct{}{}
 	for _, n := range cfg.Networks {
 		netSet[n.ID] = struct{}{}
@@ -171,7 +159,7 @@ func New(st store.Store, cfg *config.ServerConfig) *Engine {
 		cidrHosts:    cidrHosts,
 		ignoreSIDs:   ignoreSIDs,
 		exempt:       exempt,
-		beacon:       cfg.Triage.Beacon.WithDefaults(),
+		triageYAML:   dyntriage.Defaults(cfg.Triage),
 		networkIDs:   nets,
 	}
 }
@@ -237,6 +225,9 @@ func (e *Engine) ProcessBatch(ctx context.Context, agent *authz.AgentPrincipal, 
 		// Active suppressions are loaded lazily at most once per batch (fresh
 		// for every batch, so there is no cross-batch staleness).
 		txCtx = context.WithValue(txCtx, batchSuppressionsKey{}, &batchSuppressions{})
+		// DB flow exemptions and per-network triage settings follow the same
+		// lazy once-per-batch discipline (no per-event queries).
+		txCtx = withBatchTriage(txCtx)
 		dup, err := e.store.BeginIngestBatch(txCtx, agent.AgentID, batch.BootEpoch, batch.BatchSeq, batch.PayloadSHA256, len(batch.Events))
 		if err != nil {
 			return err
@@ -445,7 +436,11 @@ func (e *Engine) processEvent(ctx context.Context, agent *authz.AgentPrincipal, 
 			return err
 		}
 		l4 := config.NormalizeL4Proto(ev.L7.L4Proto)
-		if exempt, skipBase := e.matchExemptFlow(agent.NetworkID, host.ID, l4, ev.L7.SrcPort, ev.L7.DstPort); exempt {
+		exempt, skipBase, err := e.matchExemptFlow(ctx, agent.NetworkID, host, l4, ev.L7.SrcPort, ev.L7.DstPort)
+		if err != nil {
+			return err
+		}
+		if exempt {
 			if skipBase {
 				return nil
 			}
@@ -542,7 +537,11 @@ func (e *Engine) processEvent(ctx context.Context, agent *authz.AgentPrincipal, 
 		}
 
 		if missingSNI {
-			if ev.L7.AppProto == "quic" && e.cfg.Triage.SuppressQUICNoSNI {
+			ts, err := e.triageSettings(ctx, agent.NetworkID)
+			if err != nil {
+				return err
+			}
+			if ev.L7.AppProto == "quic" && ts.SuppressQUICNoSNI {
 				suppress = true
 				sigSrc = "quic_no_sni"
 			} else {
@@ -589,7 +588,11 @@ func (e *Engine) processEvent(ctx context.Context, agent *authz.AgentPrincipal, 
 
 		fl := *ev.Flow
 		fl.L4Proto = config.NormalizeL4Proto(fl.L4Proto)
-		if exempt, skipBase := e.matchExemptFlow(agent.NetworkID, host.ID, fl.L4Proto, fl.SrcPort, fl.DstPort); exempt {
+		exempt, skipBase, err := e.matchExemptFlow(ctx, agent.NetworkID, host, fl.L4Proto, fl.SrcPort, fl.DstPort)
+		if err != nil {
+			return err
+		}
+		if exempt {
 			if skipBase {
 				return nil
 			}
@@ -944,6 +947,7 @@ func (e *Engine) ReconcilePending(ctx context.Context, now time.Time) error {
 
 	var firstErr error
 	_ = e.store.WithBatchTx(ctx, func(txCtx context.Context) error {
+		txCtx = withBatchTriage(txCtx)
 		for _, p := range due {
 			dstAddr, ok := domain.CanonicalIP(p.flow.DstIP)
 			if !ok {
@@ -1006,12 +1010,16 @@ func (e *Engine) finalizeRawIPFlow(ctx context.Context, host *store.HostRecord, 
 	if !ok {
 		return nil
 	}
-	if e.cfg.Triage.SuppressZeroReplyRawIP && isRejectedTCPProbe(fl) {
+	ts, err := e.triageSettings(ctx, host.NetworkID)
+	if err != nil {
+		return err
+	}
+	if ts.SuppressZeroReplyRawIP && isRejectedTCPProbe(fl) {
 		// Unanswered SYN retries and firewall-rejected (single RST) TCP attempts never
 		// complete a handshake and cannot carry SNI; skip high-risk raw_ip reviews.
 		return nil
 	}
-	if e.isLowRiskRawIPPort(fl.L4Proto, fl.DstPort) {
+	if ts.IsLowRiskRawIPPort(fl.L4Proto, fl.DstPort) {
 		// Infrastructure protocols like NTP (udp/123) or ICMP ping are recorded in baselines
 		// without escalating to raw_ip or first_seen alerts.
 		return e.recordObservation(ctx, host, "raw_ip", dstAddr.String(), fl.L4Proto, fl.DstPort, "flow_only", deltaOut, deltaIn, fl.DurationSec, flowStart, false, true, nil)
@@ -1040,60 +1048,20 @@ func (e *Engine) finalizeRawIPFlow(ctx context.Context, host *store.HostRecord, 
 	return e.scoreBeacon(ctx, host, "raw_ip", dstAddr.String(), fl.L4Proto, fl.DstPort, flowStart, fl.DurationSec, inserted)
 }
 
-func (e *Engine) matchExemptFlow(networkID, hostID, proto string, srcPort, dstPort int) (bool, bool) {
-	proto = config.NormalizeL4Proto(proto)
-	for _, ce := range e.exempt {
-		r := ce.rule
-		if r.NetworkID != "" && r.NetworkID != networkID {
-			continue
-		}
-		if r.HostID != "" && r.HostID != hostID {
-			continue
-		}
-		rp := config.NormalizeL4Proto(r.Proto)
-		if rp != "" && rp != "any" && rp != proto {
-			continue
-		}
-		if !portMatches(r.SrcPorts, ce.srcRanges, srcPort) {
-			continue
-		}
-		if !portMatches(r.DstPorts, ce.dstRanges, dstPort) {
-			continue
-		}
-		return true, r.ShouldSkipBaseline()
+// matchExemptFlow combines static YAML triage.exempt_flows (first) with the
+// network's active DB flow_exemptions (loaded at most once per batch).
+func (e *Engine) matchExemptFlow(ctx context.Context, networkID string, host *store.HostRecord, proto string, srcPort, dstPort int) (bool, bool, error) {
+	if ce, ok := dyntriage.FirstMatch(e.exempt, networkID, host, proto, srcPort, dstPort); ok {
+		return true, ce.SkipBaseline, nil
 	}
-	return false, false
-}
-
-// portMatches is true when no port constraint is configured, or the port is
-// listed explicitly or falls in any inclusive range.
-func portMatches(list []int, ranges []config.PortRange, port int) bool {
-	if len(list) == 0 && len(ranges) == 0 {
-		return true
+	dbRules, err := e.activeExemptions(ctx, networkID)
+	if err != nil {
+		return false, false, err
 	}
-	if intSliceContains(list, port) {
-		return true
+	if ce, ok := dyntriage.FirstMatch(dbRules, networkID, host, proto, srcPort, dstPort); ok {
+		return true, ce.SkipBaseline, nil
 	}
-	for _, r := range ranges {
-		if r.Contains(port) {
-			return true
-		}
-	}
-	return false
-}
-
-func (e *Engine) isLowRiskRawIPPort(proto string, dstPort int) bool {
-	proto = config.NormalizeL4Proto(proto)
-	for _, r := range e.cfg.Triage.RawIPLowRiskPorts {
-		rp := config.NormalizeL4Proto(r.Proto)
-		if rp != "" && rp != "any" && rp != proto {
-			continue
-		}
-		if r.DstPort == dstPort {
-			return true
-		}
-	}
-	return false
+	return false, false, nil
 }
 
 func intSliceContains(list []int, target int) bool {
@@ -1257,7 +1225,11 @@ func (e *Engine) recordObservation(ctx context.Context, host *store.HostRecord, 
 	if forceReview && trig != nil {
 		return e.raiseReviewAndAlert(ctx, host, targetType, target, proto, port, trig, obsAt)
 	}
-	if isNew && host.Mode == "observe" && !e.cfg.Triage.ReviewFirstSeenInObserve {
+	ts, err := e.triageSettings(ctx, host.NetworkID)
+	if err != nil {
+		return err
+	}
+	if isNew && host.Mode == "observe" && !ts.ReviewFirstSeenInObserve {
 		// observe mode is visibility-only: new destinations are baselined silently.
 		// Deterministic anomalies (raw_ip, no_sni, ids_alert, beacon, overflow) still raise.
 		return nil

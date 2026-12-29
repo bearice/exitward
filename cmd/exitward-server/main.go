@@ -74,6 +74,7 @@ func main() {
 		os.Exit(1)
 	}
 	policySvc := policy.NewService(st, signer, cfg.Policy)
+	policySvc.SetTriageDefaults(cfg.Triage)
 	logger.Info("policy signer ready", "key_id", signer.KeyID(), "note", policy.DesiredOnlyNote)
 
 	var wg sync.WaitGroup
@@ -194,6 +195,11 @@ func main() {
 					logger.Warn("signal suppression expiry reaper failed", "err", err)
 				} else if n > 0 {
 					logger.Info("expired signal suppressions (audit only; egress policy unchanged)", "count", n)
+				}
+				if n, err := policySvc.ReapExpiredFlowExemptions(ctx); err != nil {
+					logger.Warn("flow exemption expiry reaper failed", "err", err)
+				} else if n > 0 {
+					logger.Info("expired flow exemptions (audit only; egress policy unchanged)", "count", n)
 				}
 				if n, err := policySvc.RelayOutbox(ctx); err != nil {
 					logger.Warn("policy outbox relay failed", "err", err)

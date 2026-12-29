@@ -89,6 +89,19 @@ type Store interface {
 	// targetIP (scope range), or targetDomain exactly (scope domain).
 	MatchExternalDecisions(ctx context.Context, networkID, targetIP, targetDomain string, now time.Time) ([]ExternalDecisionRecord, error)
 
+	// ---- Dynamic triage (control-plane; never egress policy) ----
+
+	GetFlowExemption(ctx context.Context, networkID, id string) (*FlowExemptionRecord, error)
+	ListFlowExemptions(ctx context.Context, q FlowExemptionQuery) ([]FlowExemptionRecord, error)
+	// ListActiveFlowExemptions returns non-revoked exemptions with expires_at NULL or > now (oldest first).
+	ListActiveFlowExemptions(ctx context.Context, networkID string, now time.Time) ([]FlowExemptionRecord, error)
+	// GetNetworkTriageSettings returns ErrNotFound when the network has no DB overrides.
+	GetNetworkTriageSettings(ctx context.Context, networkID string) (*NetworkTriageSettingsRecord, error)
+	GetAgentAlertFilter(ctx context.Context, networkID, id string) (*AgentAlertFilterRecord, error)
+	ListAgentAlertFilters(ctx context.Context, q AgentAlertFilterQuery) ([]AgentAlertFilterRecord, error)
+	// ListActiveAgentAlertFilters returns non-revoked filters ordered by (created_at, id).
+	ListActiveAgentAlertFilters(ctx context.Context, networkID string) ([]AgentAlertFilterRecord, error)
+
 	UpsertBaseline(ctx context.Context, b BaselineRecord) (isNew bool, err error)
 	BaselineExists(ctx context.Context, networkID, hostID, targetType, target, l4Proto string, dstPort int) (bool, error)
 	CountNewBaselinesSince(ctx context.Context, networkID, hostID string, since time.Time) (int, error)
@@ -182,4 +195,18 @@ type PolicyTx interface {
 	// ExpireSignalSuppressions marks every elapsed, non-revoked suppression as
 	// revoked by "expiry-reaper" at now and returns the transitioned rows.
 	ExpireSignalSuppressions(ctx context.Context, now time.Time) ([]SignalSuppressionRecord, error)
+
+	InsertFlowExemption(ctx context.Context, rec FlowExemptionRecord) error
+	GetFlowExemption(ctx context.Context, networkID, id string) (*FlowExemptionRecord, error)
+	RevokeFlowExemption(ctx context.Context, networkID, id, revokedBy string, revokedAt time.Time) error
+	// ExpireFlowExemptions marks every elapsed, non-revoked exemption as
+	// revoked by "expiry-reaper" at now and returns the transitioned rows.
+	ExpireFlowExemptions(ctx context.Context, now time.Time) ([]FlowExemptionRecord, error)
+
+	GetNetworkTriageSettings(ctx context.Context, networkID string) (*NetworkTriageSettingsRecord, error)
+	PutNetworkTriageSettings(ctx context.Context, rec NetworkTriageSettingsRecord) error
+
+	InsertAgentAlertFilter(ctx context.Context, rec AgentAlertFilterRecord) error
+	GetAgentAlertFilter(ctx context.Context, networkID, id string) (*AgentAlertFilterRecord, error)
+	RevokeAgentAlertFilter(ctx context.Context, networkID, id, revokedBy string, revokedAt time.Time) error
 }

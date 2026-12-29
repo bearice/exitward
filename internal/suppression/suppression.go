@@ -54,6 +54,9 @@ var (
 	protectedRoles = map[string]bool{"infra": true, "iot": true, "server": true}
 )
 
+// ValidRole reports whether r is a known host role scope id.
+func ValidRole(r string) bool { return validRoles[r] }
+
 // Spec is the caller-supplied shape of a suppression.
 type Spec struct {
 	Source      string `json:"source"`

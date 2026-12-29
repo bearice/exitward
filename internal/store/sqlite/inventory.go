@@ -307,6 +307,9 @@ func (p *policyTx) MergeHost(ctx context.Context, networkID, sourceID, targetID 
 	if err := exec(nil, `UPDATE signal_suppressions SET scope_id = ? WHERE network_id = ? AND scope_type = 'host' AND scope_id = ?`, targetID, networkID, sourceID); err != nil {
 		return st, err
 	}
+	if err := exec(&st.ExemptionsMoved, `UPDATE flow_exemptions SET scope_id = ? WHERE network_id = ? AND scope_type = 'host' AND scope_id = ?`, targetID, networkID, sourceID); err != nil {
+		return st, err
+	}
 
 	// 5. Drop the now-empty source and touch the target.
 	var del int64

@@ -26,6 +26,7 @@
     gateways: { title: 'Gateways', view: viewGateways },
     policies: { title: 'Policies', view: viewPolicies },
     suppressions: { title: 'Signal Suppressions', view: viewSuppressions },
+    triage: { title: 'Triage Rules', view: viewTriageRules },
     audit: { title: 'Audit Log', view: viewAudit },
   };
 
@@ -262,7 +263,7 @@
       x.verdict_before || x.verdict_after ? h('span', { class: 'mono' }, `${x.verdict_before || '—'} → ${x.verdict_after || '—'}`) : null)),
     (pv.affected_hosts || []).length > rows.length ? h('div', { class: 'muted small' }, `…and ${pv.affected_hosts.length - rows.length} more`) : null);
   }
-  const isSuppressionOp = op => /signal_suppression/.test(op || '');
+  const isSuppressionOp = op => /signal_suppression|flow_exemption|agent_alert_filter|triage_settings/.test(op || '');
   // Two-step protected-host confirmation. Resolves true to proceed.
   function confirmProtected(pv) {
     return new Promise(resolve => {
@@ -278,7 +279,7 @@
           : `This ${pv.operation} changes the desired policy for protected host(s): ${(pv.protected_hosts || []).join(', ')}.`),
         h('div', null, pv.summary || ''),
         isSuppressionOp(pv.operation) ? null : section('Affected hosts', impactList(pv)),
-        h('div', { class: 'muted small' }, `State version ${pv.state_version}. The confirmation is single-use, bound to this exact operation and state, and expires ${pv.confirmation_expires_at ? fmtRel(pv.confirmation_expires_at) : 'soon'}. ${isSuppressionOp(pv.operation) ? SUPPRESS_NOTE : DESIRED_NOTE + '.'}`),
+        h('div', { class: 'muted small' }, `State version ${pv.state_version}. The confirmation is single-use, bound to this exact operation and state, and expires ${pv.confirmation_expires_at ? fmtRel(pv.confirmation_expires_at) : 'soon'}. ${isSuppressionOp(pv.operation) ? (/signal_suppression/.test(pv.operation) ? SUPPRESS_NOTE : TRIAGE_NOTE) : DESIRED_NOTE + '.'}`),
         h('label', { class: 'check' }, ack, ' I understand this affects protected hosts'),
         h('div', { class: 'actions' }, h('button', { class: 'btn', onclick: () => done(false) }, 'Cancel'), go));
     });
@@ -1400,6 +1401,182 @@
       h('div', { class: 'card' }, h('div', { class: 'card-body rev-card' }, badge(SUPPRESS_NOTE, 'b-info'))),
       h('div', null, h('div', { class: 'toolbar' }, h('label', { class: 'check' }, toggle, ' Show inactive / revoked'), h('span', { class: 'spacer' }), search),
         h('div', { class: 'card' }, tableBox)));
+  }
+
+  // ------------------------------------------------------------------ dynamic triage rules (migration 0007)
+  const TRIAGE_NOTE = 'Triage rules shape review / alert creation only. Egress policy is unchanged (no state version bump, no signed revision).';
+  const EXEMPT_TTLS = [[0, 'Permanent'], [24 * 3600, '24 hours'], [7 * 24 * 3600, '7 days'], [30 * 24 * 3600, '30 days']];
+  const PROTOS = [['any', 'any'], ['tcp', 'tcp'], ['udp', 'udp'], ['icmp', 'icmp'], ['icmpv6', 'icmpv6']];
+  const canTriageAdmin = () => canWrite() && !!(state.me.features && state.me.features.dynamic_triage) && can('policy_admin');
+  const csvList = v => String(v || '').split(',').map(x => x.trim()).filter(Boolean);
+  const csvInts = v => csvList(v).map(x => parseInt(x, 10)).filter(n => Number.isFinite(n));
+  const triageNets = () => (state.net ? [state.net] : (state.me && state.me.networks) || state.networks.slice());
+  const portsText = (list, ranges) => [...(list || []).map(String), ...(ranges || [])].join(', ') || 'any';
+  function activeState(r) {
+    if (r.revoked_at) return r.revoked_by === 'expiry-reaper' ? badge('expired', 'b-mute') : badge('revoked', 'b-mute', r.revoked_by ? 'by ' + r.revoked_by : undefined);
+    if (r.expires_at && parseTs(r.expires_at) < Date.now()) return badge('expired', 'b-mute');
+    if (r.expires_at) return badge('expires ' + fmtRel(r.expires_at), 'b-med');
+    return badge('active', 'b-ok');
+  }
+  function revokeButton(label, path, r, note) {
+    return h('button', { class: 'btn btn-sm btn-danger', onclick: async e => {
+      e.stopPropagation();
+      const v = await promptModal({ title: label, submit: 'Revoke', fields: [{ key: 'reason', label: 'Reason', type: 'textarea' }], note });
+      if (!v) return;
+      const res = await policyWrite('POST', path, { network_id: r.network_id, reason: v.reason }, { success: 'Revoked' });
+      if (res) render({ silent: true });
+    } }, 'Revoke');
+  }
+  async function exemptionsCard(signal, inactive) {
+    const data = await api('/api/v1/exemptions', { ...netParam(), include_inactive: inactive ? 'true' : '' }, signal);
+    const rows = (data.exemptions || []).filter(inNet);
+    const create = async () => {
+      const nets = triageNets();
+      const v = await promptModal({ title: 'New flow exemption', submit: 'Create', note: 'At least one port or port range is required. Protected hosts, network scope and infra / iot / server roles require two-step confirmation. ' + TRIAGE_NOTE, fields: [
+        { key: 'network_id', label: 'Network', type: 'select', options: nets.map(n => [n, n]), value: nets[0] },
+        { key: 'scope_type', label: 'Scope', type: 'select', options: [['host', 'Host'], ['role', 'Role'], ['network', 'Whole network']], value: 'host' },
+        { key: 'scope_id', label: 'Scope ID (host id / role; empty for network)' },
+        { key: 'proto', label: 'Protocol', type: 'select', options: PROTOS, value: 'udp' },
+        { key: 'src_ports', label: 'Source ports (comma separated)' },
+        { key: 'dst_ports', label: 'Destination ports (comma separated)' },
+        { key: 'src_port_ranges', label: 'Source port ranges (e.g. 30300-30599)' },
+        { key: 'dst_port_ranges', label: 'Destination port ranges' },
+        { key: 'skip_baseline', label: 'Baseline', type: 'select', options: [['true', 'Skip baseline entirely (P2P / high cardinality)'], ['false', 'Record baseline, never raise reviews']], value: 'true' },
+        { key: 'ttl_sec', label: 'Duration', type: 'select', options: EXEMPT_TTLS.map(([s, l]) => [String(s), l]), value: '0' },
+        { key: 'reason', label: 'Reason', type: 'textarea', required: true },
+      ] });
+      if (!v) return;
+      const body = { network_id: v.network_id, scope_type: v.scope_type, scope_id: v.scope_id.trim(), proto: v.proto,
+        src_ports: csvInts(v.src_ports), dst_ports: csvInts(v.dst_ports), src_port_ranges: csvList(v.src_port_ranges), dst_port_ranges: csvList(v.dst_port_ranges),
+        skip_baseline: v.skip_baseline === 'true', ttl_sec: Number(v.ttl_sec), reason: v.reason.trim() };
+      if (await policyWrite('POST', '/api/v1/exemptions', body, { success: 'Exemption created' })) render({ silent: true });
+    };
+    const table = dataTable({
+      id: 'exemptions', rows, empty: inactive ? 'No flow exemptions.' : 'No active DB flow exemptions.' + (data.static_exempt_flows ? ` ${data.static_exempt_flows} static YAML exempt_flows also apply.` : ''),
+      columns: [
+        { key: 'scope', label: 'Scope', sort: r => r.scope_type + r.scope_id, render: r => h('div', null, h('div', null, r.scope_type), h('div', { class: 'secondary' }, r.scope_id + ' @ ' + r.network_id)) },
+        { key: 'proto', label: 'Proto', sort: r => r.proto, render: r => h('span', { class: 'mono' }, r.proto) },
+        { key: 'src', label: 'Src ports', render: r => h('span', { class: 'mono' }, portsText(r.src_ports, r.src_port_ranges)) },
+        { key: 'dst', label: 'Dst ports', render: r => h('span', { class: 'mono' }, portsText(r.dst_ports, r.dst_port_ranges)) },
+        { key: 'base', label: 'Baseline', render: r => r.skip_baseline ? badge('skipped', 'b-mute') : badge('recorded', 'b-info') },
+        { key: 'state', label: 'State', render: activeState },
+        { key: 'reason', label: 'Reason', render: r => h('div', { class: 'trunc', title: r.reason }, r.reason || '—') },
+        { key: 'by', label: 'Created', sort: r => r.created_at, render: r => h('div', null, timeEl(r.created_at), h('div', { class: 'secondary' }, r.created_by)) },
+        { key: 'ops', label: '', render: r => !r.revoked_at && canTriageAdmin() ? revokeButton('Revoke flow exemption', `/api/v1/exemptions/${encodeURIComponent(r.id)}/revoke`, r,
+          `${r.scope_type} ${r.scope_id} · ${r.proto} src ${portsText(r.src_ports, r.src_port_ranges)} dst ${portsText(r.dst_ports, r.dst_port_ranges)}. Matching flows will raise reviews again.`) : null },
+      ],
+    });
+    return card('Flow exemptions', table, { flush: true, actions: canTriageAdmin() ? h('button', { class: 'btn btn-sm btn-primary', onclick: create }, 'New exemption') : null });
+  }
+  async function triageSettingsCard(signal, netId) {
+    if (!netId) return card('Triage settings', emptyState('Select a network to view its triage settings.'));
+    const data = await api(`/api/v1/networks/${encodeURIComponent(netId)}/triage-settings`, null, signal);
+    const v = data.triage_settings || {};
+    const eff = v.effective || {}, def = v.defaults || {}, ov = v.overrides || {};
+    const ob = ov.beacon || {};
+    const boolText = b => (b ? 'yes' : 'no');
+    const portRules = list => (list || []).map(r => `${r.proto || 'any'}/${r.dst_port}`).join(', ') || '—';
+    const row = (label, effVal, defVal, overridden) => h('tr', null, h('td', null, label), h('td', { class: 'mono' }, effVal),
+      h('td', { class: 'mono muted' }, defVal), h('td', null, overridden ? badge('db override', 'b-info') : badge('yaml', 'b-mute')));
+    const eb = eff.beacon || {}, db = def.beacon || {};
+    const table = h('div', { class: 'table-wrap' }, h('table', null,
+      h('thead', null, h('tr', null, h('th', null, 'Setting'), h('th', null, 'Effective'), h('th', null, 'YAML default'), h('th', null, 'Source'))),
+      h('tbody', null,
+        row('raw_ip_low_risk_ports', portRules(eff.raw_ip_low_risk_ports), portRules(def.raw_ip_low_risk_ports), ov.raw_ip_low_risk_ports !== undefined),
+        row('suppress_zero_reply_raw_ip', boolText(eff.suppress_zero_reply_raw_ip), boolText(def.suppress_zero_reply_raw_ip), ov.suppress_zero_reply_raw_ip !== undefined),
+        row('suppress_quic_no_sni', boolText(eff.suppress_quic_no_sni), boolText(def.suppress_quic_no_sni), ov.suppress_quic_no_sni !== undefined),
+        row('review_first_seen_in_observe', boolText(eff.review_first_seen_in_observe), boolText(def.review_first_seen_in_observe), ov.review_first_seen_in_observe !== undefined),
+        ...['enabled', 'min_samples', 'min_interval_sec', 'max_cv', 'score_threshold', 'long_tunnel_sec'].map(k =>
+          row('beacon.' + k, String(eb[k]), String(db[k]), ob[k] !== undefined)))));
+    const triBool = (key, cur) => ({ key, label: key, type: 'select', value: cur === undefined ? '' : String(cur),
+      options: [['', 'Inherit YAML default'], ['true', 'Enabled'], ['false', 'Disabled']] });
+    const edit = async () => {
+      const r = await promptModal({ title: `Triage settings · ${netId}`, submit: 'Save', note: 'Empty / “Inherit” fields fall back to the YAML triage defaults. ' + TRIAGE_NOTE, fields: [
+        { key: 'raw_ip_low_risk_ports', label: 'raw_ip_low_risk_ports (proto/port, comma separated; empty = inherit; "none" = empty list)',
+          value: ov.raw_ip_low_risk_ports === undefined ? '' : (ov.raw_ip_low_risk_ports.length ? portRules(ov.raw_ip_low_risk_ports) : 'none') },
+        triBool('suppress_zero_reply_raw_ip', ov.suppress_zero_reply_raw_ip),
+        triBool('suppress_quic_no_sni', ov.suppress_quic_no_sni),
+        triBool('review_first_seen_in_observe', ov.review_first_seen_in_observe),
+        triBool('beacon.enabled', ob.enabled),
+        ...['min_samples', 'min_interval_sec', 'max_cv', 'score_threshold', 'long_tunnel_sec'].map(k =>
+          ({ key: 'beacon.' + k, label: `beacon.${k} (empty = inherit ${db[k]})`, value: ob[k] === undefined ? '' : String(ob[k]) })),
+        { key: 'reason', label: 'Reason', type: 'textarea', required: true },
+      ] });
+      if (!r) return;
+      const settings = {};
+      const lr = r.raw_ip_low_risk_ports.trim();
+      if (lr === 'none') settings.raw_ip_low_risk_ports = [];
+      else if (lr) settings.raw_ip_low_risk_ports = csvList(lr).map(x => { const [p, port] = x.includes('/') ? x.split('/') : ['any', x]; return { proto: p.trim(), dst_port: parseInt(port, 10) }; });
+      for (const k of ['suppress_zero_reply_raw_ip', 'suppress_quic_no_sni', 'review_first_seen_in_observe']) if (r[k] !== '') settings[k] = r[k] === 'true';
+      const beacon = {};
+      if (r['beacon.enabled'] !== '') beacon.enabled = r['beacon.enabled'] === 'true';
+      for (const k of ['min_samples', 'min_interval_sec', 'long_tunnel_sec']) if (String(r['beacon.' + k]).trim() !== '') beacon[k] = parseInt(r['beacon.' + k], 10);
+      for (const k of ['max_cv', 'score_threshold']) if (String(r['beacon.' + k]).trim() !== '') beacon[k] = parseFloat(r['beacon.' + k]);
+      if (Object.keys(beacon).length) settings.beacon = beacon;
+      if (await policyWrite('PUT', `/api/v1/networks/${encodeURIComponent(netId)}/triage-settings`, { settings, reason: r.reason.trim() }, { success: 'Triage settings saved' })) render({ silent: true });
+    };
+    const meta = h('div', { class: 'muted small' }, v.source === 'db' ? `DB overrides · updated ${v.updated_at ? fmtRel(v.updated_at) : ''} by ${v.updated_by || '—'}` : 'No DB overrides: YAML defaults apply.');
+    return card(`Triage settings · ${netId}`, h('div', { style: { display: 'grid', gap: '10px' } }, meta, table),
+      { actions: canTriageAdmin() ? h('button', { class: 'btn btn-sm btn-primary', onclick: edit }, 'Edit') : null });
+  }
+  async function agentFiltersCard(signal, inactive) {
+    const data = await api('/api/v1/agent-filters', { ...netParam(), include_inactive: inactive ? 'true' : '' }, signal);
+    const rows = (data.filters || []).filter(inNet);
+    const matchText = r => [r.sid ? 'SID ' + r.sid : '', r.signature_exact, r.domain_exact, r.domain_suffix ? '*.' + r.domain_suffix : ''].filter(Boolean).join(' · ');
+    const create = async () => {
+      const nets = triageNets();
+      const v = await promptModal({ title: 'New agent alert filter', submit: 'Create', note: 'Needs a SID, exact signature, or domain. Filters without narrow source CIDRs (≤ /24 IPv4, ≤ /64 IPv6) require two-step confirmation. Agents apply these after their static alert_control.filters when alert_control.sync_from_server is enabled.', fields: [
+        { key: 'network_id', label: 'Network', type: 'select', options: nets.map(n => [n, n]), value: nets[0] },
+        { key: 'name', label: 'Name' },
+        { key: 'action', label: 'Action', type: 'select', options: [['coalesce', 'Coalesce bursts'], ['drop', 'Drop at the edge']], value: 'coalesce' },
+        { key: 'sid', label: 'SID' },
+        { key: 'signature_exact', label: 'Exact signature' },
+        { key: 'domain_exact', label: 'Exact domain' },
+        { key: 'domain_suffix', label: 'Domain suffix (whole DNS labels)' },
+        { key: 'src_cidrs', label: 'Source CIDRs (comma separated)' },
+        { key: 'dst_ports', label: 'Destination ports (comma separated)' },
+        { key: 'l4_proto', label: 'Protocol', type: 'select', options: [['', 'any'], ...PROTOS.slice(1)], value: '' },
+        { key: 'window_sec', label: 'Coalesce window seconds (coalesce only; empty = default)' },
+        { key: 'reason', label: 'Reason', type: 'textarea', required: true },
+      ] });
+      if (!v) return;
+      const body = { network_id: v.network_id, name: v.name.trim(), action: v.action, sid: parseInt(v.sid, 10) || 0,
+        signature_exact: v.signature_exact.trim(), domain_exact: v.domain_exact.trim(), domain_suffix: v.domain_suffix.trim(),
+        src_cidrs: csvList(v.src_cidrs), dst_ports: csvInts(v.dst_ports), l4_proto: v.l4_proto,
+        window_sec: v.action === 'coalesce' ? (parseInt(v.window_sec, 10) || 0) : 0, reason: v.reason.trim() };
+      if (await policyWrite('POST', '/api/v1/agent-filters', body, { success: 'Agent filter created' })) render({ silent: true });
+    };
+    const table = dataTable({
+      id: 'agentFilters', rows, empty: inactive ? 'No agent alert filters.' : 'No active server-managed agent alert filters.',
+      columns: [
+        { key: 'name', label: 'Name', sort: r => r.name, render: r => h('div', null, h('div', { class: 'primary' }, r.name || '—'), h('div', { class: 'secondary' }, r.network_id)) },
+        { key: 'action', label: 'Action', sort: r => r.action, render: r => badge(r.action, r.action === 'drop' ? 'b-high' : 'b-info') },
+        { key: 'match', label: 'Match', render: r => h('div', { class: 'mono trunc', title: matchText(r) }, matchText(r) || '—') },
+        { key: 'src', label: 'Source', render: r => h('span', { class: 'mono' }, (r.src_cidrs || []).join(', ') || 'any') },
+        { key: 'dst', label: 'Dst', render: r => h('span', { class: 'mono' }, `${r.l4_proto || 'any'}/${(r.dst_ports || []).join(',') || '*'}`) },
+        { key: 'state', label: 'State', render: activeState },
+        { key: 'reason', label: 'Reason', render: r => h('div', { class: 'trunc', title: r.reason }, r.reason || '—') },
+        { key: 'by', label: 'Created', sort: r => r.created_at, render: r => h('div', null, timeEl(r.created_at), h('div', { class: 'secondary' }, r.created_by)) },
+        { key: 'ops', label: '', render: r => !r.revoked_at && canTriageAdmin() ? revokeButton('Revoke agent alert filter', `/api/v1/agent-filters/${encodeURIComponent(r.id)}/revoke`, r,
+          `${r.action} ${matchText(r)}. Agents stop applying it on their next sync.`) : null },
+      ],
+    });
+    return card('Agent alert filters', table, { flush: true, actions: canTriageAdmin() ? h('button', { class: 'btn btn-sm btn-primary', onclick: create }, 'New filter') : null });
+  }
+  async function viewTriageRules({ signal, params }) {
+    const inactive = params.inactive === '1';
+    const nets = triageNets();
+    const netId = params.tnet && nets.includes(params.tnet) ? params.tnet : nets[0] || '';
+    const toggle = h('input', { type: 'checkbox', checked: inactive });
+    toggle.addEventListener('change', () => { setParams({ inactive: toggle.checked ? '1' : '' }); render({ silent: true }); });
+    const netSel = nets.length > 1 ? h('select', { onchange: e => { setParams({ tnet: e.target.value }); render({ silent: true }); } },
+      nets.map(n => h('option', { value: n, selected: n === netId }, n))) : null;
+    const [ex, ts, af] = await Promise.all([exemptionsCard(signal, inactive), triageSettingsCard(signal, netId), agentFiltersCard(signal, inactive)]);
+    return h('div', { style: { display: 'grid', gap: '14px' } },
+      h('div', { class: 'card' }, h('div', { class: 'card-body rev-card' }, badge(TRIAGE_NOTE, 'b-info'))),
+      h('div', { class: 'toolbar' }, h('label', { class: 'check' }, toggle, ' Show inactive / revoked'), h('span', { class: 'spacer' }),
+        netSel ? h('label', { class: 'check' }, 'Settings network ', netSel) : null),
+      ex, ts, af);
   }
 
   async function viewAudit({ signal, params }) {

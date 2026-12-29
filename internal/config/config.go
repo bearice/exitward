@@ -406,7 +406,16 @@ type AlertControlConfig struct {
 	MaxCoalesceKeys int `yaml:"max_coalesce_keys"`
 	// Filters are evaluated in order; the first matching rule wins.
 	Filters []AlertFilterRule `yaml:"filters"`
+	// SyncFromServer polls GET /api/v1/agent/alert-control (agent bearer
+	// token) and hot-swaps the server-managed agent_alert_filters in after the
+	// static Filters, without restarting. Default false: no extra network calls.
+	SyncFromServer bool `yaml:"sync_from_server"`
+	// SyncIntervalSec is the poll period when SyncFromServer is set (default 60).
+	SyncIntervalSec int `yaml:"sync_interval_sec"`
 }
+
+// DefaultAlertSyncIntervalSec is the default alert-control poll period.
+const DefaultAlertSyncIntervalSec = 60
 
 // Alert filter actions.
 const (
@@ -434,6 +443,7 @@ type AlertFilterRule struct {
 	DomainSuffix   string   `yaml:"domain_suffix"` // strict DNS label boundary
 	SrcCIDRs       []string `yaml:"src_cidrs"`
 	DstPorts       []int    `yaml:"dst_ports"`
+	L4Proto        string   `yaml:"l4_proto"`   // optional: "tcp" | "udp" | "icmp" | "icmpv6" (empty = any)
 	WindowSec      int      `yaml:"window_sec"` // coalesce window override (action=coalesce only)
 }
 
@@ -493,6 +503,14 @@ func (c AlertControlConfig) Validate() error {
 				return fmt.Errorf("%s: invalid dst_port %d (want 1..65535)", where, p)
 			}
 		}
+		switch NormalizeL4Proto(r.L4Proto) {
+		case "", "any", "tcp", "udp", "icmp", "icmpv6":
+		default:
+			return fmt.Errorf("%s: invalid l4_proto %q (want tcp, udp, icmp, or icmpv6)", where, r.L4Proto)
+		}
+	}
+	if c.SyncIntervalSec < 0 {
+		return errors.New("alert_control.sync_interval_sec must be >= 0")
 	}
 	return nil
 }
@@ -843,6 +861,9 @@ func (c *AgentConfig) ApplyDefaults() {
 	}
 	if c.AlertControl.MaxCoalesceKeys == 0 {
 		c.AlertControl.MaxCoalesceKeys = DefaultMaxCoalesceKeys
+	}
+	if c.AlertControl.SyncIntervalSec <= 0 {
+		c.AlertControl.SyncIntervalSec = DefaultAlertSyncIntervalSec
 	}
 	if strings.TrimSpace(c.Leases.Format) == "" {
 		c.Leases.Format = "auto"
