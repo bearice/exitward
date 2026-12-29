@@ -200,6 +200,9 @@ func (e *Engine) ProcessBatch(ctx context.Context, agent *authz.AgentPrincipal, 
 	var resp *protocol.IngestResponse
 	var claimed bool
 	err := e.store.WithBatchTx(ctx, func(txCtx context.Context) error {
+		// Active suppressions are loaded lazily at most once per batch (fresh
+		// for every batch, so there is no cross-batch staleness).
+		txCtx = context.WithValue(txCtx, batchSuppressionsKey{}, &batchSuppressions{})
 		dup, err := e.store.BeginIngestBatch(txCtx, agent.AgentID, batch.BootEpoch, batch.BatchSeq, batch.PayloadSHA256, len(batch.Events))
 		if err != nil {
 			return err
@@ -686,7 +689,7 @@ func (e *Engine) processEvent(ctx context.Context, agent *authz.AgentPrincipal, 
 			}
 		}
 		if suppressedBy == "" {
-			sups, err := e.store.ListActiveSignalSuppressions(ctx, agent.NetworkID, time.Now().UTC())
+			sups, err := e.activeSuppressions(ctx, agent.NetworkID)
 			if err != nil {
 				return err
 			}
@@ -788,6 +791,36 @@ func (e *Engine) processEvent(ctx context.Context, agent *authz.AgentPrincipal, 
 	default:
 		return nil
 	}
+}
+
+type batchSuppressionsKey struct{}
+
+// batchSuppressions caches active signal suppressions per network for the
+// lifetime of one ProcessBatch call.
+type batchSuppressions struct {
+	byNetwork map[string][]store.SignalSuppressionRecord
+}
+
+// activeSuppressions returns the network's active suppressions, querying the
+// store at most once per ingest batch.
+func (e *Engine) activeSuppressions(ctx context.Context, networkID string) ([]store.SignalSuppressionRecord, error) {
+	cache, _ := ctx.Value(batchSuppressionsKey{}).(*batchSuppressions)
+	if cache != nil {
+		if sups, ok := cache.byNetwork[networkID]; ok {
+			return sups, nil
+		}
+	}
+	sups, err := e.store.ListActiveSignalSuppressions(ctx, networkID, time.Now().UTC())
+	if err != nil {
+		return nil, err
+	}
+	if cache != nil {
+		if cache.byNetwork == nil {
+			cache.byNetwork = make(map[string][]store.SignalSuppressionRecord)
+		}
+		cache.byNetwork[networkID] = sups
+	}
+	return sups, nil
 }
 
 // resolveSignalHost resolves host identity using segment local_cidrs and inventory bindings

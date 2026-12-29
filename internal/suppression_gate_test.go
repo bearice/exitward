@@ -12,8 +12,10 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -99,6 +101,31 @@ func TestSuppressionDomainLabelBoundary(t *testing.T) {
 		t.Error("scenario_exact must not prefix-match")
 	}
 
+	// host == nil (signal not attributable to a host): host/role scopes never
+	// match, network scope still does.
+	nilHost := suppression.Candidate{Source: "suricata", SID: 2013028, HasSID: true, NetworkID: "net-p", Domain: "a.example.com"}
+	for _, tc := range []struct {
+		scopeType, scopeID string
+		want               bool
+	}{{"host", "ws-1", false}, {"role", "workstation", false}, {"network", "net-p", true}} {
+		r := store.SignalSuppressionRecord{NetworkID: "net-p", Source: "suricata", MatchKind: "sid", MatchValue: "2013028",
+			ScopeType: tc.scopeType, ScopeID: tc.scopeID, TargetType: "domain_suffix", TargetValue: "example.com"}
+		if got := suppression.Matches(r, nilHost); got != tc.want {
+			t.Errorf("nil-host candidate with %s scope: got %v, want %v", tc.scopeType, got, tc.want)
+		}
+	}
+	// Role scope matches by host.Role at runtime.
+	roleSup := store.SignalSuppressionRecord{NetworkID: "net-p", Source: "suricata", MatchKind: "sid", MatchValue: "2013028",
+		ScopeType: "role", ScopeID: "workstation", TargetType: "any"}
+	if !suppression.Matches(roleSup, base) {
+		t.Error("role scope should match a host with that role")
+	}
+	c = base
+	c.Host = &store.HostRecord{ID: "srv-1", Role: "server"}
+	if suppression.Matches(roleSup, c) {
+		t.Error("role scope matched a host with a different role")
+	}
+
 	// Validation rejects wildcards, non-positive SIDs, and IPs posing as domains.
 	bad := []suppression.Spec{
 		{Source: "suricata", MatchKind: "sid", MatchValue: "abc", ScopeType: "host", ScopeID: "ws-1", TargetType: "any"},
@@ -108,6 +135,8 @@ func TestSuppressionDomainLabelBoundary(t *testing.T) {
 		{Source: "suricata", MatchKind: "sid", MatchValue: "1", ScopeType: "host", ScopeID: "ws-1", TargetType: "any", TargetValue: "example.com"},
 		{Source: "suricata", MatchKind: "regex", MatchValue: ".*", ScopeType: "host", ScopeID: "ws-1", TargetType: "any"},
 		{Source: "suricata", MatchKind: "sid", MatchValue: "1", ScopeType: "network", ScopeID: "net-other", TargetType: "any"},
+		{Source: "suricata", MatchKind: "sid", MatchValue: "1", ScopeType: "host", ScopeID: "ws-1", TargetType: "domain_suffix", TargetValue: "com"},
+		{Source: "suricata", MatchKind: "sid", MatchValue: "1", ScopeType: "host", ScopeID: "ws-1", TargetType: "domain_suffix", TargetValue: "*.com"},
 	}
 	for i, sp := range bad {
 		if err := suppression.Normalize(&sp, "net-p"); !errors.Is(err, suppression.ErrInvalid) {
@@ -121,7 +150,7 @@ func TestSuppressionDomainLabelBoundary(t *testing.T) {
 	}
 }
 
-// ---------------------------------------------------------------- migration 0001 -> 0004
+// ---------------------------------------------------------------- migration 0001 -> 0005
 
 func TestSignalSuppressionMigrationUpgrade(t *testing.T) {
 	ctx := context.Background()
@@ -130,7 +159,7 @@ func TestSignalSuppressionMigrationUpgrade(t *testing.T) {
 	verify := func(t *testing.T, st store.Store) {
 		t.Helper()
 		if err := st.Migrate(ctx); err != nil {
-			t.Fatalf("Migrate 0003 -> 0004: %v", err)
+			t.Fatalf("Migrate 0004 -> 0005: %v", err)
 		}
 		if err := st.Migrate(ctx); err != nil {
 			t.Fatalf("idempotent re-migrate: %v", err)
@@ -163,7 +192,7 @@ func TestSignalSuppressionMigrationUpgrade(t *testing.T) {
 		if _, err := raw.Exec(`CREATE TABLE schema_migrations (version TEXT PRIMARY KEY, sha256 TEXT NOT NULL, applied_at TEXT NOT NULL)`); err != nil {
 			t.Fatal(err)
 		}
-		for _, name := range []string{"0001_init.sql", "0002_phase2.sql", "0003_signal_domain.sql"} {
+		for _, name := range []string{"0001_init.sql", "0002_phase2.sql", "0003_storage_opt.sql", "0004_signal_domain.sql"} {
 			body, err := store.MigrationsFS.ReadFile("migrations/sqlite/" + name)
 			if err != nil {
 				t.Fatal(err)
@@ -215,7 +244,7 @@ func TestSignalSuppressionMigrationUpgrade(t *testing.T) {
 		if _, err := conn.Exec(ctx, `CREATE TABLE schema_migrations (version TEXT PRIMARY KEY, sha256 TEXT NOT NULL, applied_at TIMESTAMPTZ NOT NULL)`); err != nil {
 			t.Fatal(err)
 		}
-		for _, name := range []string{"0001_init.sql", "0002_phase2.sql", "0003_signal_domain.sql"} {
+		for _, name := range []string{"0001_init.sql", "0002_phase2.sql", "0003_storage_opt.sql", "0004_signal_domain.sql"} {
 			body, err := store.MigrationsFS.ReadFile("migrations/postgres/" + name)
 			if err != nil {
 				t.Fatal(err)
@@ -288,6 +317,15 @@ func runSignalSuppressionGate(t *testing.T, st store.Store) {
 	cfg.APITokens = append(cfg.APITokens, config.APITokenConfig{ID: "tok-triage", Principal: "triager", Token: "triage-secret",
 		NetworkIDs: []string{"net-p"}, Capabilities: []string{"read", "triage"}})
 	cfg.Triage.IgnoreAlertSIDs = []int{2100498}
+	// A protected host with a non-default role: role-scoped suppressions for
+	// "workstation" must require confirmation because of indirect impact.
+	cfg.StaticHosts = append(cfg.StaticHosts, config.StaticHostConfig{ID: "ws-3", NetworkID: "net-p", DisplayName: "Protected Workstation",
+		Role: "workstation", Mode: "warn", Protected: true, AgentAutonomy: "suggest_only", IPs: []string{"192.0.2.24"}})
+	// A second network for cross-network isolation checks (tokens are scoped to net-p).
+	cfg.Networks = append(cfg.Networks, config.NetworkConfig{ID: "net-q", Name: "Other Segment", LocalCIDRs: []string{"2001:db8:2::/64"}})
+	cfg.StaticHosts = append(cfg.StaticHosts, config.StaticHostConfig{ID: "q-1", NetworkID: "net-q", DisplayName: "Other Host",
+		Role: "workstation", Mode: "warn", AgentAutonomy: "suggest_only", IPs: []string{"2001:db8:2::10"}})
+	cfg.Agents = append(cfg.Agents, config.AgentCredConfig{ID: "gw-q", NetworkID: "net-q", Name: "GW Q", Role: "ingest_only", Token: "agent-q-secret"})
 	auth, err := authz.NewFromConfig(cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -682,8 +720,226 @@ func runSignalSuppressionGate(t *testing.T, st store.Store) {
 		t.Fatalf("ip-target suppression did not suppress raw-IP review: %d", got)
 	}
 
+	// --- Idempotency-Key digest conflicts on create and revoke.
+	if code, _, out := hc.do("POST", "triage-secret", "/api/v1/suppressions", "idem-conflict", supBody("host", "ws-2", "domain_exact", "idem-a.example.org", 2013060, nil)); code != http.StatusCreated {
+		t.Fatalf("idempotent create A: %d %v", code, out)
+	} else {
+		idemID := supID(out)
+		if code, _, out := hc.do("POST", "triage-secret", "/api/v1/suppressions", "idem-conflict", supBody("host", "ws-2", "domain_exact", "idem-b.example.org", 2013060, nil)); code != http.StatusConflict || out["code"] != "idempotency_conflict" {
+			t.Fatalf("create idempotency digest conflict: want 409 idempotency_conflict, got %d %v", code, out)
+		}
+		if code, _, out := hc.do("POST", "triage-secret", "/api/v1/suppressions/"+idemID+"/revoke", "idem-revoke", map[string]any{"reason": "first"}); code != http.StatusOK {
+			t.Fatalf("idempotent revoke: %d %v", code, out)
+		}
+		if code, hdr, _ := hc.do("POST", "triage-secret", "/api/v1/suppressions/"+idemID+"/revoke", "idem-revoke", map[string]any{"reason": "first"}); code != http.StatusOK || hdr.Get("Idempotent-Replayed") != "true" {
+			t.Fatalf("revoke replay: %d %v", code, hdr)
+		}
+		if code, _, out := hc.do("POST", "triage-secret", "/api/v1/suppressions/"+idemID+"/revoke", "idem-revoke", map[string]any{"reason": "different"}); code != http.StatusConflict || out["code"] != "idempotency_conflict" {
+			t.Fatalf("revoke idempotency digest conflict: want 409 idempotency_conflict, got %d %v", code, out)
+		}
+	}
+
+	// --- Cross-network isolation: net-p tokens cannot reach net-q reviews or suppressions.
+	{
+		agentQ := &authz.AgentPrincipal{AgentID: "gw-q", NetworkID: "net-q", Name: "GW Q", Role: "ingest_only"}
+		ev := []protocol.TelemetryEvent{{Kind: protocol.EventKindExternalSignal, EventID: "q-sig-1", SensorInstanceID: "suricata-q", SensorRunID: "run-1",
+			ObservedAt: now, Signal: &protocol.ExternalSignal{Source: "suricata", SignalType: "ids_alert", SrcIP: "2001:db8:2::10", DstIP: "203.0.113.50",
+				DstPort: 443, L4Proto: "tcp", Indicator: "203.0.113.50", Domain: "q.example.org", Severity: "high", SignatureOrScenario: "SID:2013070 q"}}}
+		hash, _ := protocol.ComputeEventsHash(ev)
+		if _, err := cor.ProcessBatch(ctx, agentQ, &protocol.IngestBatch{SchemaVersion: protocol.SchemaVersionV1, BootEpoch: "ep-q", BatchSeq: 1,
+			PayloadSHA256: hash, SentAt: now, Events: ev}); err != nil {
+			t.Fatal(err)
+		}
+		qReviews, err := st.ListReviewItems(ctx, store.ReviewQuery{NetworkIDs: []string{"net-q"}, Limit: 10})
+		if err != nil || len(qReviews) != 1 {
+			t.Fatalf("net-q review: %v %v", qReviews, err)
+		}
+		if code, _, out := hc.do("POST", "admin-secret", "/api/v1/suppressions", "", supBody("host", "ws-1", "domain_exact", "x-net.example.org", 2013070,
+			map[string]any{"dismiss_review_id": qReviews[0].ID})); code != http.StatusNotFound {
+			t.Fatalf("cross-network dismiss_review_id: want 404, got %d %v", code, out)
+		}
+		if r, _ := st.ListReviewItems(ctx, store.ReviewQuery{NetworkIDs: []string{"net-q"}, Limit: 10}); r[0].Status == "suppressed" {
+			t.Fatal("cross-network review was dismissed")
+		}
+		qSup := store.SignalSuppressionRecord{ID: store.NewID(), NetworkID: "net-q", Source: "suricata", MatchKind: "sid", MatchValue: "2013070",
+			ScopeType: "host", ScopeID: "q-1", TargetType: "domain_exact", TargetValue: "q.example.org", Reason: "q", CreatedBy: "test", CreatedAt: time.Now().UTC()}
+		if err := st.CreateSignalSuppression(ctx, qSup); err != nil {
+			t.Fatal(err)
+		}
+		if code, _, out := hc.do("POST", "admin-secret", "/api/v1/suppressions/"+qSup.ID+"/revoke", "", map[string]any{"reason": "x"}); code != http.StatusNotFound {
+			t.Fatalf("cross-network revoke (no network_id): want 404, got %d %v", code, out)
+		}
+		if code, _, out := hc.do("DELETE", "admin-secret", "/api/v1/suppressions/"+qSup.ID+"?network_id=net-q", "", nil); code != http.StatusForbidden {
+			t.Fatalf("cross-network revoke (explicit network_id): want 403, got %d %v", code, out)
+		}
+		if code, _, out := hc.do("GET", "admin-secret", "/api/v1/suppressions?network_id=net-q", "", nil); code != http.StatusForbidden {
+			t.Fatalf("cross-network list: want 403, got %d %v", code, out)
+		}
+		if rec, _ := st.GetSignalSuppression(ctx, "net-q", qSup.ID); rec.RevokedAt != nil {
+			t.Fatal("cross-network suppression was revoked")
+		}
+		// Read-only tokens get 403 (not 404) before any store probe.
+		if code, _, out := hc.do("POST", "reader-secret", "/api/v1/suppressions/"+qSup.ID+"/revoke", "", map[string]any{"reason": "x"}); code != http.StatusForbidden {
+			t.Fatalf("reader revoke: want 403, got %d %v", code, out)
+		}
+	}
+
+	// --- Role scopes: built-in protected role and a non-default role holding a
+	// protected host both require confirmation; a role with no protected hosts does not.
+	confirmCreate := func(token string, body map[string]any) string {
+		t.Helper()
+		code, _, res := hc.do("POST", token, "/api/v1/suppressions", "", body)
+		if code != http.StatusPreconditionRequired || res["code"] != "confirmation_required" {
+			t.Fatalf("role scope %v: want 428, got %d %v", body["scope_id"], code, res)
+		}
+		pv := res["preview"].(map[string]any)
+		if ph, _ := pv["protected_hosts"].([]any); len(ph) != 1 || ph[0] != "role:"+body["scope_id"].(string) {
+			t.Fatalf("role confirmation subject: %v", pv)
+		}
+		body["confirmation_token"] = pv["confirmation_token"]
+		code, _, res = hc.do("POST", token, "/api/v1/suppressions", "", body)
+		if code != http.StatusCreated {
+			t.Fatalf("confirmed role scope: %d %v", code, res)
+		}
+		return supID(res)
+	}
+	serverRoleID := confirmCreate("admin-secret", supBody("role", "server", "domain_exact", "role-srv.example.org", 2013080, nil))
+	wsRoleID := confirmCreate("admin-secret", supBody("role", "workstation", "domain_exact", "role-ws.example.org", 2013081, nil))
+	if code, _, out := hc.do("POST", "admin-secret", "/api/v1/suppressions", "", supBody("role", "container", "domain_exact", "role-ct.example.org", 2013082, nil)); code != http.StatusCreated {
+		t.Fatalf("role scope without protected hosts: want 201, got %d %v", code, out)
+	}
+	if code, _, out := hc.do("POST", "admin-secret", "/api/v1/suppressions/"+wsRoleID+"/revoke", "", map[string]any{"reason": "check"}); code != http.StatusPreconditionRequired {
+		t.Fatalf("revoke non-default role with protected host: want 428, got %d %v", code, out)
+	}
+	send(
+		sig("e-role-srv", "192.0.2.22", "role-srv.example.org", 2013080, "198.51.100.30"),   // srv-1 role server: suppressed
+		sig("e-role-ws2", "192.0.2.23", "role-ws.example.org", 2013081, "198.51.100.31"),    // ws-2 role workstation: suppressed
+		sig("e-role-srv-ws", "192.0.2.22", "role-ws.example.org", 2013081, "198.51.100.31"), // srv-1 not a workstation: review
+	)
+	if len(reviews("srv-1", "role-srv.example.org")) != 0 || len(reviews("ws-2", "role-ws.example.org")) != 0 || len(reviews("srv-1", "role-ws.example.org")) != 1 {
+		t.Fatal("role-scoped runtime matching by host.Role failed")
+	}
+	for id, want := range map[string]int64{serverRoleID: 1, wsRoleID: 1} {
+		if rec, _ := st.GetSignalSuppression(ctx, "net-p", id); rec.HitCount != want {
+			t.Fatalf("role suppression %s hit_count=%d want %d", id, rec.HitCount, want)
+		}
+	}
+
+	// --- Single-label TLD domain_suffix rejected at the API.
+	if code, _, out := hc.do("POST", "admin-secret", "/api/v1/suppressions", "", supBody("host", "ws-1", "domain_suffix", "com", 2013028, nil)); code != http.StatusBadRequest {
+		t.Fatalf("single-label domain_suffix: want 400, got %d %v", code, out)
+	}
+
+	// --- Domain-valued indicators (no L7 domain) match domain_exact / domain_suffix.
+	for _, b := range []map[string]any{
+		supBody("host", "ws-1", "domain_exact", "ioc.example.org", 2013090, nil),
+		supBody("host", "ws-1", "domain_suffix", "feed.example.org", 2013091, nil),
+	} {
+		if code, _, out := hc.do("POST", "triage-secret", "/api/v1/suppressions", "", b); code != http.StatusCreated {
+			t.Fatalf("indicator suppression: %d %v", code, out)
+		}
+	}
+	domInd := func(id, ind string, sid int) protocol.TelemetryEvent {
+		ev := sig(id, "192.0.2.21", "", sid, "")
+		ev.Signal.Indicator, ev.Signal.DomainSource = ind, ""
+		return ev
+	}
+	send(domInd("e-ind-exact", "IOC.Example.org", 2013090), domInd("e-ind-suffix", "a.feed.example.org", 2013091), domInd("e-ind-other", "other-ioc.example.org", 2013090))
+	if len(reviews("ws-1", "ioc.example.org")) != 0 || len(reviews("ws-1", "a.feed.example.org")) != 0 {
+		t.Fatal("domain-valued indicator not suppressed")
+	}
+	if len(reviews("ws-1", "other-ioc.example.org")) != 1 {
+		t.Fatal("unrelated domain-valued indicator should still raise a review")
+	}
+
+	// --- Non-ASCII reasons: the dismiss note is truncated on a UTF-8 rune boundary
+	// (invalid UTF-8 would be rejected by PostgreSQL with SQLSTATE 22021).
+	{
+		other := reviews("ws-1", "other.example.org")[0]
+		reason := strings.Repeat("é", 499) // 998 bytes; note prefix pushes the cut mid-rune
+		code, _, out := hc.do("POST", "triage-secret", "/api/v1/suppressions", "", supBody("host", "ws-1", "domain_exact", "other.example.org", 2013028,
+			map[string]any{"reason": reason, "dismiss_review_id": other.ID}))
+		if code != http.StatusCreated {
+			t.Fatalf("utf-8 reason create: %d %v", code, out)
+		}
+		r := reviews("ws-1", "other.example.org")[0]
+		if r.Status != "suppressed" || len(r.ResolutionNote) > 1000 || !utf8.ValidString(r.ResolutionNote) || !strings.Contains(r.ResolutionNote, supID(out)) {
+			t.Fatalf("utf-8 truncated note invalid: status=%s len=%d valid=%v", r.Status, len(r.ResolutionNote), utf8.ValidString(r.ResolutionNote))
+		}
+	}
+
 	// Final decoupling check after every create/revoke/expire/dismiss path.
 	if after := snapshot(); after != before {
 		t.Fatalf("suppression lifecycle touched egress policy: before %+v after %+v", before, after)
+	}
+}
+
+// countingStore counts ListActiveSignalSuppressions calls.
+type countingStore struct {
+	store.Store
+	calls atomic.Int32
+}
+
+func (c *countingStore) ListActiveSignalSuppressions(ctx context.Context, networkID string, now time.Time) ([]store.SignalSuppressionRecord, error) {
+	c.calls.Add(1)
+	return c.Store.ListActiveSignalSuppressions(ctx, networkID, now)
+}
+
+// TestSignalSuppressionBatchQueryBudget proves an alert burst costs at most one
+// active-suppression query per ingest batch, and a new batch sees new suppressions.
+func TestSignalSuppressionBatchQueryBudget(t *testing.T) {
+	for _, base := range openTestStores(t) {
+		t.Run(base.Driver(), func(t *testing.T) {
+			ctx := context.Background()
+			st := &countingStore{Store: base}
+			cfg := phase2Config()
+			cor := correlator.New(st, cfg)
+			if err := cor.SeedStaticInventory(ctx); err != nil {
+				t.Fatal(err)
+			}
+			agent := &authz.AgentPrincipal{AgentID: "gw-p", NetworkID: "net-p", Name: "GW P", Role: "ingest_only"}
+			now := time.Now().UTC().Truncate(time.Second)
+			burst := func(seq int64, prefix string) {
+				t.Helper()
+				var evs []protocol.TelemetryEvent
+				for i := 0; i < 25; i++ {
+					evs = append(evs, protocol.TelemetryEvent{Kind: protocol.EventKindExternalSignal, EventID: prefix + strconv.Itoa(i), SensorInstanceID: "s", SensorRunID: "r",
+						ObservedAt: now, Signal: &protocol.ExternalSignal{Source: "suricata", SignalType: "ids_alert", SrcIP: "192.0.2.21", DstIP: "198.51.100.40",
+							DstPort: 443, L4Proto: "tcp", Indicator: "198.51.100.40", Domain: "burst" + strconv.Itoa(i) + ".example.org", Severity: "high", SignatureOrScenario: "SID:2013100 burst"}})
+				}
+				hash, _ := protocol.ComputeEventsHash(evs)
+				if _, err := cor.ProcessBatch(ctx, agent, &protocol.IngestBatch{SchemaVersion: protocol.SchemaVersionV1, BootEpoch: "ep-burst", BatchSeq: seq,
+					PayloadSHA256: hash, SentAt: now, Events: evs}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			burst(1, "b1-")
+			if n := st.calls.Load(); n != 1 {
+				t.Fatalf("batch 1: %d ListActiveSignalSuppressions calls, want 1", n)
+			}
+			// A suppression created between batches is seen by the next batch (no staleness).
+			if err := base.CreateSignalSuppression(ctx, store.SignalSuppressionRecord{ID: store.NewID(), NetworkID: "net-p", Source: "suricata", MatchKind: "sid",
+				MatchValue: "2013100", ScopeType: "host", ScopeID: "ws-1", TargetType: "domain_suffix", TargetValue: "example.org", Reason: "burst",
+				CreatedBy: "test", CreatedAt: time.Now().UTC()}); err != nil {
+				t.Fatal(err)
+			}
+			burst(2, "b2-")
+			if n := st.calls.Load(); n != 2 {
+				t.Fatalf("after batch 2: %d calls, want 2", n)
+			}
+			sigs, err := base.ListExternalSignalsForHost(ctx, "net-p", "ws-1", 100, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			suppressed := 0
+			for _, s := range sigs {
+				if strings.HasPrefix(s.SourceEventID, "b2-") && s.SuppressedBy != "" {
+					suppressed++
+				}
+			}
+			if suppressed != 25 {
+				t.Fatalf("batch 2 suppressed %d/25 signals", suppressed)
+			}
+		})
 	}
 }

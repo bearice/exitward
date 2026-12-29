@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/bearice/exitward/internal/authz"
 	"github.com/bearice/exitward/internal/store"
@@ -101,6 +102,27 @@ func suppressionSummary(r store.SignalSuppressionRecord) string {
 		s += " (permanent)"
 	}
 	return s
+}
+
+// truncateUTF8 shortens s to at most maxBytes without splitting a UTF-8 rune.
+func truncateUTF8(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	i := maxBytes
+	for i > 0 && !utf8.RuneStart(s[i]) {
+		i--
+	}
+	return s[:i]
+}
+
+// roleScopeHosts loads the network's hosts only when a role scope needs the
+// indirect protected-host check.
+func roleScopeHosts(ctx context.Context, tx store.PolicyTx, networkID, scopeType string) ([]store.HostRecord, error) {
+	if scopeType != suppression.ScopeRole {
+		return nil, nil
+	}
+	return tx.ListHosts(ctx, networkID)
 }
 
 func nonEmpty(v, def string) string {
@@ -282,7 +304,11 @@ func (s *Service) CreateSuppression(ctx context.Context, p *authz.Principal, req
 		}
 		summary := "suppress " + suppressionSummary(rec)
 
-		if prot, subject := suppression.ProtectedScope(sp.ScopeType, sp.ScopeID, host); prot {
+		roleHosts, err := roleScopeHosts(ctx, tx, req.NetworkID, sp.ScopeType)
+		if err != nil {
+			return err
+		}
+		if prot, subject := suppression.ProtectedScope(sp.ScopeType, sp.ScopeID, host, roleHosts); prot {
 			if err := s.confirmSuppression(ctx, tx, p, req, sv, subject, summary, now); err != nil {
 				return err
 			}
@@ -296,9 +322,7 @@ func (s *Service) CreateSuppression(ctx context.Context, p *authz.Principal, req
 
 		if review != nil {
 			note := fmt.Sprintf("suppressed by signal suppression %s: %s", rec.ID, strings.TrimSpace(req.Reason))
-			if len(note) > 1000 {
-				note = note[:1000]
-			}
+			note = truncateUTF8(note, 1000)
 			if err := tx.ResolveReview(ctx, req.NetworkID, review.ID, review.Version, review.EvidenceDigest,
 				"suppressed", ResolveDismiss, note, principalRef(p), now); err != nil {
 				return err
@@ -373,7 +397,11 @@ func (s *Service) RevokeSuppression(ctx context.Context, p *authz.Principal, req
 			}
 		}
 		summary := "revoke suppression " + suppressionSummary(*old)
-		if prot, subject := suppression.ProtectedScope(old.ScopeType, old.ScopeID, host); prot {
+		roleHosts, err := roleScopeHosts(ctx, tx, req.NetworkID, old.ScopeType)
+		if err != nil {
+			return err
+		}
+		if prot, subject := suppression.ProtectedScope(old.ScopeType, old.ScopeID, host, roleHosts); prot {
 			if err := s.confirmSuppression(ctx, tx, p, req, sv, subject, summary, now); err != nil {
 				return err
 			}

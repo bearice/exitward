@@ -136,6 +136,9 @@ func (s *Store) ListSignalSuppressions(ctx context.Context, q store.SignalSuppre
 }
 
 func (s *Store) ListActiveSignalSuppressions(ctx context.Context, networkID string, now time.Time) ([]store.SignalSuppressionRecord, error) {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
 	rows, err := s.readExec(ctx).QueryContext(ctx, `
 		SELECT `+sqliteSuppressionCols+` FROM signal_suppressions
 		WHERE network_id = ? AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)

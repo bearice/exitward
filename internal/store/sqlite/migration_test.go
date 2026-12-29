@@ -10,7 +10,7 @@ import (
 	"github.com/bearice/exitward/internal/store"
 )
 
-func TestIncrementalMigration0001To0004(t *testing.T) {
+func TestIncrementalMigration0001To0005(t *testing.T) {
 	ctx := context.Background()
 	dbPath := filepath.Join(t.TempDir(), "upgrade.db")
 	st, err := Open(ctx, config.DatabaseConfig{
@@ -57,9 +57,15 @@ func TestIncrementalMigration0001To0004(t *testing.T) {
 		t.Fatalf("insert legacy row: %v", err)
 	}
 
-	// Run Migrate(): should apply 0004_signal_domain.sql cleanly without drift.
+	// Run Migrate(): should apply 0004_signal_domain.sql and 0005_signal_suppressions.sql cleanly without drift.
 	if err := st.Migrate(ctx); err != nil {
-		t.Fatalf("Migrate 0001..0003 -> 0004 failed: %v", err)
+		t.Fatalf("Migrate 0001..0003 -> 0004 -> 0005 failed: %v", err)
+	}
+	for _, v := range []string{"0004_signal_domain.sql", "0005_signal_suppressions.sql"} {
+		var n int
+		if err := st.writer.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations WHERE version = ?`, v).Scan(&n); err != nil || n != 1 {
+			t.Fatalf("migration %s not recorded: n=%d err=%v", v, n, err)
+		}
 	}
 
 	// Re-run Migrate() to verify idempotency.
@@ -100,7 +106,18 @@ func TestIncrementalMigration0001To0004(t *testing.T) {
 	if sigs[0].SourceEventID != "ev-new" || sigs[0].Domain != "cdn.example.com" || sigs[0].DomainSource != "tls_sni" {
 		t.Errorf("new row mismatch: %+v", sigs[0])
 	}
-	if sigs[1].SourceEventID != "ev-legacy" || sigs[1].Domain != "" || sigs[1].DomainSource != "" {
+	if sigs[1].SourceEventID != "ev-legacy" || sigs[1].Domain != "" || sigs[1].DomainSource != "" || sigs[1].SuppressedBy != "" {
 		t.Errorf("legacy row mismatch: %+v", sigs[1])
+	}
+
+	// 0005: signal_suppressions is usable and active filtering works.
+	rec := store.SignalSuppressionRecord{ID: store.NewID(), NetworkID: "net-1", Source: "suricata", MatchKind: "sid", MatchValue: "100",
+		ScopeType: "host", ScopeID: "h-1", TargetType: "any", Reason: "upgrade", CreatedBy: "test", CreatedAt: now}
+	if err := st.CreateSignalSuppression(ctx, rec); err != nil {
+		t.Fatalf("CreateSignalSuppression post-upgrade: %v", err)
+	}
+	active, err := st.ListActiveSignalSuppressions(ctx, "net-1", time.Time{})
+	if err != nil || len(active) != 1 || active[0].ID != rec.ID {
+		t.Fatalf("ListActiveSignalSuppressions post-upgrade: %+v err=%v", active, err)
 	}
 }
