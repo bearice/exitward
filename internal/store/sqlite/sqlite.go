@@ -701,6 +701,26 @@ func (s *Store) UpdateFlowMatchedDomain(ctx context.Context, networkID, agentID,
 	})
 }
 
+func (s *Store) LookupFlowDomain(ctx context.Context, networkID, agentID, sensorInstanceID, sensorRunID, sensorFlowID string) (string, error) {
+	if sensorFlowID == "" {
+		return "", nil
+	}
+	var matched, sni, httpHost string
+	err := s.readExec(ctx).QueryRowContext(ctx, `
+		SELECT matched_domain, sni, http_host
+		FROM flow_summaries
+		WHERE network_id = ? AND agent_id = ? AND sensor_instance_id = ? AND sensor_run_id = ? AND sensor_flow_id = ?`,
+		networkID, agentID, sensorInstanceID, sensorRunID, sensorFlowID).
+		Scan(&matched, &sni, &httpHost)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return store.PickFlowDomain(sni, httpHost, matched), nil
+}
+
 func (s *Store) ListFlowTimeline(ctx context.Context, q store.FlowTimelineQuery) ([]store.FlowSummaryRecord, error) {
 	if len(q.NetworkIDs) == 0 {
 		return []store.FlowSummaryRecord{}, nil
@@ -761,11 +781,11 @@ func (s *Store) InsertExternalSignal(ctx context.Context, sig store.ExternalSign
 	var inserted bool
 	err := s.withWriteTx(ctx, func(tx *sql.Tx) error {
 		res, err := tx.ExecContext(ctx, `
-			INSERT INTO external_signals (id, agent_id, sensor_instance_id, sensor_run_id, source_event_id, network_id, host_id, source, signal_type, sensor_flow_id, indicator, severity, signature_or_scenario, raw_summary_json, observed_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			INSERT INTO external_signals (id, agent_id, sensor_instance_id, sensor_run_id, source_event_id, network_id, host_id, source, signal_type, sensor_flow_id, indicator, domain, domain_source, severity, signature_or_scenario, raw_summary_json, observed_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT(network_id, agent_id, sensor_instance_id, sensor_run_id, source_event_id) DO NOTHING`,
 			sig.ID, sig.AgentID, sig.SensorInstanceID, sig.SensorRunID, sig.SourceEventID, sig.NetworkID, sig.HostID,
-			sig.Source, sig.SignalType, sig.SensorFlowID, sig.Indicator, sig.Severity, sig.SignatureOrScenario,
+			sig.Source, sig.SignalType, sig.SensorFlowID, sig.Indicator, sig.Domain, sig.DomainSource, sig.Severity, sig.SignatureOrScenario,
 			sig.RawSummaryJSON, store.FormatTime(sig.ObservedAt))
 		if err != nil {
 			return err
@@ -780,7 +800,7 @@ func (s *Store) InsertExternalSignal(ctx context.Context, sig store.ExternalSign
 func (s *Store) ListExternalSignalsForHost(ctx context.Context, networkID, hostID string, limit int) ([]store.ExternalSignalRecord, error) {
 	limit = store.NormalizeLimit(limit, 20, 100)
 	rows, err := s.readExec(ctx).QueryContext(ctx, `
-		SELECT id, agent_id, sensor_instance_id, sensor_run_id, source_event_id, network_id, host_id, source, signal_type, sensor_flow_id, indicator, severity, signature_or_scenario, raw_summary_json, observed_at
+		SELECT id, agent_id, sensor_instance_id, sensor_run_id, source_event_id, network_id, host_id, source, signal_type, sensor_flow_id, indicator, domain, domain_source, severity, signature_or_scenario, raw_summary_json, observed_at
 		FROM external_signals
 		WHERE network_id = ? AND host_id = ?
 		ORDER BY observed_at DESC
@@ -794,7 +814,7 @@ func (s *Store) ListExternalSignalsForHost(ctx context.Context, networkID, hostI
 		var r store.ExternalSignalRecord
 		var oAt string
 		if err := rows.Scan(&r.ID, &r.AgentID, &r.SensorInstanceID, &r.SensorRunID, &r.SourceEventID, &r.NetworkID, &r.HostID,
-			&r.Source, &r.SignalType, &r.SensorFlowID, &r.Indicator, &r.Severity, &r.SignatureOrScenario,
+			&r.Source, &r.SignalType, &r.SensorFlowID, &r.Indicator, &r.Domain, &r.DomainSource, &r.Severity, &r.SignatureOrScenario,
 			&r.RawSummaryJSON, &oAt); err != nil {
 			return nil, err
 		}

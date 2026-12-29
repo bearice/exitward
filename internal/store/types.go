@@ -126,6 +126,8 @@ type ExternalSignalRecord struct {
 	SignalType          string    `json:"signal_type"`
 	SensorFlowID        string    `json:"sensor_flow_id,omitempty"`
 	Indicator           string    `json:"indicator,omitempty"`
+	Domain              string    `json:"domain,omitempty"`
+	DomainSource        string    `json:"domain_source,omitempty"`
 	Severity            string    `json:"severity"`
 	SignatureOrScenario string    `json:"signature_or_scenario"`
 	RawSummaryJSON      string    `json:"raw_summary_json"`

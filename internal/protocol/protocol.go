@@ -138,6 +138,8 @@ type ExternalSignal struct {
 	DstPort             int               `json:"dst_port,omitempty"`
 	L4Proto             string            `json:"l4_proto,omitempty"`
 	Indicator           string            `json:"indicator,omitempty"`
+	Domain              string            `json:"domain,omitempty"`
+	DomainSource        string            `json:"domain_source,omitempty"`
 	Severity            string            `json:"severity"` // "info" | "medium" | "high" | "critical"
 	SignatureOrScenario string            `json:"signature_or_scenario"`
 	Category            string            `json:"category,omitempty"`

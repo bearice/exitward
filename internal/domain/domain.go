@@ -52,6 +52,42 @@ func Normalize(raw string) (string, error) {
 	return ascii, nil
 }
 
+// StripOptionalPort strips a trailing ":port" from a host[:port] value only
+// when there is a single ':' and the suffix is strictly ASCII digits parsing to
+// a valid port in 1..65535. Malformed inputs (URLs like "http://example.com",
+// paths like "example.com:80/foo", non-numeric suffixes, out-of-range ports, or
+// bracketed/unbracketed IPv6 literals) are returned unchanged so Normalize
+// rejects them.
+func StripOptionalPort(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" || strings.Contains(s, "]") {
+		return s
+	}
+	if strings.Count(s, ":") != 1 {
+		return s
+	}
+	idx := strings.IndexByte(s, ':')
+	if idx <= 0 || idx == len(s)-1 {
+		return s
+	}
+	portStr := s[idx+1:]
+	if len(portStr) > 5 {
+		return s
+	}
+	port := 0
+	for i := 0; i < len(portStr); i++ {
+		c := portStr[i]
+		if c < '0' || c > '9' {
+			return s
+		}
+		port = port*10 + int(c-'0')
+	}
+	if port < 1 || port > 65535 {
+		return s
+	}
+	return s[:idx]
+}
+
 // ETLDPlusOne returns the effective TLD+1 for analytics grouping only.
 // Callers must never use this to auto-expand allowlist grants across shared suffixes.
 func ETLDPlusOne(canonical string) string {

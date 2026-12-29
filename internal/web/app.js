@@ -551,6 +551,7 @@
             return h('div', { class: 'signal', style: { '--c': `var(--${sc === 'info' ? 'accent' : sc})` } },
               h('div', { class: 'chips' }, badge(s.signal_type, 'b-' + sc), badge('sev ' + s.severity, 'b-mute'), h('span', { class: 'muted small' }, s.source + ' · ' + fmtAbs(s.observed_at))),
               h('div', null, h('b', null, s.signature_or_scenario || '—')),
+              s.domain ? h('div', { class: 'mono small' }, s.domain + (s.domain_source ? ` · ${s.domain_source}` : '')) : null,
               s.indicator ? h('div', { class: 'mono small muted' }, s.indicator) : null,
               s.raw_summary_json && s.raw_summary_json !== '{}' ? h('details', null, h('summary', { class: 'muted small' }, 'Raw summary'), jsonView(s.raw_summary_json)) : null);
           })) : h('div', { class: 'muted' }, 'No IDS / TI signals linked.')),
