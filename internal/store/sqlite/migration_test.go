@@ -90,7 +90,7 @@ func TestIncrementalMigration0001To0004(t *testing.T) {
 		t.Fatalf("InsertExternalSignal post-upgrade: inserted=%v err=%v", inserted, err)
 	}
 
-	sigs, err := st.ListExternalSignalsForHost(ctx, "net-1", "h-1", 10)
+	sigs, err := st.ListExternalSignalsForHost(ctx, "net-1", "h-1", 10, true)
 	if err != nil {
 		t.Fatalf("ListExternalSignalsForHost: %v", err)
 	}

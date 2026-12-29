@@ -227,6 +227,7 @@ func (s *Server) visibleTools(p *authz.Principal) []map[string]any {
 		}, []string{"network_id", "host_id"}),
 	}
 	tools = append(tools, s.phase2Tools(p)...)
+	tools = append(tools, s.suppressionTools(p)...)
 	if p.HasCapability(authz.CapTriage) {
 		tools = append(tools, toolDef("submit_triage_note", "Attach a recommendation-only assessment bound to expected_evidence_digest (does not mutate live policy).", map[string]any{
 			"review_item_id":           map[string]any{"type": "string"},
@@ -577,6 +578,9 @@ func (s *Server) executeTool(ctx context.Context, p *authz.Principal, name strin
 
 	default:
 		if out, handled, err := s.executePhase2Tool(ctx, p, name, rawArgs); handled {
+			return out, err
+		}
+		if out, handled, err := s.executeSuppressionTool(ctx, p, name, rawArgs); handled {
 			return out, err
 		}
 		return nil, fmt.Errorf("unknown or disabled tool %q", name)

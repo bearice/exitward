@@ -781,12 +781,12 @@ func (s *Store) InsertExternalSignal(ctx context.Context, sig store.ExternalSign
 	var inserted bool
 	err := s.withWriteTx(ctx, func(tx *sql.Tx) error {
 		res, err := tx.ExecContext(ctx, `
-			INSERT INTO external_signals (id, agent_id, sensor_instance_id, sensor_run_id, source_event_id, network_id, host_id, source, signal_type, sensor_flow_id, indicator, domain, domain_source, severity, signature_or_scenario, raw_summary_json, observed_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			INSERT INTO external_signals (id, agent_id, sensor_instance_id, sensor_run_id, source_event_id, network_id, host_id, source, signal_type, sensor_flow_id, indicator, domain, domain_source, severity, signature_or_scenario, raw_summary_json, observed_at, suppressed_by)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT(network_id, agent_id, sensor_instance_id, sensor_run_id, source_event_id) DO NOTHING`,
 			sig.ID, sig.AgentID, sig.SensorInstanceID, sig.SensorRunID, sig.SourceEventID, sig.NetworkID, sig.HostID,
 			sig.Source, sig.SignalType, sig.SensorFlowID, sig.Indicator, sig.Domain, sig.DomainSource, sig.Severity, sig.SignatureOrScenario,
-			sig.RawSummaryJSON, store.FormatTime(sig.ObservedAt))
+			sig.RawSummaryJSON, store.FormatTime(sig.ObservedAt), sig.SuppressedBy)
 		if err != nil {
 			return err
 		}
@@ -797,12 +797,16 @@ func (s *Store) InsertExternalSignal(ctx context.Context, sig store.ExternalSign
 	return inserted, err
 }
 
-func (s *Store) ListExternalSignalsForHost(ctx context.Context, networkID, hostID string, limit int) ([]store.ExternalSignalRecord, error) {
+func (s *Store) ListExternalSignalsForHost(ctx context.Context, networkID, hostID string, limit int, includeSuppressed bool) ([]store.ExternalSignalRecord, error) {
 	limit = store.NormalizeLimit(limit, 20, 100)
+	suppressedFilter := " AND suppressed_by = ''"
+	if includeSuppressed {
+		suppressedFilter = ""
+	}
 	rows, err := s.readExec(ctx).QueryContext(ctx, `
-		SELECT id, agent_id, sensor_instance_id, sensor_run_id, source_event_id, network_id, host_id, source, signal_type, sensor_flow_id, indicator, domain, domain_source, severity, signature_or_scenario, raw_summary_json, observed_at
+		SELECT id, agent_id, sensor_instance_id, sensor_run_id, source_event_id, network_id, host_id, source, signal_type, sensor_flow_id, indicator, domain, domain_source, severity, signature_or_scenario, raw_summary_json, observed_at, suppressed_by
 		FROM external_signals
-		WHERE network_id = ? AND host_id = ?
+		WHERE network_id = ? AND host_id = ?`+suppressedFilter+`
 		ORDER BY observed_at DESC
 		LIMIT ?`, networkID, hostID, limit)
 	if err != nil {
@@ -815,7 +819,7 @@ func (s *Store) ListExternalSignalsForHost(ctx context.Context, networkID, hostI
 		var oAt string
 		if err := rows.Scan(&r.ID, &r.AgentID, &r.SensorInstanceID, &r.SensorRunID, &r.SourceEventID, &r.NetworkID, &r.HostID,
 			&r.Source, &r.SignalType, &r.SensorFlowID, &r.Indicator, &r.Domain, &r.DomainSource, &r.Severity, &r.SignatureOrScenario,
-			&r.RawSummaryJSON, &oAt); err != nil {
+			&r.RawSummaryJSON, &oAt, &r.SuppressedBy); err != nil {
 			return nil, err
 		}
 		r.ObservedAt = store.ParseTime(oAt)
@@ -1137,7 +1141,7 @@ func (s *Store) GetReviewDetail(ctx context.Context, networkIDs []string, review
 	}
 
 	host, _ := s.GetHost(ctx, r.NetworkID, r.HostID)
-	signals, _ := s.ListExternalSignalsForHost(ctx, r.NetworkID, r.HostID, 20)
+	signals, _ := s.ListExternalSignalsForHost(ctx, r.NetworkID, r.HostID, 20, false)
 
 	aRows, err := s.readExec(ctx).QueryContext(ctx, `
 		SELECT id, review_item_id, actor_type, actor_id, provider, model_name, prompt_version, evidence_digest, recommended_action, risk_score, confidence, reasoning, evidence_refs_json, created_at

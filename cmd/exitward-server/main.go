@@ -168,6 +168,11 @@ func main() {
 				} else if n > 0 {
 					logger.Info("published revisions after rule expiry", "count", n)
 				}
+				if n, err := policySvc.ReapExpiredSuppressions(ctx); err != nil {
+					logger.Warn("signal suppression expiry reaper failed", "err", err)
+				} else if n > 0 {
+					logger.Info("expired signal suppressions (audit only; egress policy unchanged)", "count", n)
+				}
 				if n, err := policySvc.RelayOutbox(ctx); err != nil {
 					logger.Warn("policy outbox relay failed", "err", err)
 				} else if n > 0 {
