@@ -338,7 +338,19 @@ type AgentConfig struct {
 	Suricata         SuricataConfig     `yaml:"suricata"`
 	Neighbors        NeighborSyncConfig `yaml:"neighbors"`
 	Leases           LeasesConfig       `yaml:"leases"`
+	Conntrack        ConntrackConfig    `yaml:"conntrack"`
 	AlertControl     AlertControlConfig `yaml:"alert_control"`
+}
+
+// ConntrackConfig enables the Linux netfilter conntrack (ctnetlink) flow
+// adapter. Subscribing to conntrack multicast events requires CAP_NET_ADMIN.
+type ConntrackConfig struct {
+	Enabled bool `yaml:"enabled"`
+	// EmitNew also emits state "active" summaries on NEW events; by default
+	// only DESTROY ("closed") summaries with final counters are emitted.
+	EmitNew            bool `yaml:"emit_new"`
+	ReceiveBufferBytes int  `yaml:"receive_buffer_bytes"` // netlink SO_RCVBUF(FORCE), default 4 MiB
+	MaxQueuedEvents    int  `yaml:"max_queued_events"`    // bounded in-memory queue, default 4096
 }
 
 // LeasesConfig enables the DHCP lease-file hostname adapter.
@@ -780,6 +792,12 @@ func (c *AgentConfig) ApplyDefaults() {
 	}
 	if c.AlertControl.MaxCoalesceKeys == 0 {
 		c.AlertControl.MaxCoalesceKeys = DefaultMaxCoalesceKeys
+	}
+	if c.Conntrack.ReceiveBufferBytes <= 0 {
+		c.Conntrack.ReceiveBufferBytes = 4 << 20
+	}
+	if c.Conntrack.MaxQueuedEvents <= 0 {
+		c.Conntrack.MaxQueuedEvents = 4096
 	}
 	if strings.TrimSpace(c.Leases.Format) == "" {
 		c.Leases.Format = "auto"

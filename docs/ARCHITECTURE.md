@@ -95,6 +95,9 @@ exitward/
 │   │   └── migrations/         # Explicit sqlite/ and postgres/ checksummed migrations
 │   ├── adapters/               # Pure observation emitters (no store/policy authority)
 │   │   ├── suricata/           # EVE follower (rotation/copytruncate/gap aware)
+│   │   ├── neigh/              # Linux NETLINK_ROUTE neighbor (IP -> MAC) stream
+│   │   ├── leases/             # dnsmasq / Kea DHCP lease hostnames
+│   │   ├── conntrack/          # Linux NETLINK_NETFILTER ctnetlink flow events + CT_DELETE encoder
 │   │   ├── dns/                # dnstap receiver + optional query-log tailers
 │   │   ├── crowdsec/           # LAPI decision state replicator (startup snapshot + delta sync)
 │   │   └── generic/            # Restricted JSONL external sensor adapter
@@ -199,7 +202,15 @@ Exitward is built to coexist cleanly with existing Linux gateway tools via narro
 - **Honest Attribution Semantics:** Recognizes optional `dnstap` fields, client cache hits, resolver views, shared forwarders, and truncated logs. Stores per-RR records `(qname, rrtype, rcode, resolved_ip, cname_chain, served_ttl, view, event_time, receipt_time, attribution_confidence)`. Missing DNS evidence is tracked as uncertainty/coverage gap, not absolute proof of raw-IP bypass when sensor coverage is degraded.
 - **Optional RPZ Exporter (`export/dns_rpz` — Phase 3+):** Exports **only unconditional global denies** matching the resolver view, advancing SOA serials even on rollback and tracking separate desired/applied exporter digests (never part of the local atomic commit).
 
-### 5.5 Generic External Sensors
+### 5.5 Linux Netfilter Conntrack (`adapters/conntrack`, optional)
+- **Pure-Go ctnetlink:** `internal/adapters/conntrack` opens an `AF_NETLINK` / `NETLINK_NETFILTER` socket (no `conntrack(8)`, no `os/exec`, no external modules), subscribes to `NFNLGRP_CONNTRACK_NEW` + `NFNLGRP_CONNTRACK_DESTROY`, sizes the receive buffer with `SO_RCVBUFFORCE` (falling back to `SO_RCVBUF`), and uses a 500 ms `SO_RCVTIMEO` for prompt shutdown. The wire codec (`wire.go`: nlmsghdr/nfgenmsg, nested NLA tuples, IPv4/IPv6, `CTA_COUNTERS_*` 64-bit with 32-bit fallback, `CTA_PROTOINFO_TCP_STATE`, `CTA_ID`, `CTA_MARK`, `CTA_STATUS`, `CTA_TIMESTAMP`) is platform-independent and unit-tested on every OS; a `!linux` stub returns an unsupported error.
+- **Flow summaries:** only egress flows are emitted — the pre-NAT source (original tuple source) inside `local_cidrs` and the post-NAT destination (reply tuple source) public and outside `local_cidrs`. Each `flow_summary` carries `sensor_flow_id = ct-<CTA_ID>-<start ns>` (kernel start timestamp, else the NEW observation time from a bounded cache) under a per-process `sensor_run_id`, `state` `closed` on DESTROY (default) or `active` on NEW (`conntrack.emit_new: true`), exact `bytes_out`/`bytes_in`, and optional `packets_out`/`packets_in`, `tcp_state` (Linux `TCP_CONNTRACK_*` name, e.g. `SYN_SENT` vs `ESTABLISHED`) and `nat_translated` (reply tuple ≠ inverse of original, or `IPS_SRC_NAT`/`IPS_DST_NAT`). These fields are `omitempty`, so existing flow encodings and `payload_sha256` are unchanged. **Upgrade order:** upgrade servers before enabling conntrack on agents; an older server re-encodes events without the new fields, fails the payload hash, and quarantines the batch.
+- **Operational safety:** `conntrack.enabled` defaults to `false`; `receive_buffer_bytes` (default 4 MiB) and `max_queued_events` (default 4096) bound memory. A full queue drops the newest event (counted) so socket draining never stalls; kernel `ENOBUFS` overruns are counted and reading continues. Health reports adapter `conntrack_netlink` (`ok` / `degraded` once any drop occurred, with cumulative `drops` / `error` on socket failure). Events share the collector's per-batch count + byte budget with the EVE follower and host-binding sources.
+- **Privileges & kernel settings:** joining ctnetlink multicast groups requires `CAP_NET_ADMIN` (e.g. `AmbientCapabilities=CAP_NET_ADMIN` on a dedicated agent unit); counters need `net.netfilter.nf_conntrack_acct=1` and accurate durations need `net.netfilter.nf_conntrack_timestamp=1`.
+- **Phase 3 hook:** `BuildDeleteMessage(tuple, seq)` encodes `IPCTNL_MSG_CT_DELETE` (`NLM_F_REQUEST|NLM_F_ACK`, nested `CTA_TUPLE_ORIG`) and `ParseDeleteAck` decodes the kernel ACK (`ENOENT` → `ErrNotFound`); the `Deleter` interface (`DeleteFlow(ctx, tuple)`, Linux `NetlinkDeleter`) lets enforcement evict established TCP/UDP flows on grant expiry or deny activation using the same tested serializer. It is not wired into the agent yet.
+- **Coexistence with Suricata:** conntrack and EVE `flow` records are independent `flow_summary` sources (distinct `sensor_run_id` / `sensor_flow_id`), so enabling both records a connection twice; server-side 5-tuple/time merging is a follow-up. Typical deployments keep Suricata for L7 (SNI/HTTP/DNS/IDS) and pick one flow source.
+
+### 5.6 Generic External Sensors
 - Restricted local JSONL / Unix socket adapter (`adapters/generic`) where `sensor_id`, allowed `network_id`, and trust level are bound strictly to peer credentials/ACL—**never trusting self-declared source labels in payloads**.
 
 ---
