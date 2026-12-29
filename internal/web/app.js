@@ -354,7 +354,7 @@
   // Update params in the URL without re-fetching (for client-side state).
   function setParams(patch) {
     Object.assign(state.params, patch);
-    for (const k of Object.keys(state.params)) if (state.params[k] === '' || state.params[k] == null) delete state.params[k];
+    for (const k of Object.keys(state.params)) if (state.params[k] == null || (state.params[k] === '' && k !== 'l4_proto')) delete state.params[k];
     history.replaceState(null, '', buildHash(state.route, state.params));
   }
 
