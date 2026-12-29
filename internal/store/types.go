@@ -132,6 +132,54 @@ type ExternalSignalRecord struct {
 	SignatureOrScenario string    `json:"signature_or_scenario"`
 	RawSummaryJSON      string    `json:"raw_summary_json"`
 	ObservedAt          time.Time `json:"observed_at"`
+	// SuppressedBy is the signal_suppressions.id (or "config:ignore_alert_sids")
+	// that silenced review/alert creation for this signal; empty when not suppressed.
+	SuppressedBy string `json:"suppressed_by,omitempty"`
+}
+
+// SuppressedByConfigSIDs marks signals silenced by static triage.ignore_alert_sids.
+const SuppressedByConfigSIDs = "config:ignore_alert_sids"
+
+// SignalSuppressionRecord is a control-plane triage rule that silences review
+// and notification creation for matching external signals. It never alters
+// egress policy (policy_rules / signed revisions).
+type SignalSuppressionRecord struct {
+	ID          string     `json:"id"`
+	NetworkID   string     `json:"network_id"`
+	Source      string     `json:"source"`
+	MatchKind   string     `json:"match_kind"` // "sid" | "scenario_exact"
+	MatchValue  string     `json:"match_value"`
+	ScopeType   string     `json:"scope_type"` // "host" | "role" | "network"
+	ScopeID     string     `json:"scope_id"`
+	TargetType  string     `json:"target_type"` // "domain_exact" | "domain_suffix" | "ip" | "any"
+	TargetValue string     `json:"target_value"`
+	L4Proto     string     `json:"l4_proto"`
+	DstPort     int        `json:"dst_port"`
+	Reason      string     `json:"reason"`
+	CreatedBy   string     `json:"created_by"`
+	CreatedAt   time.Time  `json:"created_at"`
+	ExpiresAt   *time.Time `json:"expires_at,omitempty"`
+	RevokedAt   *time.Time `json:"revoked_at,omitempty"`
+	RevokedBy   string     `json:"revoked_by,omitempty"`
+	HitCount    int64      `json:"hit_count"`
+	LastHitAt   *time.Time `json:"last_hit_at,omitempty"`
+}
+
+// IsActiveAt reports whether the suppression silences signals at now.
+func (r SignalSuppressionRecord) IsActiveAt(now time.Time) bool {
+	if r.RevokedAt != nil {
+		return false
+	}
+	return r.ExpiresAt == nil || now.Before(*r.ExpiresAt)
+}
+
+// SignalSuppressionQuery filters ListSignalSuppressions.
+type SignalSuppressionQuery struct {
+	NetworkIDs      []string
+	HostID          string // optional: only host-scoped suppressions for this host
+	IncludeInactive bool   // include revoked and expired suppressions
+	Now             time.Time
+	Limit           int
 }
 
 type BaselineRecord struct {

@@ -9,6 +9,9 @@
   const ALL_STATUSES = [...OPEN_STATUSES, 'approved', 'denied', 'suppressed'];
   const KNOWN_REASONS = ['raw_ip', 'no_sni', 'first_seen', 'ids_alert', 'ti_hit', 'beacon_suspected', 'newly_registered_domain', 'sni_is_ip'];
   const TEMP_TTLS = [[3600, '1 hour'], [4 * 3600, '4 hours'], [8 * 3600, '8 hours'], [24 * 3600, '24 hours']];
+  const SUPPRESS_TTLS = [[24 * 3600, '24 hours'], [7 * 24 * 3600, '7 days'], [30 * 24 * 3600, '30 days'], [0, 'Permanent']];
+  const NARROW_TARGETS = ['domain_exact', 'domain_suffix', 'ip'];
+  const SUPPRESS_NOTE = 'Suppression silences review/alert creation only. Egress policy is unchanged and suppressed signals are still recorded.';
   const DESIRED_NOTE = 'Desired policy (enforcement activates in Phase 3)';
   const PAGE_MAX = 200; // server-side NormalizeLimit cap
   const REFRESH_MS = 30000;
@@ -22,6 +25,7 @@
     flows: { title: 'Flows', view: viewFlows },
     gateways: { title: 'Gateways', view: viewGateways },
     policies: { title: 'Policies', view: viewPolicies },
+    suppressions: { title: 'Signal Suppressions', view: viewSuppressions },
     audit: { title: 'Audit Log', view: viewAudit },
   };
 
@@ -245,7 +249,7 @@
   // Escape / backdrop: resolve any pending prompt as cancelled.
   function dismissModal() { const d = state.modalDone; if (d) d(null); else closeModal(); }
   function openModal(...children) {
-    $('#modal').replaceChildren(...children);
+    $('#modal').replaceChildren(...children.filter(c => c !== null && c !== undefined && c !== false));
     $('#modal').hidden = false; $('#modalBackdrop').hidden = false;
   }
   function impactList(pv) {
@@ -258,6 +262,7 @@
       x.verdict_before || x.verdict_after ? h('span', { class: 'mono' }, `${x.verdict_before || '—'} → ${x.verdict_after || '—'}`) : null)),
     (pv.affected_hosts || []).length > rows.length ? h('div', { class: 'muted small' }, `…and ${pv.affected_hosts.length - rows.length} more`) : null);
   }
+  const isSuppressionOp = op => /signal_suppression/.test(op || '');
   // Two-step protected-host confirmation. Resolves true to proceed.
   function confirmProtected(pv) {
     return new Promise(resolve => {
@@ -268,10 +273,12 @@
       ack.addEventListener('change', () => { go.disabled = !ack.checked; });
       openModal(
         h('h3', null, 'Confirm change affecting protected hosts'),
-        h('div', { class: 'warn' }, `This ${pv.operation} changes the desired policy for protected host(s): ${(pv.protected_hosts || []).join(', ')}.`),
+        h('div', { class: 'warn' }, isSuppressionOp(pv.operation)
+          ? `This ${pv.operation} affects protected scope(s): ${(pv.protected_hosts || []).join(', ')}.`
+          : `This ${pv.operation} changes the desired policy for protected host(s): ${(pv.protected_hosts || []).join(', ')}.`),
         h('div', null, pv.summary || ''),
-        section('Affected hosts', impactList(pv)),
-        h('div', { class: 'muted small' }, `State version ${pv.state_version}. The confirmation is single-use, bound to this exact operation and state, and expires ${pv.confirmation_expires_at ? fmtRel(pv.confirmation_expires_at) : 'soon'}. ${DESIRED_NOTE}.`),
+        isSuppressionOp(pv.operation) ? null : section('Affected hosts', impactList(pv)),
+        h('div', { class: 'muted small' }, `State version ${pv.state_version}. The confirmation is single-use, bound to this exact operation and state, and expires ${pv.confirmation_expires_at ? fmtRel(pv.confirmation_expires_at) : 'soon'}. ${isSuppressionOp(pv.operation) ? SUPPRESS_NOTE : DESIRED_NOTE + '.'}`),
         h('label', { class: 'check' }, ack, ' I understand this affects protected hosts'),
         h('div', { class: 'actions' }, h('button', { class: 'btn', onclick: () => done(false) }, 'Cancel'), go));
     });
@@ -508,7 +515,7 @@
 
       const evidence = tryParse(it.evidence_json);
       const body = h('div', { style: { display: 'grid', gap: '18px' } },
-        reviewActions(it, d.host),
+        reviewActions(it, d.host, d.external_signals || [], evidence),
         it.resolution ? section('Resolution', kv([['Outcome', actionBadge(it.resolution)], ['Note', it.resolution_note || '—']])) : null,
         enrichmentSection(d.enrichment, it),
         h('div', { class: 'links' },
@@ -546,15 +553,8 @@
             a.evidence_digest && a.evidence_digest !== it.evidence_digest ? badge('stale: evidence changed since assessment', 'b-med') : null,
           ))) : h('div', { class: 'muted' }, 'No assessments yet. LLM / human triage notes are recommendation-only and never change live policy.')),
         section(`External signals (${(d.external_signals || []).length})`,
-          (d.external_signals || []).length ? h('div', { style: { display: 'grid', gap: '10px' } }, d.external_signals.map(s => {
-            const sc = sevClass(s.severity);
-            return h('div', { class: 'signal', style: { '--c': `var(--${sc === 'info' ? 'accent' : sc})` } },
-              h('div', { class: 'chips' }, badge(s.signal_type, 'b-' + sc), badge('sev ' + s.severity, 'b-mute'), h('span', { class: 'muted small' }, s.source + ' · ' + fmtAbs(s.observed_at))),
-              h('div', null, h('b', null, s.signature_or_scenario || '—')),
-              s.domain ? h('div', { class: 'mono small' }, s.domain + (s.domain_source ? ` · ${s.domain_source}` : '')) : null,
-              s.indicator ? h('div', { class: 'mono small muted' }, s.indicator) : null,
-              s.raw_summary_json && s.raw_summary_json !== '{}' ? h('details', null, h('summary', { class: 'muted small' }, 'Raw summary'), jsonView(s.raw_summary_json)) : null);
-          })) : h('div', { class: 'muted' }, 'No IDS / TI signals linked.')),
+          (d.external_signals || []).length ? h('div', { style: { display: 'grid', gap: '10px' } }, d.external_signals.map(signalCard))
+            : h('div', { class: 'muted' }, 'No IDS / TI signals linked.')),
         section('Evidence', evidence || it.evidence_json ? jsonView(it.evidence_json) : h('div', { class: 'muted' }, 'No evidence payload.')),
       );
       if (ctrl.signal.aborted) return;
@@ -582,7 +582,7 @@
 
   // Review-scoped writes. Every action is bound to the evidence digest the
   // operator is looking at (compare-and-set on the server).
-  function reviewActions(it, host) {
+  function reviewActions(it, host, signals, evidence) {
     const open = OPEN_STATUSES.includes(it.status);
     if (!state.me) return null;
     const bar = h('div', { class: 'action-bar' });
@@ -620,6 +620,15 @@
           if (v) resolve('dismiss', { note: v.note, reason: v.note }, 'Dismissed');
         } }, 'Dismiss'));
       }
+    }
+    const sidInfo = (it.trigger_reasons || []).includes('ids_alert') ? reviewSID(it, signals, evidence) : null;
+    if (sidInfo && canSuppress()) {
+      bar.appendChild(h('button', { class: 'btn btn-sm', title: `Silence future ${sidInfo.source} SID ${sidInfo.sid} alerts (egress policy unchanged)`, onclick: async () => {
+        const body = await suppressSIDModal(it, host, sidInfo);
+        if (!body) return;
+        const res = await policyWrite('POST', '/api/v1/suppressions', body, { success: 'Suppressed' });
+        if (res) { showReview(it.id); render({ silent: true }); refreshMeta(); }
+      } }, 'Suppress SID'));
     }
     if (can('triage')) {
       if (state.me.features && state.me.features.enrichment && it.target_type === 'domain') {
@@ -689,6 +698,7 @@
       ['baselines', 'Baselines', () => hostBaselines(netId, hostId, ctrl.signal)],
       ['reviews', 'Reviews', () => hostReviews(netId, hostId, ctrl.signal)],
       ['flows', 'Recent flows', () => hostFlows(netId, hostId, ctrl.signal)],
+      ['signals', 'Signals', () => hostSignals(netId, hostId, ctrl.signal)],
     ];
     const tabBar = h('div', { class: 'tabs' });
     const select = async key => {
@@ -1131,6 +1141,167 @@
     }
     return h('div', { style: { display: 'grid', gap: '14px' } }, revBox,
       h('div', null, h('div', { class: 'toolbar' }, chips, h('span', { class: 'spacer' }), search), h('div', { class: 'card' }, tableBox)));
+  }
+
+  // ------------------------------------------------------------------ signal suppressions
+  const canSuppress = () => canWrite() && !!(state.me.features && state.me.features.signal_suppressions) && (can('triage') || can('policy_admin'));
+  const canRevokeSuppression = r => canWrite() && (can('policy_admin') || (can('triage') && r.scope_type === 'host' && NARROW_TARGETS.includes(r.target_type)));
+  function signalSID(s) {
+    const raw = tryParse(s.raw_summary_json || '') || {};
+    const meta = raw.metadata || {};
+    const fromMeta = parseInt(meta.sid, 10);
+    if (fromMeta > 0) return fromMeta;
+    const m = /^\s*SID:(\d+)/.exec(s.signature_or_scenario || '');
+    return m ? parseInt(m[1], 10) : 0;
+  }
+  // Picks the SID evidence most relevant to this review (same target first).
+  function reviewSID(it, signals, evidence) {
+    const withSID = signals.map(s => ({ s, sid: signalSID(s) })).filter(x => x.sid > 0);
+    const hit = withSID.find(x => x.s.domain === it.target || x.s.indicator === it.target) || withSID[0];
+    if (hit) {
+      const ind = hit.s.indicator || '';
+      const ip = /^\d{1,3}(\.\d{1,3}){3}$/.test(ind) || (ind.includes(':') && /^[0-9a-fA-F:.]+$/.test(ind)) ? ind : '';
+      return { sid: hit.sid, source: hit.s.source || 'suricata', ip };
+    }
+    const m = evidence && /^\s*SID:(\d+)/.exec(evidence.signature || '');
+    return m ? { sid: parseInt(m[1], 10), source: evidence.source || 'suricata', ip: evidence.indicator || evidence.dst_ip || '' } : null;
+  }
+  function signalCard(s) {
+    const sc = sevClass(s.severity);
+    const sup = s.suppressed_by || '';
+    return h('div', { class: 'signal' + (sup ? ' suppressed' : ''), style: { '--c': `var(--${sc === 'info' ? 'accent' : sc})` } },
+      h('div', { class: 'chips' }, badge(s.signal_type, 'b-' + sc), badge('sev ' + s.severity, 'b-mute'),
+        sup ? badge(sup.startsWith('config:') ? 'suppressed · config SID' : 'suppressed', 'b-mute', 'Suppressed by ' + sup) : null,
+        h('span', { class: 'muted small' }, s.source + ' · ' + fmtAbs(s.observed_at))),
+      h('div', null, h('b', null, s.signature_or_scenario || '—')),
+      s.domain ? h('div', { class: 'mono small' }, s.domain + (s.domain_source ? ` · ${s.domain_source}` : '')) : null,
+      s.indicator ? h('div', { class: 'mono small muted' }, s.indicator) : null,
+      s.raw_summary_json && s.raw_summary_json !== '{}' ? h('details', null, h('summary', { class: 'muted small' }, 'Raw summary'), jsonView(s.raw_summary_json)) : null);
+  }
+  // Inline form defaulting to the narrowest safe scope: host + exact domain (or IP).
+  function suppressSIDModal(it, host, info) {
+    return new Promise(resolve => {
+      const done = v => { closeModal(); resolve(v); };
+      state.modalDone = done;
+      const admin = can('policy_admin');
+      const isDomain = it.target_type === 'domain';
+      const ipDefault = isDomain ? (info.ip || '') : it.target;
+      const scopeSel = h('select', null, [
+        ['host', `Host ${it.host_id}`],
+        admin && host && host.role ? ['role', `Role ${host.role}`] : null,
+        admin ? ['network', `Network ${it.network_id}`] : null,
+      ].filter(Boolean).map(([v, l]) => h('option', { value: v }, l)));
+      const targetSel = h('select', null, [
+        isDomain ? ['domain_exact', 'Exact domain'] : null,
+        isDomain ? ['domain_suffix', 'Domain suffix (whole DNS labels)'] : null,
+        ['ip', 'IP address'],
+        admin ? ['any', 'Any destination'] : null,
+      ].filter(Boolean).map(([v, l]) => h('option', { value: v, selected: v === (isDomain ? 'domain_exact' : 'ip') }, l)));
+      const valueIn = h('input', { type: 'text', value: isDomain ? it.target : ipDefault, required: true });
+      const ttlSel = h('select', null, SUPPRESS_TTLS.map(([v, l]) => h('option', { value: String(v), selected: v === 24 * 3600 }, l)));
+      const reasonIn = h('textarea', { maxlength: 1000, required: true, placeholder: 'Why is this alert benign for this scope?' });
+      const open = OPEN_STATUSES.includes(it.status);
+      const dismissCb = h('input', { type: 'checkbox', checked: open, disabled: !open });
+      const summary = h('div', { class: 'muted small mono' });
+      const update = () => {
+        const tt = targetSel.value;
+        valueIn.disabled = tt === 'any';
+        valueIn.required = tt !== 'any';
+        if (tt === 'any') valueIn.value = '';
+        else if (tt === 'ip' && (!valueIn.value || valueIn.value === it.target) && ipDefault) valueIn.value = ipDefault;
+        else if (tt !== 'ip' && isDomain && (!valueIn.value || valueIn.value === ipDefault)) valueIn.value = it.target;
+        const scopeID = scopeSel.value === 'host' ? it.host_id : scopeSel.value === 'role' ? host.role : it.network_id;
+        summary.textContent = `${info.source} SID ${info.sid} · ${scopeSel.value}:${scopeID} · ${tt}${valueIn.value ? ' ' + valueIn.value : ''}`;
+      };
+      scopeSel.addEventListener('change', update);
+      targetSel.addEventListener('change', update);
+      valueIn.addEventListener('input', update);
+      update();
+      const field = (label, el) => h('label', { class: 'field' }, h('span', null, label), el);
+      const form = h('form', { style: { display: 'grid', gap: '12px' }, onsubmit: e => {
+        e.preventDefault();
+        const scope = scopeSel.value;
+        const body = {
+          network_id: it.network_id, source: info.source, match_kind: 'sid', match_value: String(info.sid),
+          scope_type: scope, scope_id: scope === 'host' ? it.host_id : scope === 'role' ? host.role : it.network_id,
+          target_type: targetSel.value, target_value: targetSel.value === 'any' ? '' : valueIn.value.trim(),
+          ttl_sec: Number(ttlSel.value), reason: reasonIn.value.trim(),
+        };
+        if (dismissCb.checked && open) body.dismiss_review_id = it.id;
+        done(body);
+      } },
+      h('div', { class: 'chips' }, badge(info.source, 'b-info'), badge('SID ' + info.sid, 'b-crit'), host && host.protected ? badge('protected host', 'b-high') : null),
+      field('Scope', scopeSel), field('Target', targetSel), field('Target value', valueIn), field('Duration', ttlSel), field('Reason', reasonIn),
+      h('label', { class: 'check' }, dismissCb, ' Dismiss this review'),
+      summary,
+      h('div', { class: 'muted small' }, (admin ? '' : 'Triage tokens may only create host-scoped domain / IP suppressions. ') +
+        'Protected hosts, network scope and infra/iot/server roles require two-step confirmation. ' + SUPPRESS_NOTE),
+      h('div', { class: 'actions' }, h('button', { class: 'btn', type: 'button', onclick: () => done(null) }, 'Cancel'), h('button', { class: 'btn btn-primary', type: 'submit' }, 'Suppress')));
+      openModal(h('h3', null, 'Suppress SID'), form);
+    });
+  }
+  async function hostSignals(netId, hostId, signal) {
+    const toggle = h('input', { type: 'checkbox' });
+    const box = h('div');
+    const load = async () => {
+      box.replaceChildren(loadingSkeleton(3));
+      const data = await api(`/api/v1/hosts/${encodeURIComponent(netId)}/${encodeURIComponent(hostId)}/signals`,
+        { limit: 100, include_suppressed: toggle.checked ? 'true' : '' }, signal);
+      const rows = data.signals || [];
+      box.replaceChildren(rows.length
+        ? h('div', { class: 'card' }, h('div', { class: 'card-body', style: { display: 'grid', gap: '10px' } }, rows.map(signalCard)))
+        : emptyState(toggle.checked ? 'No IDS / TI signals recorded' : 'No unsuppressed IDS / TI signals'));
+    };
+    toggle.addEventListener('change', () => load().catch(handleInlineErr(box)));
+    const wrap = h('div', null, h('div', { class: 'toolbar' }, h('label', { class: 'check' }, toggle, ' Show suppressed')), box);
+    await load();
+    return wrap;
+  }
+  function suppressionState(r) {
+    if (r.revoked_at) return r.revoked_by === 'expiry-reaper' ? badge('expired', 'b-mute') : badge('revoked', 'b-mute', r.revoked_by ? 'by ' + r.revoked_by : undefined);
+    if (r.expires_at && parseTs(r.expires_at) < Date.now()) return badge('expired', 'b-mute');
+    if (r.expires_at) return badge('expires ' + fmtRel(r.expires_at), 'b-med');
+    return badge('permanent', 'b-ok');
+  }
+  async function viewSuppressions({ signal, params }) {
+    const inactive = params.inactive === '1';
+    const data = await api('/api/v1/suppressions', { ...netParam(), include_inactive: inactive ? 'true' : '' }, signal);
+    const all = (data.suppressions || []).filter(inNet);
+    const tableBox = h('div');
+    const search = h('input', { type: 'search', class: 'search', placeholder: 'Search SID, scope, target, reason…  ( / )', value: params.q || '', id: 'viewSearch' });
+    const toggle = h('input', { type: 'checkbox', checked: inactive });
+    toggle.addEventListener('change', () => { setParams({ inactive: toggle.checked ? '1' : '' }); render({ silent: true }); });
+    const redraw = () => {
+      const q = search.value.trim().toLowerCase();
+      const rows = all.filter(r => !q || [r.source, r.match_kind, r.match_value, r.scope_type, r.scope_id, r.target_type, r.target_value, r.reason, r.created_by, r.network_id].join(' ').toLowerCase().includes(q));
+      tableBox.replaceChildren(dataTable({
+        id: 'suppressions', rows, empty: inactive ? 'No signal suppressions.' : 'No active signal suppressions. Use “Suppress SID” on an IDS review to create one.',
+        columns: [
+          { key: 'match', label: 'Match', sort: r => r.match_value, render: r => h('div', null, h('div', { class: 'primary mono' }, (r.match_kind === 'sid' ? 'SID ' : '') + r.match_value), h('div', { class: 'secondary' }, r.source + ' · ' + r.match_kind)) },
+          { key: 'scope', label: 'Scope', sort: r => r.scope_type + r.scope_id, render: r => h('div', null, h('div', null, r.scope_type), h('div', { class: 'secondary' }, r.scope_id + ' @ ' + r.network_id)) },
+          { key: 'target', label: 'Target', sort: r => r.target_value, render: r => h('div', null, h('div', { class: 'primary mono trunc', title: r.target_value }, r.target_value || 'any'), h('div', { class: 'secondary' }, r.target_type + (r.l4_proto || r.dst_port ? ` · ${r.l4_proto || 'any'}/${r.dst_port || '*'}` : ''))) },
+          { key: 'state', label: 'State', render: suppressionState },
+          { key: 'hits', label: 'Hits', num: true, sort: r => r.hit_count, render: r => fmtNum(r.hit_count) },
+          { key: 'last', label: 'Last hit', sort: r => r.last_hit_at || '', render: r => r.last_hit_at ? timeEl(r.last_hit_at) : '—' },
+          { key: 'reason', label: 'Reason', render: r => h('div', { class: 'trunc', title: r.reason }, r.reason || '—') },
+          { key: 'by', label: 'Created', sort: r => r.created_at, render: r => h('div', null, timeEl(r.created_at), h('div', { class: 'secondary' }, r.created_by)) },
+          { key: 'ops', label: '', render: r => !r.revoked_at && canRevokeSuppression(r) ? h('button', { class: 'btn btn-sm btn-danger', onclick: async e => {
+            e.stopPropagation();
+            const v = await promptModal({ title: 'Revoke signal suppression', submit: 'Revoke', fields: [{ key: 'reason', label: 'Reason', type: 'textarea' }],
+              note: `${r.source} ${r.match_kind} ${r.match_value} · ${r.scope_type} ${r.scope_id} · ${r.target_type} ${r.target_value || ''}. Matching signals will raise reviews again.` });
+            if (!v) return;
+            const res = await policyWrite('DELETE', `/api/v1/suppressions/${encodeURIComponent(r.id)}?network_id=${encodeURIComponent(r.network_id)}`, { reason: v.reason }, { success: 'Revoked' });
+            if (res) render({ silent: true });
+          } }, 'Revoke') : null },
+        ],
+      }));
+    };
+    search.addEventListener('input', debounce(() => { setParams({ q: search.value.trim() }); redraw(); }, 150));
+    redraw();
+    return h('div', { style: { display: 'grid', gap: '14px' } },
+      h('div', { class: 'card' }, h('div', { class: 'card-body rev-card' }, badge(SUPPRESS_NOTE, 'b-info'))),
+      h('div', null, h('div', { class: 'toolbar' }, h('label', { class: 'check' }, toggle, ' Show inactive / revoked'), h('span', { class: 'spacer' }), search),
+        h('div', { class: 'card' }, tableBox)));
   }
 
   async function viewAudit({ signal, params }) {

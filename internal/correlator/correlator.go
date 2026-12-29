@@ -17,6 +17,7 @@ import (
 	"github.com/bearice/exitward/internal/domain"
 	"github.com/bearice/exitward/internal/protocol"
 	"github.com/bearice/exitward/internal/store"
+	"github.com/bearice/exitward/internal/suppression"
 )
 
 type pendingRawFlow struct {
@@ -673,6 +674,40 @@ func (e *Engine) processEvent(ctx context.Context, agent *authz.AgentPrincipal, 
 			}
 		}
 
+		// Suppression gate (control-plane only; never touches egress policy):
+		// 1. static triage.ignore_alert_sids, 2. active signal_suppressions.
+		// Suppressed signals are still persisted with suppressed_by for forensics.
+		suppressedBy := ""
+		var matchedSup *store.SignalSuppressionRecord
+		sid, hasSID := extractSignalSID(ev.Signal)
+		if hasSID {
+			if _, ignored := e.ignoreSIDs[sid]; ignored {
+				suppressedBy = store.SuppressedByConfigSIDs
+			}
+		}
+		if suppressedBy == "" {
+			sups, err := e.store.ListActiveSignalSuppressions(ctx, agent.NetworkID, time.Now().UTC())
+			if err != nil {
+				return err
+			}
+			if len(sups) > 0 {
+				var ips []string
+				for _, raw := range []string{ev.Signal.Indicator, ev.Signal.DstIP} {
+					if a, ok := domain.CanonicalIP(raw); ok {
+						ips = append(ips, a.String())
+					}
+				}
+				matchedSup = suppression.FirstMatch(sups, suppression.Candidate{
+					Source: ev.Signal.Source, SID: sid, HasSID: hasSID, Scenario: ev.Signal.SignatureOrScenario,
+					NetworkID: agent.NetworkID, Host: host, Domain: resolvedDomain, IPs: ips,
+					L4Proto: ev.Signal.L4Proto, DstPort: ev.Signal.DstPort,
+				})
+				if matchedSup != nil {
+					suppressedBy = matchedSup.ID
+				}
+			}
+		}
+
 		rawSummary, _ := json.Marshal(ev.Signal)
 		inserted, err := e.store.InsertExternalSignal(ctx, store.ExternalSignalRecord{
 			AgentID:             agent.AgentID,
@@ -691,9 +726,19 @@ func (e *Engine) processEvent(ctx context.Context, agent *authz.AgentPrincipal, 
 			SignatureOrScenario: ev.Signal.SignatureOrScenario,
 			RawSummaryJSON:      string(rawSummary),
 			ObservedAt:          obsAt,
+			SuppressedBy:        suppressedBy,
 		})
 		if err != nil {
 			return err
+		}
+		if suppressedBy != "" {
+			// Count each distinct signal once: duplicate deliveries do not inflate hit_count.
+			if inserted && matchedSup != nil {
+				if err := e.store.RecordSignalSuppressionHit(ctx, matchedSup.ID, time.Now().UTC()); err != nil {
+					return err
+				}
+			}
+			return nil
 		}
 		// Gate downstream review/alert creation on first insert only.
 		if !inserted || host == nil || (ev.Signal.Indicator == "" && resolvedDomain == "") {
@@ -703,11 +748,6 @@ func (e *Engine) processEvent(ctx context.Context, agent *authz.AgentPrincipal, 
 			// Loop prevention: decisions/alerts derived from Exitward's own exports
 			// are kept as evidence but never re-raised as reviews or policy input.
 			return nil
-		}
-		if sid, ok := extractSignalSID(ev.Signal); ok {
-			if _, ignored := e.ignoreSIDs[sid]; ignored {
-				return nil
-			}
 		}
 		risk := 50
 		switch strings.ToLower(ev.Signal.Severity) {

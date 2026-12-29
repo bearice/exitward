@@ -45,7 +45,19 @@ type Store interface {
 	ListFlowTimeline(ctx context.Context, q FlowTimelineQuery) ([]FlowSummaryRecord, error)
 
 	InsertExternalSignal(ctx context.Context, s ExternalSignalRecord) (inserted bool, err error)
-	ListExternalSignalsForHost(ctx context.Context, networkID, hostID string, limit int) ([]ExternalSignalRecord, error)
+	// ListExternalSignalsForHost omits suppressed signals unless includeSuppressed is set.
+	ListExternalSignalsForHost(ctx context.Context, networkID, hostID string, limit int, includeSuppressed bool) ([]ExternalSignalRecord, error)
+
+	// ---- Signal suppressions (control-plane triage rules; never egress policy) ----
+
+	CreateSignalSuppression(ctx context.Context, rec SignalSuppressionRecord) error
+	GetSignalSuppression(ctx context.Context, networkID, id string) (*SignalSuppressionRecord, error)
+	ListSignalSuppressions(ctx context.Context, q SignalSuppressionQuery) ([]SignalSuppressionRecord, error)
+	// ListActiveSignalSuppressions returns non-revoked suppressions with expires_at NULL or > now.
+	ListActiveSignalSuppressions(ctx context.Context, networkID string, now time.Time) ([]SignalSuppressionRecord, error)
+	RevokeSignalSuppression(ctx context.Context, networkID, id, revokedBy string, revokedAt time.Time) error
+	// RecordSignalSuppressionHit atomically increments hit_count and advances last_hit_at.
+	RecordSignalSuppressionHit(ctx context.Context, id string, hitAt time.Time) error
 
 	UpsertBaseline(ctx context.Context, b BaselineRecord) (isNew bool, err error)
 	BaselineExists(ctx context.Context, networkID, hostID, targetType, target, l4Proto string, dstPort int) (bool, error)
@@ -125,4 +137,11 @@ type PolicyTx interface {
 	LatestRevision(ctx context.Context, networkID string) (*PolicyRevisionRecord, error)
 	InsertRevision(ctx context.Context, rev PolicyRevisionRecord) error
 	InsertOutbox(ctx context.Context, o PolicyOutboxRecord) error
+
+	InsertSignalSuppression(ctx context.Context, rec SignalSuppressionRecord) error
+	GetSignalSuppression(ctx context.Context, networkID, id string) (*SignalSuppressionRecord, error)
+	RevokeSignalSuppression(ctx context.Context, networkID, id, revokedBy string, revokedAt time.Time) error
+	// ExpireSignalSuppressions marks every elapsed, non-revoked suppression as
+	// revoked by "expiry-reaper" at now and returns the transitioned rows.
+	ExpireSignalSuppressions(ctx context.Context, now time.Time) ([]SignalSuppressionRecord, error)
 }

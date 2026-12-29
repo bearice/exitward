@@ -1,0 +1,178 @@
+package api
+
+import (
+	"errors"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/bearice/exitward/internal/authz"
+	"github.com/bearice/exitward/internal/policy"
+	"github.com/bearice/exitward/internal/store"
+	"github.com/bearice/exitward/internal/suppression"
+)
+
+func (s *Server) registerSuppressions(mux *http.ServeMux) {
+	mux.HandleFunc("GET /api/v1/suppressions", s.handleListSuppressions)
+	mux.HandleFunc("POST /api/v1/suppressions", s.handleCreateSuppression)
+	mux.HandleFunc("DELETE /api/v1/suppressions/{id}", s.handleRevokeSuppression)
+	mux.HandleFunc("POST /api/v1/suppressions/{id}/revoke", s.handleRevokeSuppression)
+	mux.HandleFunc("GET /api/v1/hosts/{network_id}/{host_id}/signals", s.handleHostSignals)
+}
+
+func parseBoolParam(r *http.Request, key string) bool {
+	switch strings.ToLower(strings.TrimSpace(r.URL.Query().Get(key))) {
+	case "1", "true", "yes", "on":
+		return true
+	}
+	return false
+}
+
+func (s *Server) handleListSuppressions(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.authenticateRead(w, r)
+	if !ok {
+		return
+	}
+	nets := p.AllowedNetworks()
+	if qNet := r.URL.Query().Get("network_id"); qNet != "" {
+		if err := authz.RequireNetwork(p, authz.CapRead, qNet); err != nil {
+			writeError(w, http.StatusForbidden, err.Error())
+			return
+		}
+		nets = []string{qNet}
+	}
+	items, err := s.store.ListSignalSuppressions(r.Context(), store.SignalSuppressionQuery{
+		NetworkIDs:      nets,
+		HostID:          r.URL.Query().Get("host_id"),
+		IncludeInactive: parseBoolParam(r, "include_inactive"),
+		Now:             time.Now().UTC(),
+		Limit:           parseIntParam(r, "limit", 200),
+	})
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"suppressions": items, "note": policy.SuppressionNote})
+}
+
+type createSuppressionBody struct {
+	NetworkID string `json:"network_id"`
+	suppression.Spec
+	DismissReviewID   string `json:"dismiss_review_id,omitempty"`
+	Reason            string `json:"reason"`
+	ConfirmationToken string `json:"confirmation_token,omitempty"`
+	IdempotencyKey    string `json:"idempotency_key,omitempty"`
+}
+
+func requestMeta(r *http.Request, bodyKey string) (idem, reqID string) {
+	idem = bodyKey
+	if k := strings.TrimSpace(r.Header.Get("Idempotency-Key")); k != "" {
+		idem = k
+	}
+	reqID = strings.TrimSpace(r.Header.Get("X-Request-ID"))
+	if reqID == "" {
+		reqID = store.NewID()
+	}
+	return idem, reqID
+}
+
+func (s *Server) handleCreateSuppression(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.authenticate(w, r)
+	if !ok || !s.requirePolicy(w) || !s.checkWriteOrigin(w, r) {
+		return
+	}
+	var body createSuppressionBody
+	if !decodeBody(w, r, &body) {
+		return
+	}
+	netID := strings.TrimSpace(body.NetworkID)
+	if netID == "" {
+		if nets := p.AllowedNetworks(); len(nets) == 1 {
+			netID = nets[0]
+		}
+	}
+	spec := body.Spec
+	req := policy.SuppressionRequest{NetworkID: netID, Suppression: &spec, DismissReviewID: body.DismissReviewID,
+		Reason: body.Reason, ConfirmationToken: body.ConfirmationToken}
+	req.IdempotencyKey, req.RequestID = requestMeta(r, body.IdempotencyKey)
+	res, err := s.policy.CreateSuppression(r.Context(), p, req)
+	if err != nil {
+		writePolicyError(w, err)
+		return
+	}
+	status := http.StatusCreated
+	if res.Replayed {
+		status = http.StatusOK
+		w.Header().Set("Idempotent-Replayed", "true")
+	}
+	writeJSON(w, status, res)
+}
+
+func (s *Server) handleRevokeSuppression(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.authenticate(w, r)
+	if !ok || !s.requirePolicy(w) || !s.checkWriteOrigin(w, r) {
+		return
+	}
+	var body struct {
+		NetworkID         string `json:"network_id"`
+		Reason            string `json:"reason"`
+		ConfirmationToken string `json:"confirmation_token,omitempty"`
+		IdempotencyKey    string `json:"idempotency_key,omitempty"`
+	}
+	if r.ContentLength != 0 {
+		if !decodeBody(w, r, &body) {
+			return
+		}
+	}
+	id := r.PathValue("id")
+	netID := strings.TrimSpace(body.NetworkID)
+	if q := r.URL.Query().Get("network_id"); q != "" {
+		netID = q
+	}
+	if netID == "" {
+		// Locate the suppression within the caller's scope only.
+		for _, nid := range p.AllowedNetworks() {
+			if _, err := s.store.GetSignalSuppression(r.Context(), nid, id); err == nil {
+				netID = nid
+				break
+			} else if !errors.Is(err, store.ErrNotFound) {
+				writeError(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+		}
+		if netID == "" {
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": "suppression not found", "code": "not_found"})
+			return
+		}
+	}
+	req := policy.SuppressionRequest{NetworkID: netID, SuppressionID: id, Reason: body.Reason, ConfirmationToken: body.ConfirmationToken}
+	req.IdempotencyKey, req.RequestID = requestMeta(r, body.IdempotencyKey)
+	res, err := s.policy.RevokeSuppression(r.Context(), p, req)
+	if err != nil {
+		writePolicyError(w, err)
+		return
+	}
+	if res.Replayed {
+		w.Header().Set("Idempotent-Replayed", "true")
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleHostSignals(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.authenticateRead(w, r)
+	if !ok {
+		return
+	}
+	netID := r.PathValue("network_id")
+	if err := authz.RequireNetwork(p, authz.CapRead, netID); err != nil {
+		writeError(w, http.StatusForbidden, err.Error())
+		return
+	}
+	items, err := s.store.ListExternalSignalsForHost(r.Context(), netID, r.PathValue("host_id"),
+		parseIntParam(r, "limit", 50), parseBoolParam(r, "include_suppressed"))
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"signals": items})
+}

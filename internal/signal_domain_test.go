@@ -199,7 +199,7 @@ func runSignalDomainAttributionTest(t *testing.T, st store.Store) {
 	})
 
 	// 1. Verify persisted ExternalSignalRecord domain + domain_source values.
-	sigs, err := st.ListExternalSignalsForHost(ctx, "net-a", "srv-a1", 20)
+	sigs, err := st.ListExternalSignalsForHost(ctx, "net-a", "srv-a1", 20, true)
 	if err != nil {
 		t.Fatalf("ListExternalSignalsForHost: %v", err)
 	}

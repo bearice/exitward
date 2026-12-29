@@ -25,6 +25,7 @@ func (s *Server) registerPhase2(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/reviews/{id}/resolve", s.handleResolveReview)
 	mux.HandleFunc("POST /api/v1/reviews/{id}/triage", s.handleTriageReview)
 	mux.HandleFunc("POST /api/v1/hosts/{network_id}/{host_id}/mode", s.handleSetHostMode)
+	s.registerSuppressions(mux)
 }
 
 func (s *Server) authenticate(w http.ResponseWriter, r *http.Request) (*authz.Principal, bool) {
@@ -174,9 +175,10 @@ func (s *Server) handleWhoAmI(w http.ResponseWriter, r *http.Request) {
 		"phase":        2,
 		"policy_note":  policy.DesiredOnlyNote,
 		"features": map[string]bool{
-			"policy_writes": s.policy != nil,
-			"enrichment":    s.enricher != nil,
-			"llm_triage":    s.cfg.LLM.Enabled,
+			"policy_writes":       s.policy != nil,
+			"signal_suppressions": s.policy != nil,
+			"enrichment":          s.enricher != nil,
+			"llm_triage":          s.cfg.LLM.Enabled,
 		},
 	}
 	if s.policy != nil {
