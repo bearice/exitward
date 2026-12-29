@@ -62,8 +62,15 @@ func beaconCV(st store.BeaconStats) float64 {
 // flow and raises beacon_suspected when regular periodicity first crosses the
 // threshold, or when a raw-IP flow is a sustained long-duration tunnel.
 func (e *Engine) scoreBeacon(ctx context.Context, host *store.HostRecord, targetType, target, proto string, port int, flowStart time.Time, durSec int, inserted bool) error {
-	bc := e.beacon
-	if !bc.IsEnabled() || !inserted || host == nil {
+	if !inserted || host == nil {
+		return nil
+	}
+	ts, err := e.triageSettings(ctx, host.NetworkID)
+	if err != nil {
+		return err
+	}
+	bc := ts.BeaconConfig()
+	if !bc.IsEnabled() {
 		return nil
 	}
 	if proto == "" {

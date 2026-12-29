@@ -46,6 +46,10 @@ networks:
 # IPv6 under one host; DHCP hostnames become their display name). Host IDs
 # starting with `unknown-` / `mac-` are reserved. Remember to include cidr_map
 # pools in the agent's local_cidrs so flows from them are collected.
+# static_hosts are SEED data: applied on every start, but a host whose posture
+# (mode endpoint, mode_locked) or profile (profile endpoint, name_source =
+# operator) was changed at runtime keeps its DB values for display_name, role,
+# notes, mode, protected and agent_autonomy; YAML edits no longer apply to it.
 static_hosts:
   - id: "app-srv-01"
     network_id: "corp-lan"
@@ -154,6 +158,12 @@ llm:
   worker_batch_size: 5
 
 # Optional triage noise-reduction and workload flow exemptions.
+# These are the read-only DEFAULTS. Operators can override them live per
+# network (PUT /api/v1/networks/{network_id}/triage-settings: low-risk ports,
+# zero-reply / QUIC suppression, observe first-seen, beacon tuning) and add
+# DB-backed flow exemptions (POST /api/v1/exemptions) without a restart; a
+# network with no DB overrides uses exactly these values. Static exempt_flows
+# are evaluated before DB exemptions.
 triage:
   ignore_alert_sids: []
   suppress_zero_reply_raw_ip: true

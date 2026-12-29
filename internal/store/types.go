@@ -493,6 +493,7 @@ type MergeHostStats struct {
 	RulesReassigned  int64 `json:"rules_reassigned"`
 	ReviewsRebound   int64 `json:"reviews_rebound"`
 	AliasesRecorded  int64 `json:"mac_aliases_recorded"`
+	ExemptionsMoved  int64 `json:"flow_exemptions_moved"`
 	SourceHostDelete bool  `json:"source_host_deleted"`
 }
 
@@ -500,4 +501,82 @@ type MergeHostStats struct {
 // (unknown-<ip> or mac-<hex>) that may be merged, renamed, or garbage-collected.
 func IsObservedHostID(id string) bool {
 	return strings.HasPrefix(id, "unknown-") || strings.HasPrefix(id, "mac-")
+}
+
+// FlowExemptionRecord is a DB-backed control-plane flow exemption: matching
+// flow_summary / l7_observation events never raise reviews (and, with
+// SkipBaseline, are not baselined at all). It never alters egress policy.
+type FlowExemptionRecord struct {
+	ID            string     `json:"id"`
+	NetworkID     string     `json:"network_id"`
+	ScopeType     string     `json:"scope_type"` // "host" | "role" | "network"
+	ScopeID       string     `json:"scope_id"`
+	Proto         string     `json:"proto"` // "any" | "tcp" | "udp" | "icmp" | "icmpv6"
+	SrcPorts      []int      `json:"src_ports"`
+	DstPorts      []int      `json:"dst_ports"`
+	SrcPortRanges []string   `json:"src_port_ranges"`
+	DstPortRanges []string   `json:"dst_port_ranges"`
+	SkipBaseline  bool       `json:"skip_baseline"`
+	Reason        string     `json:"reason"`
+	CreatedBy     string     `json:"created_by"`
+	CreatedAt     time.Time  `json:"created_at"`
+	ExpiresAt     *time.Time `json:"expires_at,omitempty"`
+	RevokedAt     *time.Time `json:"revoked_at,omitempty"`
+	RevokedBy     string     `json:"revoked_by,omitempty"`
+}
+
+// IsActiveAt reports whether the exemption applies at now.
+func (r FlowExemptionRecord) IsActiveAt(now time.Time) bool {
+	if r.RevokedAt != nil {
+		return false
+	}
+	return r.ExpiresAt == nil || now.Before(*r.ExpiresAt)
+}
+
+// FlowExemptionQuery filters ListFlowExemptions.
+type FlowExemptionQuery struct {
+	NetworkIDs      []string
+	HostID          string // optional: only host-scoped exemptions for this host
+	IncludeInactive bool
+	Now             time.Time
+	Limit           int
+}
+
+// NetworkTriageSettingsRecord stores one network's operational triage
+// overrides (JSON, see internal/dyntriage.Overrides). A network without a row
+// uses the static YAML triage defaults.
+type NetworkTriageSettingsRecord struct {
+	NetworkID    string    `json:"network_id"`
+	SettingsJSON string    `json:"settings_json"`
+	UpdatedAt    time.Time `json:"updated_at"`
+	UpdatedBy    string    `json:"updated_by"`
+}
+
+// AgentAlertFilterRecord is a DB-backed L2 alert filter distributed to the
+// network's exitward-agents (merged after their static alert_control.filters).
+type AgentAlertFilterRecord struct {
+	ID             string     `json:"id"`
+	NetworkID      string     `json:"network_id"`
+	Name           string     `json:"name"`
+	Action         string     `json:"action"` // "drop" | "coalesce"
+	SID            int64      `json:"sid"`
+	SignatureExact string     `json:"signature_exact"`
+	DomainExact    string     `json:"domain_exact"`
+	DomainSuffix   string     `json:"domain_suffix"`
+	SrcCIDRs       []string   `json:"src_cidrs"`
+	DstPorts       []int      `json:"dst_ports"`
+	L4Proto        string     `json:"l4_proto"`
+	WindowSec      int        `json:"window_sec"`
+	Reason         string     `json:"reason"`
+	CreatedBy      string     `json:"created_by"`
+	CreatedAt      time.Time  `json:"created_at"`
+	RevokedAt      *time.Time `json:"revoked_at,omitempty"`
+	RevokedBy      string     `json:"revoked_by,omitempty"`
+}
+
+// AgentAlertFilterQuery filters ListAgentAlertFilters.
+type AgentAlertFilterQuery struct {
+	NetworkIDs      []string
+	IncludeInactive bool
+	Limit           int
 }

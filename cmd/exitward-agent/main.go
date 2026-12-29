@@ -129,6 +129,15 @@ func main() {
 	endpoint := strings.TrimRight(cfg.ServerURL, "/") + "/api/v1/ingest"
 
 	var wg sync.WaitGroup
+	if cfg.AlertControl.SyncFromServer {
+		syncer := agent.NewAlertSyncer(httpClient, cfg.ServerURL, token, alertCtl)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			syncer.Run(ctx, time.Duration(cfg.AlertControl.SyncIntervalSec)*time.Second, logger)
+		}()
+		logger.Info("alert-control server sync enabled", "interval_sec", cfg.AlertControl.SyncIntervalSec)
+	}
 	if neighWatcher != nil {
 		if err := neighWatcher.Start(ctx, &wg); err != nil {
 			logger.Warn("start netlink neighbor watcher failed (continuing without neighbor sync)", "err", err)

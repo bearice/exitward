@@ -42,6 +42,12 @@ alert_control:
   # alert after the window carries metadata.coalesced_suppressed=<n>. 0 disables.
   coalesce_window_sec: 60
   max_coalesce_keys: 4096 # bounded memory; evicts expired keys first, then oldest
+  # Pull server-managed agent alert filters (POST /api/v1/agent-filters on the
+  # server) from GET /api/v1/agent/alert-control with this agent's token and
+  # hot-swap them in after the static filters below, without restarting.
+  # Default false: no extra network calls.
+  sync_from_server: false
+  sync_interval_sec: 60
   # First matching rule wins. Each rule needs reason, action (drop|coalesce) and
   # at least one narrowing matcher: sid, signature_exact, domain_exact, domain_suffix.
   filters:
@@ -58,6 +64,7 @@ alert_control:
         - "192.0.2.50/32"
         - "2001:db8:1::50/128"
       dst_ports: [443, 8443]
+      l4_proto: tcp # optional: tcp | udp | icmp | icmpv6 (empty = any)
       window_sec: 300
 
 # Optional DHCP lease-file adapter (pure Go, stat-polled). Emits IP -> MAC

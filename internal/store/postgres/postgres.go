@@ -193,13 +193,13 @@ func (s *Store) UpsertHost(ctx context.Context, h store.HostRecord) error {
 		INSERT INTO hosts (id, network_id, display_name, role, mode, protected, agent_autonomy, notes, created_at, updated_at)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
 		ON CONFLICT (network_id, id) DO UPDATE SET
-			display_name = EXCLUDED.display_name,
-			role = EXCLUDED.role,
-			mode = CASE WHEN hosts.mode_locked THEN hosts.mode ELSE EXCLUDED.mode END,
-			protected = CASE WHEN hosts.mode_locked THEN hosts.protected ELSE EXCLUDED.protected END,
-			agent_autonomy = CASE WHEN hosts.mode_locked THEN hosts.agent_autonomy ELSE EXCLUDED.agent_autonomy END,
-			notes = EXCLUDED.notes,
-			updated_at = EXCLUDED.updated_at
+			display_name = CASE WHEN hosts.mode_locked OR hosts.name_source = 'operator' THEN hosts.display_name ELSE EXCLUDED.display_name END,
+			role = CASE WHEN hosts.mode_locked OR hosts.name_source = 'operator' THEN hosts.role ELSE EXCLUDED.role END,
+			mode = CASE WHEN hosts.mode_locked OR hosts.name_source = 'operator' THEN hosts.mode ELSE EXCLUDED.mode END,
+			protected = CASE WHEN hosts.mode_locked OR hosts.name_source = 'operator' THEN hosts.protected ELSE EXCLUDED.protected END,
+			agent_autonomy = CASE WHEN hosts.mode_locked OR hosts.name_source = 'operator' THEN hosts.agent_autonomy ELSE EXCLUDED.agent_autonomy END,
+			notes = CASE WHEN hosts.mode_locked OR hosts.name_source = 'operator' THEN hosts.notes ELSE EXCLUDED.notes END,
+			updated_at = CASE WHEN hosts.mode_locked OR hosts.name_source = 'operator' THEN hosts.updated_at ELSE EXCLUDED.updated_at END
 	`, h.ID, h.NetworkID, h.DisplayName, h.Role, h.Mode, h.Protected, h.AgentAutonomy, h.Notes, h.CreatedAt.UTC(), h.UpdatedAt.UTC()); err != nil {
 		return err
 	}

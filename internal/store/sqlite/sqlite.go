@@ -340,13 +340,13 @@ func (s *Store) UpsertHost(ctx context.Context, h store.HostRecord) error {
 			INSERT INTO hosts (id, network_id, display_name, role, mode, protected, agent_autonomy, notes, created_at, updated_at)
 			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT(network_id, id) DO UPDATE SET
-				display_name = excluded.display_name,
-				role = excluded.role,
-				mode = CASE WHEN hosts.mode_locked = 1 THEN hosts.mode ELSE excluded.mode END,
-				protected = CASE WHEN hosts.mode_locked = 1 THEN hosts.protected ELSE excluded.protected END,
-				agent_autonomy = CASE WHEN hosts.mode_locked = 1 THEN hosts.agent_autonomy ELSE excluded.agent_autonomy END,
-				notes = excluded.notes,
-				updated_at = excluded.updated_at
+				display_name = CASE WHEN hosts.mode_locked = 1 OR hosts.name_source = 'operator' THEN hosts.display_name ELSE excluded.display_name END,
+				role = CASE WHEN hosts.mode_locked = 1 OR hosts.name_source = 'operator' THEN hosts.role ELSE excluded.role END,
+				mode = CASE WHEN hosts.mode_locked = 1 OR hosts.name_source = 'operator' THEN hosts.mode ELSE excluded.mode END,
+				protected = CASE WHEN hosts.mode_locked = 1 OR hosts.name_source = 'operator' THEN hosts.protected ELSE excluded.protected END,
+				agent_autonomy = CASE WHEN hosts.mode_locked = 1 OR hosts.name_source = 'operator' THEN hosts.agent_autonomy ELSE excluded.agent_autonomy END,
+				notes = CASE WHEN hosts.mode_locked = 1 OR hosts.name_source = 'operator' THEN hosts.notes ELSE excluded.notes END,
+				updated_at = CASE WHEN hosts.mode_locked = 1 OR hosts.name_source = 'operator' THEN hosts.updated_at ELSE excluded.updated_at END
 		`, h.ID, h.NetworkID, h.DisplayName, h.Role, h.Mode, prot, h.AgentAutonomy, h.Notes, store.FormatTime(h.CreatedAt), store.FormatTime(h.UpdatedAt))
 		return err
 	})
