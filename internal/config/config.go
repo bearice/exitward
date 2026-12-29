@@ -59,6 +59,17 @@ type EnrichmentConfig struct {
 	ForceCooldownSec int    `yaml:"force_cooldown_sec"`
 	NRDDays          int    `yaml:"nrd_days"` // domains younger than this raise newly_registered_domain
 
+	// IP RDAP (ASN / org) lookups for raw_ip targets.
+	RDAPIPv4BootstrapURL string `yaml:"rdap_ipv4_bootstrap_url"` // IANA RDAP IPv4 bootstrap registry
+	RDAPIPv6BootstrapURL string `yaml:"rdap_ipv6_bootstrap_url"` // IANA RDAP IPv6 bootstrap registry
+	RDAPIPBaseURL        string `yaml:"rdap_ip_base_url"`        // optional fixed RDAP base for IP lookups (skips bootstrap)
+
+	// Optional read-only threat-intel indicator files (one domain, IP or CIDR
+	// per line, '#' comments). Disabled when empty.
+	TIFeeds        []string `yaml:"ti_feeds"`
+	TIMaxFileBytes int64    `yaml:"ti_max_file_bytes"` // per-file cap (default 16 MiB)
+	TIReloadSec    int      `yaml:"ti_reload_sec"`     // stat-poll interval (default 60s)
+
 	// UnsafeAllowPrivateTargets disables the SSRF private-address dial guard.
 	// It is intentionally not settable from YAML and exists only for tests that
 	// point the enricher at a loopback mock server.
@@ -622,6 +633,18 @@ func (e EnrichmentConfig) WithDefaults() EnrichmentConfig {
 	if e.NRDDays <= 0 {
 		e.NRDDays = 30
 	}
+	if e.RDAPIPv4BootstrapURL == "" {
+		e.RDAPIPv4BootstrapURL = "https://data.iana.org/rdap/ipv4.json"
+	}
+	if e.RDAPIPv6BootstrapURL == "" {
+		e.RDAPIPv6BootstrapURL = "https://data.iana.org/rdap/ipv6.json"
+	}
+	if e.TIMaxFileBytes <= 0 {
+		e.TIMaxFileBytes = 16 << 20
+	}
+	if e.TIReloadSec <= 0 {
+		e.TIReloadSec = 60
+	}
 	return e
 }
 
@@ -722,8 +745,20 @@ func (c *ServerConfig) Validate() error {
 	if c.Enrichment.RDAPBaseURL != "" && !strings.HasPrefix(c.Enrichment.RDAPBaseURL, "https://") {
 		return errors.New("enrichment.rdap_base_url must use https://")
 	}
-	if !strings.HasPrefix(c.Enrichment.RDAPBootstrapURL, "https://") && c.Enrichment.RDAPBootstrapURL != "" {
-		return errors.New("enrichment.rdap_bootstrap_url must use https://")
+	for name, u := range map[string]string{
+		"rdap_bootstrap_url":      c.Enrichment.RDAPBootstrapURL,
+		"rdap_ipv4_bootstrap_url": c.Enrichment.RDAPIPv4BootstrapURL,
+		"rdap_ipv6_bootstrap_url": c.Enrichment.RDAPIPv6BootstrapURL,
+		"rdap_ip_base_url":        c.Enrichment.RDAPIPBaseURL,
+	} {
+		if u != "" && !strings.HasPrefix(u, "https://") {
+			return fmt.Errorf("enrichment.%s must use https://", name)
+		}
+	}
+	for _, f := range c.Enrichment.TIFeeds {
+		if strings.TrimSpace(f) == "" {
+			return errors.New("enrichment.ti_feeds entries must be non-empty file paths")
+		}
 	}
 	return nil
 }

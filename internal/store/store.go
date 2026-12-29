@@ -117,6 +117,11 @@ type Store interface {
 
 	GetEnrichment(ctx context.Context, targetType, target string) (*EnrichmentRecord, error)
 	UpsertEnrichment(ctx context.Context, rec EnrichmentRecord) error
+	// UpdateReviewEvidence replaces an active review's evidence (compare-and-set
+	// on expectedDigest), bumping version but not occurrence_count, trigger
+	// reasons, or risk. Returns false when the review is no longer active or
+	// its evidence changed concurrently.
+	UpdateReviewEvidence(ctx context.Context, networkID, id, expectedDigest, evidenceJSON, newDigest string, at time.Time) (bool, error)
 
 	ConsumeLLMBudget(ctx context.Context, day string, limit int) (bool, error)
 	ListReviewsPendingTriage(ctx context.Context, limit int) ([]ReviewItemRecord, error)

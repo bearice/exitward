@@ -225,10 +225,15 @@ func (e *Engine) ProcessBatch(ctx context.Context, agent *authz.AgentPrincipal, 
 
 	var resp *protocol.IngestResponse
 	var claimed bool
+	pend := &pendingEnrichments{}
 	err := e.store.WithBatchTx(ctx, func(txCtx context.Context) error {
 		// Active suppressions are loaded lazily at most once per batch (fresh
 		// for every batch, so there is no cross-batch staleness).
 		txCtx = context.WithValue(txCtx, batchSuppressionsKey{}, &batchSuppressions{})
+		// Enrichment lookups are queued only after the batch commits so the
+		// enricher never observes (or races) uncommitted baselines/reviews.
+		pend.reset()
+		txCtx = context.WithValue(txCtx, pendingEnrichKey{}, pend)
 		dup, err := e.store.BeginIngestBatch(txCtx, agent.AgentID, batch.BootEpoch, batch.BatchSeq, batch.PayloadSHA256, len(batch.Events))
 		if err != nil {
 			return err
@@ -288,6 +293,7 @@ func (e *Engine) ProcessBatch(ctx context.Context, agent *authz.AgentPrincipal, 
 	}
 
 	if !resp.Duplicate {
+		e.flushEnrichments(pend)
 		_ = e.ReconcilePending(ctx, time.Now().UTC())
 	}
 
@@ -917,7 +923,10 @@ func (e *Engine) ReconcilePending(ctx context.Context, now time.Time) error {
 	}
 
 	var firstErr error
-	_ = e.store.WithBatchTx(ctx, func(txCtx context.Context) error {
+	pend := &pendingEnrichments{}
+	txErr := e.store.WithBatchTx(ctx, func(txCtx context.Context) error {
+		pend.reset()
+		txCtx = context.WithValue(txCtx, pendingEnrichKey{}, pend)
 		for _, p := range due {
 			dstAddr, ok := domain.CanonicalIP(p.flow.DstIP)
 			if !ok {
@@ -954,6 +963,9 @@ func (e *Engine) ReconcilePending(ctx context.Context, now time.Time) error {
 		}
 		return nil
 	})
+	if txErr == nil {
+		e.flushEnrichments(pend)
+	}
 	return firstErr
 }
 
@@ -1222,6 +1234,14 @@ func (e *Engine) recordObservation(ctx context.Context, host *store.HostRecord, 
 
 	if suppressReview {
 		return nil
+	}
+	if isNew && targetType == "domain" {
+		// Newly registered domain detection must not depend on a first_seen
+		// review existing (observe hosts suppress those): queue an async RDAP
+		// age check for every new domain baseline. The enricher queue is
+		// bounded and non-blocking and its cache is keyed by registrable
+		// domain, so hot bursts drop instead of stalling ingest.
+		e.enqueueEnrichment(ctx, targetType, target)
 	}
 	if forceReview && trig != nil {
 		return e.raiseReviewAndAlert(ctx, host, targetType, target, proto, port, trig, obsAt)

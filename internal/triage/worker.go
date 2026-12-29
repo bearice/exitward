@@ -6,6 +6,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/bearice/exitward/internal/domain"
 	"github.com/bearice/exitward/internal/store"
 )
 
@@ -50,6 +51,37 @@ func (w *Worker) Stats() WorkerStats {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	return w.stats
+}
+
+// lookupEnrichment returns the cached enrichment for a review target: the
+// exact target first (target-specific TI matches), then the registrable
+// domain (RDAP age) for domains. Lookup failures simply omit the context.
+func (w *Worker) lookupEnrichment(ctx context.Context, targetType, target string) *store.EnrichmentRecord {
+	if targetType != "domain" && targetType != "raw_ip" {
+		return nil
+	}
+	exact, _ := w.store.GetEnrichment(ctx, targetType, target)
+	if targetType != "domain" {
+		return exact
+	}
+	reg := domain.ETLDPlusOne(target)
+	if reg == "" || reg == target {
+		return exact
+	}
+	base, _ := w.store.GetEnrichment(ctx, targetType, reg)
+	switch {
+	case exact == nil:
+		return base
+	case base == nil:
+		return exact
+	}
+	// Target-specific rows carry the registrable domain's RDAP data plus the
+	// target's own TI matches; prefer the fresher RDAP fields if they differ.
+	merged := *exact
+	if base.FetchedAt.After(exact.FetchedAt) {
+		merged.DomainAgeDays, merged.Registrar = base.DomainAgeDays, base.Registrar
+	}
+	return &merged
 }
 
 // RunOnce assesses up to batch pending reviews. Returns assessments stored.
@@ -103,6 +135,7 @@ func (w *Worker) RunOnce(ctx context.Context) (int, error) {
 			TriggerReasons:  it.TriggerReasons,
 			OccurrenceCount: it.OccurrenceCount,
 			EvidenceSummary: it.EvidenceJSON,
+			Enrichment:      BuildEnrichmentContext(w.lookupEnrichment(ctx, it.TargetType, it.Target)),
 		}
 		rec, err := w.assessor.Assess(ctx, in)
 		if err != nil {

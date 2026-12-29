@@ -1,7 +1,8 @@
 // Package enrich implements Exitward's SSRF-hardened asynchronous enricher:
 // a bounded worker queue with single-flight de-duplication, a persistent
-// positive/negative cache (enrichment_cache), and RDAP domain-age lookups over
-// an HTTP transport that refuses to dial non-public addresses.
+// positive/negative cache (enrichment_cache), RDAP domain-age and IP
+// org/ASN lookups over an HTTP transport that refuses to dial non-public
+// addresses, and an optional read-only threat-intel indicator matcher.
 package enrich
 
 import (
@@ -26,7 +27,7 @@ import (
 
 var (
 	ErrBlockedAddress = errors.New("enrichment target resolves to a non-public address (SSRF guard)")
-	ErrUnsupported    = errors.New("no RDAP service for this domain")
+	ErrUnsupported    = errors.New("no RDAP service for this target")
 )
 
 // ResultFunc is invoked once per enqueued target after its lookup (or cache hit).
@@ -39,17 +40,21 @@ type Enricher struct {
 	client *http.Client
 	onRes  ResultFunc
 	now    func() time.Time
+	ti     *TIMatcher
 
 	queue chan job
 
 	mu         sync.Mutex
-	inflight   map[string][]string  // registrable domain -> waiting original targets
-	lastForced map[string]time.Time // registrable domain -> last forced refresh
+	inflight   map[string][]string  // cache key ("type|target") -> waiting original targets
+	lastForced map[string]time.Time // cache key -> last forced refresh
 	dropped    int64
 
 	bootMu      sync.Mutex
 	bootstrap   map[string]string // tld -> RDAP base URL
 	bootFetched time.Time
+
+	ipBootMu sync.Mutex
+	ipBoot   map[string]*ipBootstrap // "ipv4" | "ipv6"
 }
 
 type job struct {
@@ -61,7 +66,7 @@ type job struct {
 // New builds an enricher. It does not start workers; call Start.
 func New(cfg config.EnrichmentConfig, st store.Store, onResult ResultFunc) *Enricher {
 	cfg = cfg.WithDefaults()
-	return &Enricher{
+	e := &Enricher{
 		cfg:        cfg,
 		store:      st,
 		client:     NewSafeHTTPClient(time.Duration(cfg.TimeoutSec)*time.Second, cfg.UnsafeAllowPrivateTargets),
@@ -70,10 +75,18 @@ func New(cfg config.EnrichmentConfig, st store.Store, onResult ResultFunc) *Enri
 		queue:      make(chan job, cfg.QueueSize),
 		inflight:   make(map[string][]string),
 		lastForced: make(map[string]time.Time),
+		ipBoot:     make(map[string]*ipBootstrap),
 	}
+	if cfg.Enabled {
+		e.ti = NewTIMatcher(cfg.TIFeeds, cfg.TIMaxFileBytes, time.Duration(cfg.TIReloadSec)*time.Second)
+	}
+	return e
 }
 
 func (e *Enricher) Enabled() bool { return e != nil && e.cfg.Enabled }
+
+// TI exposes the optional threat-intel matcher (nil when no feeds are configured).
+func (e *Enricher) TI() *TIMatcher { return e.ti }
 
 // Dropped reports jobs rejected because the bounded queue was full.
 func (e *Enricher) Dropped() int64 {
@@ -100,25 +113,68 @@ func (e *Enricher) Start(ctx context.Context, wg *sync.WaitGroup) {
 	}
 }
 
+// NormalizeTarget canonicalizes an enrichment target. Domains are normalized
+// (IP literals are refused); raw_ip targets must be public unicast addresses
+// (loopback, private, link-local, CGNAT, ULA, documentation, NAT64 and other
+// reserved ranges are refused by the same guard used at dial time).
+func NormalizeTarget(targetType, target string) (string, bool) {
+	return normalizeTarget(targetType, target, false)
+}
+
+func normalizeTarget(targetType, target string, allowPrivate bool) (string, bool) {
+	switch targetType {
+	case "domain":
+		if _, err := netip.ParseAddr(strings.Trim(target, "[]")); err == nil {
+			return "", false
+		}
+		norm, err := domain.Normalize(target)
+		if err != nil || norm == "" {
+			return "", false
+		}
+		return norm, true
+	case "raw_ip":
+		a, err := netip.ParseAddr(strings.Trim(strings.TrimSpace(target), "[]"))
+		if err != nil {
+			return "", false
+		}
+		a = a.Unmap().WithZone("")
+		if !a.IsValid() || (!allowPrivate && IsBlockedAddr(a)) {
+			return "", false
+		}
+		return a.String(), true
+	}
+	return "", false
+}
+
+// cacheTarget returns the enrichment_cache key for a normalized target:
+// the registrable domain for domains, the canonical address for raw IPs.
+func cacheTarget(targetType, norm string) string {
+	if targetType == "raw_ip" {
+		return norm
+	}
+	return registrable(norm)
+}
+
 // Enqueue schedules a lookup without blocking. Forced refreshes bypass the
-// cache but are rate limited per registrable domain (force_cooldown_sec).
-// Returns false when disabled, unsupported, rate limited, or the queue is full.
+// cache but are rate limited per cache key (registrable domain or IP) by
+// force_cooldown_sec. Returns false when disabled, unsupported (including
+// non-public raw IPs), rate limited, or the queue is full.
 func (e *Enricher) Enqueue(targetType, target string, force bool) bool {
-	if !e.Enabled() || targetType != "domain" {
+	if !e.Enabled() {
 		return false
 	}
-	norm, err := domain.Normalize(target)
-	if err != nil {
+	norm, ok := normalizeTarget(targetType, target, e.cfg.UnsafeAllowPrivateTargets)
+	if !ok {
 		return false
 	}
 	if force {
-		reg := registrable(norm)
+		key := targetType + "|" + cacheTarget(targetType, norm)
 		e.mu.Lock()
-		if last, ok := e.lastForced[reg]; ok && e.now().Sub(last) < time.Duration(e.cfg.ForceCooldownSec)*time.Second {
+		if last, ok := e.lastForced[key]; ok && e.now().Sub(last) < time.Duration(e.cfg.ForceCooldownSec)*time.Second {
 			e.mu.Unlock()
 			return false
 		}
-		e.lastForced[reg] = e.now()
+		e.lastForced[key] = e.now()
 		e.mu.Unlock()
 	}
 	select {
@@ -143,45 +199,87 @@ func registrable(target string) string {
 }
 
 func (e *Enricher) process(ctx context.Context, j job) {
-	reg := registrable(j.target)
-	if !j.force {
-		if rec, err := e.store.GetEnrichment(ctx, "domain", reg); err == nil && rec.Status != "pending" && e.now().Before(rec.ExpiresAt) {
-			e.deliver(ctx, j.target, rec)
+	key := cacheTarget(j.targetType, j.target)
+	if key == "" {
+		return
+	}
+	if !j.force && e.store != nil {
+		if rec, err := e.store.GetEnrichment(ctx, j.targetType, key); err == nil && rec.Status != "pending" && e.now().Before(rec.ExpiresAt) {
+			e.deliver(ctx, j.targetType, j.target, rec)
 			return
 		}
 	}
-	// Single-flight: concurrent requests for the same registrable domain wait
-	// for the in-flight lookup instead of issuing duplicate RDAP queries.
+	// Single-flight: concurrent requests for the same cache key wait for the
+	// in-flight lookup instead of issuing duplicate RDAP queries.
+	flight := j.targetType + "|" + key
 	e.mu.Lock()
-	if waiters, busy := e.inflight[reg]; busy {
-		e.inflight[reg] = append(waiters, j.target)
+	if waiters, busy := e.inflight[flight]; busy {
+		e.inflight[flight] = append(waiters, j.target)
 		e.mu.Unlock()
 		return
 	}
-	e.inflight[reg] = []string{j.target}
+	e.inflight[flight] = []string{j.target}
 	e.mu.Unlock()
 
-	rec := e.LookupDomain(ctx, reg)
-	if err := e.store.UpsertEnrichment(ctx, *rec); err != nil && ctx.Err() == nil {
-		rec.LastError = strings.TrimSpace(rec.LastError + "; cache write: " + err.Error())
+	var rec *store.EnrichmentRecord
+	if j.targetType == "raw_ip" {
+		rec = e.LookupIP(ctx, key)
+	} else {
+		rec = e.LookupDomain(ctx, key)
+	}
+	rec.TIMatchesJSON = e.ti.MatchJSON(j.targetType, key)
+	if e.store != nil {
+		if err := e.store.UpsertEnrichment(ctx, *rec); err != nil && ctx.Err() == nil {
+			rec.LastError = strings.TrimSpace(rec.LastError + "; cache write: " + err.Error())
+		}
 	}
 
 	e.mu.Lock()
-	waiters := e.inflight[reg]
-	delete(e.inflight, reg)
+	waiters := e.inflight[flight]
+	delete(e.inflight, flight)
 	e.mu.Unlock()
 	seen := map[string]bool{}
 	for _, t := range waiters {
 		if !seen[t] {
 			seen[t] = true
-			e.deliver(ctx, t, rec)
+			e.deliver(ctx, j.targetType, t, rec)
 		}
 	}
 }
 
-func (e *Enricher) deliver(ctx context.Context, target string, rec *store.EnrichmentRecord) {
+// deliver hands a (possibly cached) record to the result hook. Threat-intel
+// matches are re-evaluated for the exact delivered target against the
+// current feed contents: a subdomain indicator ("bad.example.org") must
+// match "bad.example.org" even though the RDAP cache row is keyed by the
+// registrable domain. Target-specific matches are persisted as their own
+// enrichment_cache row so the console and triage worker see them.
+func (e *Enricher) deliver(ctx context.Context, targetType, target string, rec *store.EnrichmentRecord) {
+	out := *rec
+	if e.ti != nil {
+		out.TIMatchesJSON = e.ti.MatchJSON(targetType, target)
+		if e.store != nil {
+			persist := false
+			if target == rec.Target {
+				persist = out.TIMatchesJSON != rec.TIMatchesJSON // feed reloaded since caching
+			} else if existing, err := e.store.GetEnrichment(ctx, targetType, target); err == nil {
+				persist = existing.TIMatchesJSON != out.TIMatchesJSON // refresh (or clear) a target-specific row
+			} else {
+				persist = out.TIMatchesJSON != "[]"
+			}
+			if persist {
+				row := out
+				row.Target = target
+				if err := e.store.UpsertEnrichment(ctx, row); err != nil && ctx.Err() == nil {
+					out.LastError = strings.TrimSpace(out.LastError + "; cache write: " + err.Error())
+				}
+			}
+		}
+	}
+	if out.TIMatchesJSON == "" {
+		out.TIMatchesJSON = "[]"
+	}
 	if e.onRes != nil {
-		e.onRes(ctx, target, rec)
+		e.onRes(ctx, target, &out)
 	}
 }
 
@@ -304,7 +402,7 @@ func (e *Enricher) get(ctx context.Context, rawURL, accept string) ([]byte, erro
 		return nil, fmt.Errorf("response exceeds %d bytes", e.cfg.MaxResponseBytes)
 	}
 	if resp.StatusCode == http.StatusNotFound {
-		return nil, fmt.Errorf("rdap: domain not found (HTTP 404)")
+		return nil, fmt.Errorf("rdap: object not found (HTTP 404)")
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("rdap HTTP %d", resp.StatusCode)

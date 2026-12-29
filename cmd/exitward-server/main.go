@@ -88,6 +88,9 @@ func main() {
 		enricher.Start(ctx, &wg)
 		cor.SetEnricher(enricher)
 		logger.Info("enrichment enabled", "workers", cfg.Enrichment.Workers)
+		if ti := enricher.TI(); ti != nil {
+			logger.Info("threat-intel feeds loaded", "feeds", len(cfg.Enrichment.TIFeeds), "indicators", ti.Size(), "errors", ti.Errors())
+		}
 	}
 
 	// Optional loop-proofed CrowdSec JSONL export (disabled by default).

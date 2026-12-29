@@ -413,7 +413,7 @@ func (s *Server) handleTriageReview(w http.ResponseWriter, r *http.Request) {
 		}
 		queued := s.enricher.Enqueue(detail.Item.TargetType, detail.Item.Target, true)
 		writeJSON(w, http.StatusAccepted, map[string]any{"queued": queued, "target": detail.Item.Target,
-			"note": "re-enrichment is rate limited per registrable domain; raw-IP targets are not RDAP-enriched"})
+			"note": "re-enrichment is rate limited per registrable domain or IP; non-public IPs are never enriched"})
 	case "note":
 		rec, err := BuildTriageNote(p, detail, body.ExpectedEvidenceDigest, body.RecommendedAction, body.RiskScore, body.Confidence, body.Reasoning, "human_triage")
 		if err != nil {

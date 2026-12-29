@@ -524,6 +524,24 @@ func (s *Store) UpsertEnrichment(ctx context.Context, r store.EnrichmentRecord) 
 	})
 }
 
+func (s *Store) UpdateReviewEvidence(ctx context.Context, networkID, id, expectedDigest, evidenceJSON, newDigest string, at time.Time) (bool, error) {
+	var ok bool
+	err := s.withWriteTx(ctx, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx, `
+			UPDATE review_items SET evidence_json = ?, evidence_digest = ?, version = version + 1, updated_at = ?
+			WHERE network_id = ? AND id = ? AND evidence_digest = ?
+			  AND status IN ('new', 'enriching', 'agent_triaged', 'needs_human')`,
+			evidenceJSON, newDigest, store.FormatTime(at), networkID, id, expectedDigest)
+		if err != nil {
+			return err
+		}
+		n, _ := res.RowsAffected()
+		ok = n == 1
+		return nil
+	})
+	return ok, err
+}
+
 func (s *Store) ConsumeLLMBudget(ctx context.Context, day string, limit int) (bool, error) {
 	var ok bool
 	err := s.withWriteTx(ctx, func(tx *sql.Tx) error {
