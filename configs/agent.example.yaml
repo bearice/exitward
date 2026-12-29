@@ -31,6 +31,23 @@ neighbors:
     - "lan0"
   resync_interval_sec: 300
 
+# Optional Linux netfilter conntrack (NETLINK_NETFILTER / ctnetlink) flow source.
+# Pure-Go netlink, no conntrack(8) binary. Subscribes to NFNLGRP_CONNTRACK_NEW and
+# NFNLGRP_CONNTRACK_DESTROY, which requires CAP_NET_ADMIN (e.g. systemd
+# AmbientCapabilities=CAP_NET_ADMIN). Emits flow_summary events for egress flows
+# (pre-NAT source in local_cidrs, post-NAT destination public and outside
+# local_cidrs) with exact kernel byte/packet counters, TCP conntrack state and a
+# NAT-translated flag. Kernel prerequisites for full data:
+#   sysctl net.netfilter.nf_conntrack_acct=1       # byte/packet counters
+#   sysctl net.netfilter.nf_conntrack_timestamp=1  # start/stop timestamps
+# Kernel ENOBUFS overruns and queue overflows never stop the adapter; they are
+# counted and reported as adapter "conntrack_netlink" status "degraded" with drops.
+conntrack:
+  enabled: false
+  emit_new: false                 # true also emits state "active" summaries on NEW
+  receive_buffer_bytes: 4194304   # SO_RCVBUFFORCE (falls back to SO_RCVBUF, capped by rmem_max)
+  max_queued_events: 4096         # bounded queue; newest events dropped (and counted) when full
+
 # Optional L2 edge alert control for Suricata external_signal (IDS alert) events.
 # Applied after EVE parsing and before spooling. DNS/L7/flow/host-binding/stats
 # events are never touched. Every drop/coalesce is counted and reported in agent

@@ -130,3 +130,26 @@ func TestAlertFilterRuleLabelTrimmed(t *testing.T) {
 		t.Fatalf("label = %q", l)
 	}
 }
+
+func TestAgentConntrackDefaults(t *testing.T) {
+	ex, err := LoadAgentConfig("../../configs/agent.example.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ex.Conntrack.Enabled || ex.Conntrack.EmitNew || ex.Conntrack.ReceiveBufferBytes != 4194304 || ex.Conntrack.MaxQueuedEvents != 4096 {
+		t.Fatalf("unexpected example conntrack: %+v", ex.Conntrack)
+	}
+	dir := t.TempDir()
+	p := filepath.Join(dir, "agent.yaml")
+	if err := os.WriteFile(p, []byte("server_url: \"http://127.0.0.1:8440\"\nconntrack:\n  enabled: true\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadAgentConfig(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := cfg.Conntrack
+	if !c.Enabled || c.EmitNew || c.ReceiveBufferBytes != 4<<20 || c.MaxQueuedEvents != 4096 {
+		t.Fatalf("unexpected conntrack defaults: %+v", c)
+	}
+}

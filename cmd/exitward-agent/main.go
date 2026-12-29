@@ -21,6 +21,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/bearice/exitward/internal/adapters/conntrack"
 	"github.com/bearice/exitward/internal/adapters/dnstap"
 	"github.com/bearice/exitward/internal/adapters/leases"
 	"github.com/bearice/exitward/internal/adapters/neigh"
@@ -140,6 +141,23 @@ func main() {
 		}
 	}
 
+	var conntrackWatcher *conntrack.Watcher
+	if cfg.Conntrack.Enabled {
+		conntrackWatcher, err = conntrack.NewWatcher(conntrack.Config{
+			LocalCIDRs:         cfg.LocalCIDRs,
+			EmitNew:            cfg.Conntrack.EmitNew,
+			ReceiveBufferBytes: cfg.Conntrack.ReceiveBufferBytes,
+			MaxQueuedEvents:    cfg.Conntrack.MaxQueuedEvents,
+			SensorInstanceID:   cfg.SensorInstanceID,
+			SensorRunID:        "conntrack-" + uuid.NewString(),
+			CapturePoint:       cfg.CapturePoint,
+		})
+		if err != nil {
+			logger.Error("init conntrack watcher failed", "err", err)
+			os.Exit(1)
+		}
+	}
+
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
@@ -175,6 +193,14 @@ func main() {
 		}
 		logger.Info("dnstap receiver started", "listen_addr", cfg.DNSTap.ListenAddr, "max_queued_events", cfg.DNSTap.MaxQueuedEvents)
 	}
+	if conntrackWatcher != nil {
+		if err := conntrackWatcher.Start(ctx, &wg); err != nil {
+			logger.Warn("start conntrack netlink watcher failed (continuing without conntrack flows)", "err", err)
+		} else {
+			logger.Info("conntrack netlink watcher started", "emit_new", cfg.Conntrack.EmitNew,
+				"receive_buffer_bytes", cfg.Conntrack.ReceiveBufferBytes, "max_queued_events", cfg.Conntrack.MaxQueuedEvents)
+		}
+	}
 	if leaseWatcher != nil {
 		leaseWatcher.Start(ctx, &wg)
 		logger.Info("dhcp lease watcher started", "path", cfg.Leases.Path, "format", cfg.Leases.Format,
@@ -205,10 +231,10 @@ func main() {
 		lastFlush := time.Now()
 		lastReadErr := ""
 
-		// bindingEventMaxBytes upper-bounds one serialized host_binding event
-		// (incl. a 253-byte hostname) and only sizes Drain requests; staged
+		// drainEventMaxBytes upper-bounds one serialized host_binding or
+		// conntrack flow_summary event and only sizes Drain requests; staged
 		// bytes are always charged from the actual serialized size.
-		const bindingEventMaxBytes int64 = 768
+		const drainEventMaxBytes int64 = 768
 		// dnsEventMaxBytes sizes dnstap Drain requests the same way; DNS
 		// events with many answers are larger, actual bytes are charged.
 		const dnsEventMaxBytes int64 = 4096
@@ -218,14 +244,17 @@ func main() {
 		if halfSpool := cfg.Spool.MaxBytes / 2; halfSpool > 0 && halfSpool < collectMaxBytes {
 			collectMaxBytes = halfSpool
 		}
-		var bindingSources []interface {
+		var drainSources []interface {
 			Drain(int) []protocol.TelemetryEvent
 		}
 		if neighWatcher != nil {
-			bindingSources = append(bindingSources, neighWatcher)
+			drainSources = append(drainSources, neighWatcher)
 		}
 		if leaseWatcher != nil {
-			bindingSources = append(bindingSources, leaseWatcher)
+			drainSources = append(drainSources, leaseWatcher)
+		}
+		if conntrackWatcher != nil {
+			drainSources = append(drainSources, conntrackWatcher)
 		}
 		var staged []protocol.TelemetryEvent
 		var stagedBytes int64
@@ -236,7 +265,7 @@ func main() {
 			if len(staged) == 0 && !needHB && stagedCur == nil {
 				return
 			}
-			health := buildHealth(sp, follower, lastReadErr, neighWatcher, leaseWatcher, dnstapRecv, alertCtl)
+			health := buildHealth(sp, follower, lastReadErr, neighWatcher, leaseWatcher, dnstapRecv, conntrackWatcher, alertCtl)
 			remaining, committed, err := flushEventsToSpool(sp, staged, health, stagedCur, logger)
 			if err != nil {
 				logger.Error("append spool failed; retaining staged batch for retry", "events", len(remaining), "err", err)
@@ -276,15 +305,17 @@ func main() {
 				rotated := false
 
 				if !flushPending {
-					// Host-binding sources (netlink neighbors, DHCP leases) share
-					// the staged count + byte budget with the EVE follower.
-					for _, src := range bindingSources {
+					// Drain sources (netlink neighbors, DHCP leases, conntrack
+					// flows) share the staged count + byte budget with the EVE
+					// follower. Their own queues are bounded, so leaving events
+					// queued under a full budget never blocks socket draining.
+					for _, src := range drainSources {
 						remEvents := cfg.Spool.MaxBatchEvents - len(staged)
 						remBytes := collectMaxBytes - stagedBytes
 						if remEvents <= 0 || remBytes <= 0 {
 							break
 						}
-						maxByBytes := int(remBytes / bindingEventMaxBytes)
+						maxByBytes := int(remBytes / drainEventMaxBytes)
 						if maxByBytes <= 0 {
 							maxByBytes = 1
 						}
@@ -581,7 +612,7 @@ func flushEventsToSpool(
 	}
 }
 
-func buildHealth(sp *spool.Spool, f *suricata.Follower, lastErr string, nw *neigh.Watcher, lw *leases.Watcher, dt *dnstap.Receiver, ac *agent.AlertController) *protocol.AgentHealth {
+func buildHealth(sp *spool.Spool, f *suricata.Follower, lastErr string, nw *neigh.Watcher, lw *leases.Watcher, dt *dnstap.Receiver, cw *conntrack.Watcher, ac *agent.AlertController) *protocol.AgentHealth {
 	h := &protocol.AgentHealth{
 		AgentVersion:   agentVersion,
 		SpoolBytes:     sp.TotalBytes(),
@@ -641,6 +672,11 @@ func buildHealth(sp *spool.Spool, f *suricata.Follower, lastErr string, nw *neig
 	}
 	if dt != nil {
 		h.AdapterStatuses = append(h.AdapterStatuses, dt.Status())
+	}
+	if cw != nil {
+		// status: "error" on socket failure, "degraded" once any ENOBUFS
+		// overrun or queue overflow dropped events, else "ok".
+		h.AdapterStatuses = append(h.AdapterStatuses, cw.Status())
 	}
 	return h
 }
