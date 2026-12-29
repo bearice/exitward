@@ -260,7 +260,7 @@ Exitward is built to coexist cleanly with existing Linux gateway tools via narro
 - **Phase 2+ Triage & Write MCP Tools (`triage` / `grant_temp` / `policy_admin` / `mode_admin`):** `submit_triage_note`, `trigger_enrichment`, `grant_temporary_allow`, `resolve_review_item`, `upsert_policy_rule`, `revoke_policy_rule`, `set_host_mode`.
 - **Signal Suppression MCP Tools:** `list_signal_suppressions` (`read`); `create_signal_suppression` / `revoke_signal_suppression` (`triage` or `policy_admin`, hidden from read-only tokens).
 
-### 8.3 Control-Plane Signal Suppressions (`signal_suppressions`, migration `0004`)
+### 8.3 Control-Plane Signal Suppressions (`signal_suppressions`, migration `0005`)
 - **Purpose:** silence review/notification creation for known-benign IDS/TI signals. A suppression **never** creates, alters, or bypasses `policy_rules`, never bumps `state_version`, and never publishes a signed revision.
 - **Forensics preserved:** suppressed signals are still stored in `external_signals` with `suppressed_by = <suppression id>` (or `config:ignore_alert_sids` for static SIDs); the matching suppression's `hit_count` / `last_hit_at` advance once per distinct signal (duplicate deliveries do not count). Signal listings hide suppressed rows unless `include_suppressed=true`.
 - **Deterministic matching (no regex):** exact `source` (case-insensitive), exact numeric `sid` or exact `scenario_exact`; scope `host` / `role` / `network`; target `domain_exact`, `domain_suffix` (strict DNS label boundary: `example.com` covers `a.example.com`, never `badexample.com`), `ip`, or `any`; optional `l4_proto` / `dst_port`. Static `triage.ignore_alert_sids` is checked first.

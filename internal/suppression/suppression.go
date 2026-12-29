@@ -137,6 +137,10 @@ func Normalize(sp *Spec, networkID string) error {
 		if err != nil {
 			return invalidf("invalid domain target %q: %v", sp.TargetValue, err)
 		}
+		if sp.TargetType == TargetDomainSuffix && !strings.Contains(norm, ".") {
+			// A single-label suffix ("com") would silence an entire TLD.
+			return invalidf("domain_suffix target %q must have at least two DNS labels", sp.TargetValue)
+		}
 		sp.TargetValue = norm
 	case TargetIP:
 		addr, ok := domain.CanonicalIP(sp.TargetValue)
@@ -183,13 +187,21 @@ func IsNarrow(scopeType, targetType string) bool {
 
 // ProtectedScope reports whether creating/revoking a suppression with this
 // scope requires two-step confirmation, returning the confirmation subject.
-func ProtectedScope(scopeType, scopeID string, host *store.HostRecord) (bool, string) {
+// roleHosts are the network's hosts; for role scopes, any protected host
+// holding that role (indirect effect) also requires confirmation, matching
+// the Phase 2 policy impact model.
+func ProtectedScope(scopeType, scopeID string, host *store.HostRecord, roleHosts []store.HostRecord) (bool, string) {
 	switch scopeType {
 	case ScopeNetwork:
 		return true, "network:" + scopeID
 	case ScopeRole:
 		if protectedRoles[scopeID] {
 			return true, "role:" + scopeID
+		}
+		for _, h := range roleHosts {
+			if h.Role == scopeID && h.Protected {
+				return true, "role:" + scopeID
+			}
 		}
 	case ScopeHost:
 		if host != nil && host.Protected {

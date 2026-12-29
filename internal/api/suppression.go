@@ -2,6 +2,7 @@ package api
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"time"
@@ -124,9 +125,15 @@ func (s *Server) handleRevokeSuppression(w http.ResponseWriter, r *http.Request)
 			return
 		}
 	}
+	// Capability check before any store probe so tokens without write caps
+	// always see 403 (never a 404 that leaks existence across networks).
+	if !p.HasCapability(authz.CapTriage) && !p.HasCapability(authz.CapPolicyAdmin) {
+		writePolicyError(w, fmt.Errorf("%w: signal suppressions require capability triage or policy_admin", authz.ErrForbidden))
+		return
+	}
 	id := r.PathValue("id")
 	netID := strings.TrimSpace(body.NetworkID)
-	if q := r.URL.Query().Get("network_id"); q != "" {
+	if q := strings.TrimSpace(r.URL.Query().Get("network_id")); q != "" {
 		netID = q
 	}
 	if netID == "" {

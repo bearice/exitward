@@ -1154,17 +1154,20 @@
     const m = /^\s*SID:(\d+)/.exec(s.signature_or_scenario || '');
     return m ? parseInt(m[1], 10) : 0;
   }
-  // Picks the SID evidence most relevant to this review (same target first).
+  // Resolves the SID for this review in strict priority order: a signal for the
+  // same target, then the review's own evidence.signature. Never falls back to
+  // an unrelated host signal (that could pre-fill the wrong SID).
   function reviewSID(it, signals, evidence) {
-    const withSID = signals.map(s => ({ s, sid: signalSID(s) })).filter(x => x.sid > 0);
-    const hit = withSID.find(x => x.s.domain === it.target || x.s.indicator === it.target) || withSID[0];
+    const isIP = v => /^\d{1,3}(\.\d{1,3}){3}$/.test(v) || (v.includes(':') && /^[0-9a-fA-F:.]+$/.test(v));
+    const hit = signals.map(s => ({ s, sid: signalSID(s) })).find(x => x.sid > 0 && (x.s.domain === it.target || x.s.indicator === it.target));
     if (hit) {
       const ind = hit.s.indicator || '';
-      const ip = /^\d{1,3}(\.\d{1,3}){3}$/.test(ind) || (ind.includes(':') && /^[0-9a-fA-F:.]+$/.test(ind)) ? ind : '';
-      return { sid: hit.sid, source: hit.s.source || 'suricata', ip };
+      return { sid: hit.sid, source: hit.s.source || 'suricata', ip: isIP(ind) ? ind : '' };
     }
     const m = evidence && /^\s*SID:(\d+)/.exec(evidence.signature || '');
-    return m ? { sid: parseInt(m[1], 10), source: evidence.source || 'suricata', ip: evidence.indicator || evidence.dst_ip || '' } : null;
+    if (!m) return null;
+    const ip = [evidence.indicator, evidence.dst_ip].find(v => v && isIP(v)) || '';
+    return { sid: parseInt(m[1], 10), source: evidence.source || 'suricata', ip };
   }
   function signalCard(s) {
     const sc = sevClass(s.severity);
@@ -1290,7 +1293,7 @@
             const v = await promptModal({ title: 'Revoke signal suppression', submit: 'Revoke', fields: [{ key: 'reason', label: 'Reason', type: 'textarea' }],
               note: `${r.source} ${r.match_kind} ${r.match_value} · ${r.scope_type} ${r.scope_id} · ${r.target_type} ${r.target_value || ''}. Matching signals will raise reviews again.` });
             if (!v) return;
-            const res = await policyWrite('DELETE', `/api/v1/suppressions/${encodeURIComponent(r.id)}?network_id=${encodeURIComponent(r.network_id)}`, { reason: v.reason }, { success: 'Revoked' });
+            const res = await policyWrite('POST', `/api/v1/suppressions/${encodeURIComponent(r.id)}/revoke`, { network_id: r.network_id, reason: v.reason }, { success: 'Revoked' });
             if (res) render({ silent: true });
           } }, 'Revoke') : null },
         ],

@@ -398,7 +398,7 @@ func runSignalDomainAttributionTest(t *testing.T, st store.Store) {
 	})
 
 	// Verify srv-a1 signals for batches 3 & 4.
-	sigsAll, err := st.ListExternalSignalsForHost(ctx, "net-a", "srv-a1", 50)
+	sigsAll, err := st.ListExternalSignalsForHost(ctx, "net-a", "srv-a1", 50, true)
 	if err != nil {
 		t.Fatalf("ListExternalSignalsForHost(srv-a1): %v", err)
 	}
@@ -423,7 +423,7 @@ func runSignalDomainAttributionTest(t *testing.T, st store.Store) {
 	}
 
 	// Verify host == nil signal persisted with host_id == "" and domain/domain_source intact, and no review raised.
-	nilHostSigs, err := st.ListExternalSignalsForHost(ctx, "net-a", "", 10)
+	nilHostSigs, err := st.ListExternalSignalsForHost(ctx, "net-a", "", 10, true)
 	if err != nil {
 		t.Fatalf("ListExternalSignalsForHost(empty host): %v", err)
 	}
