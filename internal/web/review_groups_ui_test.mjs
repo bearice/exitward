@@ -137,10 +137,17 @@ const GROUP_PARAMS = new Set(['network_id', 'group_by', 'sort', 'status', 'host_
   const p = T.groupFilterParams({ status: 'open', group_by: 'port', gsort: 'risk', goffset: '50', reason: 'x', domain: 'a.example.com' },
     { l4_proto: 'udp', dst_port: 0, trigger_reasons: ['raw_ip'], domains: ['example.com'] });
   assert.deepEqual(p, { status: 'open', reason: 'x,raw_ip', domain: 'a.example.com,example.com', l4_proto: 'udp', dst_port: '0' });
-  // Explicit blank protocol survives as the "none" spelling; absent stays absent.
-  assert.equal(T.groupDrillQuery(base, { l4_proto: '', dst_port: 0 }).l4_proto, 'none');
-  assert.equal(T.groupDrillQuery(base, { dst_port: 0 }).l4_proto, '');
-  assert.equal(T.groupFilterParams({}, { l4_proto: '', dst_port: 0 }).l4_proto, 'none');
+  // l4_proto is exact with no aliases: '' (blank) stays '', literal 'none'
+  // stays 'none', and an absent protocol stays absent (undefined).
+  assert.equal(T.groupDrillQuery(base, { l4_proto: '', dst_port: 0 }).l4_proto, '');
+  assert.equal(T.groupDrillQuery(base, { l4_proto: 'none', dst_port: 0 }).l4_proto, 'none');
+  assert.equal(T.groupDrillQuery(base, { dst_port: 0 }).l4_proto, undefined);
+  assert.equal(T.groupDrillQuery(base, { l4_proto: null, dst_port: 0 }).l4_proto, undefined);
+  assert.equal(T.groupFilterParams({}, { l4_proto: '', dst_port: 0 }).l4_proto, '');
+  assert.equal(T.groupFilterParams({}, { l4_proto: 'none', dst_port: 0 }).l4_proto, 'none');
+  assert.equal('l4_proto' in T.groupFilterParams({}, { dst_port: 0 }), false);
+  assert.equal(T.reviewBaseQuery({ l4_proto: '' }, 'open').l4_proto, '', 'route l4_proto= is an exact blank');
+  assert.equal(T.reviewBaseQuery({}, 'open').l4_proto, undefined, 'absent route l4_proto is any');
   const dq = T.groupDrillQuery({ ...base, domain: 'a.example.com' }, { trigger_reasons: ['ids_alert'], domains: ['a.example.com', 'example.com'] });
   assert.equal(T.groupDrillQuery({ ...base, trigger_reason: 'first_seen' }, { trigger_reasons: ['ids_alert'] }).trigger_reason, 'first_seen,ids_alert');
   assert.equal(dq.domain, 'a.example.com,example.com');
@@ -413,6 +420,7 @@ const dataset = [
   { ...review('B', 'ws-2'), target: 'b.example.com', target_type: 'domain', trigger_reasons: ['ids_alert'], display: 'WS 2' },
   { ...review('P0', 'ws-1'), target: 'blank.example.com', l4_proto: '', dst_port: 0, display: 'WS 1' },
   { ...review('U0', 'ws-1'), target: 'udp.example.com', l4_proto: 'udp', dst_port: 0, display: 'WS 1' },
+  { ...review('N0', 'ws-1'), target: 'none.example.com', l4_proto: 'none', dst_port: 0, display: 'WS 1' },
   { ...review('CAM', 'cam-1'), target: '203.0.113.9', display: 'Lobby Camera' },
 ];
 const and = v => String(v || '').split(',').filter(Boolean);
@@ -421,7 +429,7 @@ function serveReviews(q) {
     (!q.network_id || r.network_id === q.network_id) && (!q.host_id || r.host_id === q.host_id)
     && and(q.trigger_reason).every(x => r.trigger_reasons.includes(x))
     && and(q.domain).every(d => r.target === d || r.target.endsWith('.' + d))
-    && (q.l4_proto === undefined || r.l4_proto === (q.l4_proto === 'none' ? '' : q.l4_proto))
+    && (q.l4_proto === undefined || r.l4_proto === q.l4_proto.trim())
     && (q.dst_port === undefined || r.dst_port === Number(q.dst_port))
     && (!q.status || q.status === 'all' || (q.status === 'open' ? ['new', 'enriching', 'agent_triaged', 'needs_human'].includes(r.status) : r.status === q.status))
     && (!q.search || [r.target, r.host_id, r.display].join(' ').toLowerCase().includes(q.search.toLowerCase())));
@@ -492,31 +500,56 @@ const dismissVia = async (card, reason) => {
   await find(card, e => e.dataset.act === 'filter')[0].click();
   assert.equal(new URLSearchParams(location.hash.split('?')[1]).get('domain'), 'a.example.com,example.com');
 }
-// P1: blank protocol port 0 selects only the blank-protocol review.
+// P1: l4_proto is exact — blank '', 'udp' and the literal 'none' on port 0 are
+// three distinct port / host_port groups; expand, preview, dismissal and the
+// flat Filter view each select exactly that group's one review.
+for (const dim of ['port', 'host_port']) {
+  const pre = dim === 'host_port' ? { network_id: 'net-p', host_id: 'ws-1' } : {};
+  const cases = [['', '(none)/0', 'P0'], ['udp', 'udp/0', 'U0'], ['none', 'none/0', 'N0']];
+  groupsReply = { total_groups: 3, total_reviews: 3, has_more: false,
+    groups: cases.map(([proto, label]) => grp(`${dim}:${proto}/0`, label, { ...pre, l4_proto: proto, dst_port: 0 })) };
+  for (const [i, [proto, , id]] of cases.entries()) {
+    const node = await groupedView({ status: 'open', group_by: dim, host_id: 'ws-1' });
+    const card = find(node, e => e.className === 'rg-card')[i];
+    await find(card, e => e.dataset.act === 'expand')[0].click();
+    const ex = lastCall(x => x.path === '/api/v1/reviews');
+    assert.equal(ex.query.l4_proto, proto, `${dim} ${JSON.stringify(proto)} expand sends the exact protocol`);
+    assert.equal('l4_proto' in ex.query, true, 'l4_proto key is present');
+    assert.equal(ex.query.dst_port, '0');
+    const rows = find(card, e => e.tagName === 'TR' && e.className.includes('clickable'));
+    assert.equal(rows.length, 1, `${dim} ${JSON.stringify(proto)} expand shows exactly 1 review`);
+    const net = state.net; state.net = 'net-p';
+    const d0 = dry.length, e0 = exec.length;
+    await dismissVia(card, 'noise');
+    assert.deepEqual(dry[d0].review_ids, [id], `${dim} ${JSON.stringify(proto)} preview selects exactly [${id}]`);
+    assert.deepEqual(exec[e0].review_ids, [id], `${dim} ${JSON.stringify(proto)} dismissal selects exactly [${id}]`);
+    state.net = net;
+    await find(card, e => e.dataset.act === 'filter')[0].click();
+    const hp = new URLSearchParams(location.hash.split('?')[1]);
+    assert.equal(hp.has('l4_proto'), true);
+    assert.equal(hp.get('l4_proto'), proto, 'route keeps the exact protocol');
+    const fparams = Object.fromEntries(hp);
+    state.params = fparams;
+    const flat = await T.viewReviews({ signal: new AbortController().signal, params: fparams, alive: () => true });
+    assert.equal(lastCall(x => x.path === '/api/v1/reviews').query.l4_proto, proto);
+    const frows = find(flat, e => e.tagName === 'TR' && e.className.includes('clickable'));
+    assert.equal(frows.length, 1, `${dim} ${JSON.stringify(proto)} flat filter shows exactly 1 review`);
+    assert.equal(byAttrId(flat, 'bulkDismissFilter').disabled, true, 'protocol drill-down blocks filter dismissal');
+    const bar = byAttrId(flat, 'drillBar');
+    assert.match(bar.textContent, proto === '' ? /l4_proto=\(blank\)/ : new RegExp(`l4_proto=${proto} ×`));
+    // Removing the protocol chip drops the key entirely (back to any protocol).
+    await find(bar, e => e.dataset.drill === 'l4_proto')[0].click();
+    assert.equal(new URLSearchParams(location.hash.split('?')[1]).has('l4_proto'), false);
+  }
+}
+// No l4_proto key at all: every protocol on port 0 (any).
 {
-  groupsReply = { total_groups: 2, total_reviews: 2, has_more: false, groups: [
-    grp('port:/0', '(none)/0', { l4_proto: '', dst_port: 0 }), grp('port:udp/0', 'udp/0', { l4_proto: 'udp', dst_port: 0 })] };
-  const node = await groupedView({ status: 'open', group_by: 'port', host_id: 'ws-1' });
-  const cards = find(node, e => e.className === 'rg-card');
-  await find(cards[0], e => e.dataset.act === 'expand')[0].click();
-  const eq = lastCall(x => x.path === '/api/v1/reviews').query;
-  assert.equal(eq.l4_proto, 'none');
-  assert.equal(eq.dst_port, '0');
-  assert.equal(find(cards[0], e => e.tagName === 'TR' && e.className.includes('clickable')).length, 1, 'blank/0 shows 1, not 2');
-  const net = state.net; state.net = 'net-p';
-  const before = dry.length;
-  await dismissVia(cards[0], 'noise');
-  assert.deepEqual(dry[before].review_ids, ['P0']);
-  state.net = net;
-  await find(cards[0], e => e.dataset.act === 'filter')[0].click();
-  const hp = new URLSearchParams(location.hash.split('?')[1]);
-  assert.equal(hp.get('l4_proto'), 'none');
-  const fparams = Object.fromEntries(hp);
-  state.params = fparams;
-  const flat = await T.viewReviews({ signal: new AbortController().signal, params: fparams, alive: () => true });
-  assert.equal(lastCall(x => x.path === '/api/v1/reviews').query.l4_proto, 'none');
-  assert.equal(find(flat, e => e.tagName === 'TR' && e.className.includes('clickable')).length, 1);
-  assert.match(byAttrId(flat, 'drillBar').textContent, /l4_proto=\(blank\)/);
+  const params = { status: 'open', host_id: 'ws-1', dst_port: '0' };
+  state.params = params;
+  const node = await T.viewReviews({ signal: new AbortController().signal, params, alive: () => true });
+  const c = lastCall(x => x.path === '/api/v1/reviews');
+  assert.equal('l4_proto' in c.query, false);
+  assert.equal(find(node, e => e.tagName === 'TR' && e.className.includes('clickable')).length, 3);
 }
 // P2: flat search and status go to the server (display-name match is kept).
 {

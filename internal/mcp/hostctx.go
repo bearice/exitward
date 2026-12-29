@@ -207,6 +207,11 @@ type listReviewArgs struct {
 // decodeStrictArgs decodes tool arguments rejecting unknown fields and
 // explicit JSON null values (omit an argument instead) with -32602.
 func decodeStrictArgs(raw json.RawMessage, dst any) error {
+	// Omitted arguments arrive as "{}" (executeTool); an explicit
+	// "arguments": null is rejected like a null field.
+	if strings.TrimSpace(string(raw)) == "null" {
+		return invalidArgs("arguments must be a JSON object, not null (omit it instead)")
+	}
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &fields); err != nil {
 		return invalidArgs("arguments must be a JSON object: %v", err)

@@ -2,8 +2,10 @@ package integration_test
 
 // Issue #14 review follow-up gate (SQLite + PostgreSQL via
 // EXITWARD_TEST_PG_DSN): group drill-downs intersect (never replace) the
-// query's own trigger_reason / domain filters; an explicit blank l4_proto is
-// distinct from "any protocol" end to end (ingested via ProcessBatch); MCP
+// query's own trigger_reason / domain filters; l4_proto is matched exactly
+// with no aliases (absent = any; "" blank, "udp" and the literal stored "none"
+// are three distinct groups, drill-downs, previews and dismissals; ingested
+// via ProcessBatch); MCP
 // group_reviews never returns a non-advancing page (bounded display strings,
 // -32602 when one group cannot fit); strict REST/MCP validation (bad
 // integers, unknown/null arguments, limit 0, status=all parity); the
@@ -155,57 +157,104 @@ func runReviewGroupsFollowupGate(t *testing.T, st store.Store) {
 		t.Fatalf("MCP domain drill-down: got %v want %v", got, want)
 	}
 
-	// ------------------------------------------------------------ P1: blank protocol is not a wildcard (ProcessBatch)
-	ingest(signal("blank0", "192.0.2.21", "blank0.example.com", "", 0), signal("udp0", "192.0.2.21", "udp0.example.com", "udp", 0))
+	// ------------------------------------------------------------ P1: exact l4_proto ("" vs "udp" vs literal "none"; ProcessBatch)
+	ingest(signal("blank0", "192.0.2.21", "blank0.example.com", "", 0), signal("udp0", "192.0.2.21", "udp0.example.com", "udp", 0),
+		signal("none0", "192.0.2.21", "none0.example.com", "none", 0))
 	all0 := list("host_id=ws-1&dst_port=0")
-	if len(all0) != 2 {
+	if len(all0) != 3 {
 		t.Fatalf("ingested port-0 reviews: %v", all0)
 	}
-	blank := list("host_id=ws-1&dst_port=0&l4_proto=")
-	if len(blank) != 1 {
-		t.Fatalf("explicit blank l4_proto: %v", blank)
+	byProto := map[string]string{}
+	for _, proto := range []string{"", "udp", "none"} {
+		got := list("host_id=ws-1&dst_port=0&l4_proto=" + proto)
+		if len(got) != 1 {
+			t.Fatalf("l4_proto=%q: %v", proto, got)
+		}
+		for p, id := range byProto {
+			if id == got[0] {
+				t.Fatalf("l4_proto=%q and %q select the same review %s", proto, p, id)
+			}
+		}
+		byProto[proto] = got[0]
+		if mgot := mcpList(map[string]any{"host_id": "ws-1", "dst_port": 0, "l4_proto": proto}); !slices.Equal(mgot, got) {
+			t.Fatalf("MCP l4_proto=%q: %v want %v", proto, mgot, got)
+		}
 	}
-	if got := list("host_id=ws-1&dst_port=0&l4_proto=none"); !slices.Equal(got, blank) {
-		t.Fatalf("l4_proto=none: %v", got)
+	if got := list("host_id=ws-1&dst_port=0&l4_proto=%20none%20"); !slices.Equal(got, []string{byProto["none"]}) {
+		t.Fatalf("trimmed l4_proto=none: %v", got)
 	}
-	if got := list("host_id=ws-1&dst_port=0&l4_proto=udp"); len(got) != 1 || got[0] == blank[0] {
-		t.Fatalf("udp/0: %v", got)
-	}
-	for _, dim := range []string{"port", "host_port"} {
-		res = groups("group_by=" + dim + "&host_id=ws-1&dst_port=0")
-		if res["total_groups"] != float64(2) {
+	// drill checks every port / host_port group of the port-0 reviews and
+	// returns group key -> the exact review it selects.
+	drill := func(dim string) map[string]string {
+		t.Helper()
+		res := groups("group_by=" + dim + "&host_id=ws-1&dst_port=0")
+		if res["total_groups"] != float64(3) {
 			t.Fatalf("%s groups: %v", dim, res)
 		}
+		out := map[string]string{}
 		for _, raw := range res["groups"].([]any) {
 			g := raw.(map[string]any)
 			f := g["filter"].(map[string]any)
-			proto, has := f["l4_proto"]
+			proto, has := f["l4_proto"].(string)
 			if !has {
 				t.Fatalf("%s group %v: filter lacks l4_proto", dim, g)
 			}
 			dq := filterQuery(f)
 			dq.Set("host_id", "ws-1")
 			got := list(dq.Encode())
-			if len(got) != 1 || (proto == "") != (got[0] == blank[0]) {
-				t.Fatalf("%s group %v drill-down: %v (blank=%v)", dim, g["key"], got, blank)
+			if want := []string{byProto[proto]}; g["review_count"] != float64(1) || !slices.Equal(got, want) {
+				t.Fatalf("%s group %v drill-down: %v want %v", dim, g["key"], got, want)
 			}
 			if mgot := mcpList(mcpListArgs(dq)); !slices.Equal(mgot, got) {
 				t.Fatalf("%s group %v MCP drill-down: %v", dim, g["key"], mgot)
 			}
-			if proto == "" && !strings.Contains(g["label"].(string), "(none)/0") {
-				t.Fatalf("blank protocol label: %v", g["label"])
+			wantLabel := map[string]string{"": "(none)/0", "udp": "udp/0", "none": "none/0"}[proto]
+			if !strings.HasSuffix(g["label"].(string), wantLabel) || (proto == "none" && strings.Contains(g["label"].(string), "(none)")) {
+				t.Fatalf("%s protocol %q label: %v", dim, proto, g["label"])
 			}
+			out[g["key"].(string)] = got[0]
 		}
+		return out
 	}
-	if got := mcpList(map[string]any{"host_id": "ws-1", "dst_port": 0, "l4_proto": ""}); !slices.Equal(got, blank) {
-		t.Fatalf("MCP explicit blank l4_proto: %v", got)
-	}
-	if got := mcpList(map[string]any{"host_id": "ws-1", "dst_port": 0}); len(got) != 2 {
+	drill("host_port")
+	portGroups := drill("port")
+	if got := mcpList(map[string]any{"host_id": "ws-1", "dst_port": 0}); len(got) != 3 {
 		t.Fatalf("MCP omitted l4_proto: %v", got)
 	}
-	mg, errObj = e.mcp("reader-secret", "group_reviews", map[string]any{"group_by": "port", "host_id": "ws-1", "dst_port": 0, "l4_proto": ""})
-	if errObj != nil || mg["total_groups"] != float64(1) || mg["total_reviews"] != float64(1) {
-		t.Fatalf("MCP group_reviews blank l4_proto: %v %v", errObj, mg)
+	for _, proto := range []string{"", "none"} {
+		mg, errObj = e.mcp("reader-secret", "group_reviews", map[string]any{"group_by": "port", "host_id": "ws-1", "dst_port": 0, "l4_proto": proto})
+		if errObj != nil || mg["total_groups"] != float64(1) || mg["total_reviews"] != float64(1) {
+			t.Fatalf("MCP group_reviews l4_proto=%q: %v %v", proto, errObj, mg)
+		}
+	}
+	// Preview + dismissal of each port group selects exactly its review
+	// (the Console's Dismiss group… path: drill-down ids -> dry run -> execute).
+	keys := make([]string, 0, len(portGroups))
+	for k := range portGroups {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	remaining := slices.Clone(all0)
+	for _, k := range keys {
+		id := portGroups[k]
+		code, _, dry := e.hc.do("POST", "admin-secret", "/api/v1/reviews/bulk-dismiss", "", map[string]any{
+			"network_id": "net-p", "review_ids": []string{id}, "dry_run": true})
+		if code != 200 || dry["selected_count"] != float64(1) || fmt.Sprint(dry["sample_ids"]) != fmt.Sprint([]string{id}) {
+			t.Fatalf("group %s preview: %d %v", k, code, dry)
+		}
+		body := map[string]any{"network_id": "net-p", "review_ids": []string{id}, "reason": "noise",
+			"expected_count": 1, "expected_selection_digest": dry["selection_digest"]}
+		if tok, _ := dry["confirmation_token"].(string); tok != "" {
+			body["confirmation_token"] = tok
+		}
+		code, _, done := e.hc.do("POST", "admin-secret", "/api/v1/reviews/bulk-dismiss", "", body)
+		if code != 200 || fmt.Sprint(done["dismissed_ids"]) != fmt.Sprint([]string{id}) {
+			t.Fatalf("group %s dismissal: %d %v", k, code, done)
+		}
+		remaining = slices.DeleteFunc(remaining, func(r string) bool { return r == id })
+		if got := list("status=open&host_id=ws-1&dst_port=0"); !slices.Equal(got, remaining) {
+			t.Fatalf("after dismissing group %s: open %v want %v", k, got, remaining)
+		}
 	}
 
 	// ------------------------------------------------------------ P2: MCP group_reviews never stalls on a huge group
@@ -263,6 +312,16 @@ func runReviewGroupsFollowupGate(t *testing.T, st store.Store) {
 		if _, errObj := e.mcp("reader-secret", c.tool, c.args); errObj == nil || errObj["code"] != float64(-32602) {
 			t.Fatalf("%s %v: want -32602, got %v", c.tool, c.args, errObj)
 		}
+	}
+	// Explicit top-level "arguments": null is rejected (omitted arguments are fine).
+	for _, tool := range []string{"list_review_items", "group_reviews"} {
+		out := callMCPRaw(t, e.srv.URL+"/mcp", "reader-secret", "tools/call", map[string]any{"name": tool, "arguments": nil})
+		if errObj, _ := out["error"].(map[string]any); errObj == nil || errObj["code"] != float64(-32602) {
+			t.Fatalf("%s arguments:null: want -32602, got %v", tool, out)
+		}
+	}
+	if out := callMCPRaw(t, e.srv.URL+"/mcp", "reader-secret", "tools/call", map[string]any{"name": "list_review_items"}); out["error"] != nil {
+		t.Fatalf("list_review_items without arguments: %v", out)
 	}
 	mAll, errObj := e.mcp("reader-secret", "list_review_items", map[string]any{"status": "all"})
 	mNone, errObj2 := e.mcp("reader-secret", "list_review_items", map[string]any{})

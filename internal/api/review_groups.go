@@ -201,16 +201,14 @@ func listParam(q url.Values, key string) []string {
 }
 
 // l4ProtoParam distinguishes an absent l4_proto (nil = any protocol) from an
-// explicit blank protocol: "l4_proto=" or "l4_proto=none" select reviews
-// whose protocol is "" exactly.
+// exact protocol value. The value is matched exactly with no aliases:
+// "l4_proto=" selects a blank protocol, "l4_proto=none" the literal stored
+// protocol "none", "l4_proto=udp" udp.
 func l4ProtoParam(q url.Values) *string {
 	if !q.Has("l4_proto") {
 		return nil
 	}
 	v := strings.TrimSpace(q.Get("l4_proto"))
-	if strings.EqualFold(v, "none") {
-		v = ""
-	}
 	return &v
 }
 

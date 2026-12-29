@@ -197,7 +197,10 @@
   async function api(path, params, signal) {
     const url = new URL(path, location.origin);
     for (const [k, v] of Object.entries(params || {})) {
-      if (v !== '' && v !== null && v !== undefined) url.searchParams.set(k, v);
+      if (v === null || v === undefined) continue;
+      // l4_proto is the one exact-value filter where '' is meaningful (a
+      // blank protocol): present-but-empty selects it, absent means any.
+      if (v !== '' || k === 'l4_proto') url.searchParams.set(k, v);
     }
     const res = await fetch(url, { headers: { Authorization: 'Bearer ' + state.token }, signal });
     if (res.status === 401) throw new AuthError('Token rejected (401)');
@@ -344,7 +347,7 @@
     return { name: ROUTES[name] ? name : 'overview', params: Object.fromEntries(new URLSearchParams(qs || '')) };
   }
   function buildHash(name, params) {
-    const qs = new URLSearchParams(Object.entries(params || {}).filter(([, v]) => v !== '' && v != null)).toString();
+    const qs = new URLSearchParams(Object.entries(params || {}).filter(([k, v]) => v != null && (v !== '' || k === 'l4_proto'))).toString();
     return '#/' + name + (qs ? '?' + qs : '');
   }
   function go(name, params) { location.hash = buildHash(name, params); }
@@ -1301,6 +1304,9 @@
   // Inventory role sections, in display order.
   const ROLE_SECTIONS = ['server', 'infra', 'container', 'workstation', 'mobile', 'iot', 'vpn_client', 'unknown'];
   const present = v => v !== undefined && v !== null && v !== '';
+  // Whether a route/drill param is set: l4_proto '' is an exact blank
+  // protocol (absent = any), every other key treats '' as unset.
+  const paramSet = (params, k) => k === 'l4_proto' ? params[k] !== undefined && params[k] !== null : present(params[k]);
   // Review list/group filters shared by the flat list, the group list and
   // every drill-down, from the Reviews route params.
   function reviewBaseQuery(params, status, net) {
@@ -1314,7 +1320,7 @@
       role: params.role || '',
       target: params.target || '',
       domain: params.domain || '',
-      l4_proto: params.l4_proto || '',
+      l4_proto: paramSet(params, 'l4_proto') ? String(params.l4_proto) : undefined,
       dst_port: present(params.dst_port) ? String(params.dst_port) : '',
       ids_sid: present(params.ids_sid) ? String(params.ids_sid) : '',
       search: params.q || '',
@@ -1324,14 +1330,12 @@
   const splitAnd = v => String(v || '').split(',').map(x => x.trim()).filter(Boolean);
   // Union (intersection semantics: every value is required), base first.
   const unionList = (...lists) => [...new Set(lists.flat().filter(Boolean))];
-  // Route/query spelling of an explicit blank protocol (api() drops '').
-  const L4_BLANK = 'none';
   // The group's own value for each drill key, in query spelling.
   function drillValues(filter) {
     const out = {};
     if (!filter) return out;
     for (const k of DRILL_KEYS) {
-      if (k === 'l4_proto') { if (filter.l4_proto !== undefined && filter.l4_proto !== null) out.l4_proto = filter.l4_proto === '' ? L4_BLANK : String(filter.l4_proto); continue; }
+      if (k === 'l4_proto') { if (filter.l4_proto !== undefined && filter.l4_proto !== null) out.l4_proto = String(filter.l4_proto); continue; }
       if (present(filter[k])) out[k] = String(filter[k]);
     }
     if (Array.isArray(filter.trigger_reasons)) out.trigger_reason = filter.trigger_reasons;
@@ -1393,7 +1397,7 @@
       if (search.value.trim() || params.q) return 'Text search is not a bulk-filter field; clear it or use explicit selection';
       if (splitAnd(params.reason).length > 1) return 'Multiple required reasons are not a bulk-filter field; use explicit selection or Dismiss group…';
       if (params.min_risk) return 'Minimum-risk filter cannot be used for bulk dismiss (use explicit selection)';
-      if (DRILL_ONLY.some(k => present(params[k]))) return 'Drill-down filters (network, role, target, domain, port, SID) are not bulk-filter fields; use explicit selection or Dismiss group…';
+      if (DRILL_ONLY.some(k => paramSet(params, k))) return 'Drill-down filters (network, role, target, domain, port, SID) are not bulk-filter fields; use explicit selection or Dismiss group…';
       if (status !== 'open' && !OPEN_STATUSES.includes(status)) return 'Switch to Open to dismiss active reviews';
       return '';
     };
@@ -1513,7 +1517,7 @@
 
     // ---- shared by the flat and grouped views (hoisted; params/status only)
     function hasFilters() {
-      return ['min_risk', 'reason', 'host_id', 'target_type', 'q', ...DRILL_ONLY].some(k => present(params[k]));
+      return ['min_risk', 'reason', 'host_id', 'target_type', 'q', ...DRILL_ONLY].some(k => paramSet(params, k));
     }
     function groupControls() {
       const groupSel = h('select', { title: 'Group by', id: 'groupBy', onchange: e => go('reviews', { ...params, group_by: e.target.value, goffset: '', offset: '' }) },
@@ -1524,12 +1528,12 @@
     }
     // Active drill-down filters (from a group's Filter action) as removable chips.
     function drillBar() {
-      const active = DRILL_ONLY.filter(k => present(params[k]));
+      const active = DRILL_ONLY.filter(k => paramSet(params, k));
       if (splitAnd(params.reason).length > 1) active.push('reason');
       if (!active.length) return null;
-      const show = k => k === 'l4_proto' && params[k] === L4_BLANK ? '(blank)' : k === 'reason' ? splitAnd(params.reason).join(' & ') : params[k];
+      const show = k => k === 'l4_proto' && params[k] === '' ? '(blank)' : k === 'reason' ? splitAnd(params.reason).join(' & ') : params[k];
       return h('div', { class: 'toolbar drill-bar', id: 'drillBar' }, h('span', { class: 'muted small' }, 'Drill-down:'),
-        active.map(k => h('button', { class: 'chip active', title: 'Remove filter', dataset: { drill: k }, onclick: () => go('reviews', { ...params, [k]: '', offset: '', goffset: '' }) },
+        active.map(k => h('button', { class: 'chip active', title: 'Remove filter', dataset: { drill: k }, onclick: () => go('reviews', { ...params, [k]: undefined, offset: '', goffset: '' }) },
           `${k === 'reason' ? 'trigger_reason' : k}=${show(k)} ×`)));
     }
 
