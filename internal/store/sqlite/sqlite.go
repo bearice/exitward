@@ -3,6 +3,7 @@ package sqlite
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -208,52 +209,132 @@ func (s *Store) withWriteTx(ctx context.Context, fn func(tx *sql.Tx) error) erro
 	return lastErr
 }
 
-func (s *Store) Migrate(ctx context.Context) error {
+// Migrate applies pending embedded SQLite migrations in one transaction on the
+// dedicated writer connection.
+//
+// Some migrations rebuild a parent table (CREATE x_new / INSERT SELECT / DROP x /
+// RENAME x_new TO x). With foreign_keys=ON the DROP would cascade-delete every
+// child row (host_address_bindings, host_mac_aliases), and PRAGMA foreign_keys is
+// a no-op inside a transaction, so enforcement is switched off on the pinned
+// writer connection BEFORE the transaction begins, PRAGMA foreign_key_check must
+// return zero rows before commit, and enforcement is restored afterwards on the
+// same connection (success or failure).
+func (s *Store) Migrate(ctx context.Context) (retErr error) {
 	entries, err := fs.Glob(store.MigrationsFS, "migrations/sqlite/*.sql")
 	if err != nil {
 		return err
 	}
 	sort.Strings(entries)
 
-	return s.withWriteTx(ctx, func(tx *sql.Tx) error {
-		if _, err := tx.ExecContext(ctx, `
-			CREATE TABLE IF NOT EXISTS schema_migrations (
-				version TEXT PRIMARY KEY,
-				sha256 TEXT NOT NULL,
-				applied_at TEXT NOT NULL
-			)`); err != nil {
+	conn, err := s.writer.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+
+	if _, err := conn.ExecContext(ctx, `PRAGMA foreign_keys = OFF`); err != nil {
+		return fmt.Errorf("disable sqlite foreign keys for migration: %w", err)
+	}
+	defer func() {
+		if _, err := conn.ExecContext(context.Background(), `PRAGMA foreign_keys = ON`); err != nil {
+			// Never hand a connection without FK enforcement back to the pool.
+			_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+			if retErr == nil {
+				retErr = fmt.Errorf("restore sqlite foreign keys after migration: %w", err)
+			}
+		}
+	}()
+
+	var lastErr error
+	for attempt := 0; attempt < 6; attempt++ {
+		err := s.migrateOnConn(ctx, conn, entries)
+		if err == nil {
+			return nil
+		}
+		if !isBusyErr(err) {
 			return err
 		}
-		for _, path := range entries {
-			version := filepath.Base(path)
-			body, err := store.MigrationsFS.ReadFile(path)
-			if err != nil {
-				return err
-			}
-			sum := store.SHA256Hex(body)
-			var existing string
-			err = tx.QueryRowContext(ctx, `SELECT sha256 FROM schema_migrations WHERE version = ?`, version).Scan(&existing)
-			if err == nil {
-				if existing != sum {
-					return fmt.Errorf("%w: %s", store.ErrMigrationDrift, version)
-				}
-				continue
-			}
-			if !errors.Is(err, sql.ErrNoRows) {
-				return err
-			}
-			if _, err := tx.ExecContext(ctx, string(body)); err != nil {
-				return fmt.Errorf("apply sqlite migration %s: %w", version, err)
-			}
-			if _, err := tx.ExecContext(ctx,
-				`INSERT INTO schema_migrations (version, sha256, applied_at) VALUES (?, ?, ?)`,
-				version, sum, store.FormatTime(time.Now().UTC()),
-			); err != nil {
-				return err
-			}
+		lastErr = err
+		time.Sleep(time.Duration(25*(attempt+1)) * time.Millisecond)
+	}
+	return lastErr
+}
+
+func (s *Store) migrateOnConn(ctx context.Context, conn *sql.Conn, entries []string) error {
+	tx, err := conn.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(ctx, `
+		CREATE TABLE IF NOT EXISTS schema_migrations (
+			version TEXT PRIMARY KEY,
+			sha256 TEXT NOT NULL,
+			applied_at TEXT NOT NULL
+		)`); err != nil {
+		return err
+	}
+	for _, path := range entries {
+		version := filepath.Base(path)
+		body, err := store.MigrationsFS.ReadFile(path)
+		if err != nil {
+			return err
 		}
-		return nil
-	})
+		sum := store.SHA256Hex(body)
+		var existing string
+		err = tx.QueryRowContext(ctx, `SELECT sha256 FROM schema_migrations WHERE version = ?`, version).Scan(&existing)
+		if err == nil {
+			if existing != sum {
+				return fmt.Errorf("%w: %s", store.ErrMigrationDrift, version)
+			}
+			continue
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, string(body)); err != nil {
+			return fmt.Errorf("apply sqlite migration %s: %w", version, err)
+		}
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO schema_migrations (version, sha256, applied_at) VALUES (?, ?, ?)`,
+			version, sum, store.FormatTime(time.Now().UTC()),
+		); err != nil {
+			return err
+		}
+	}
+	if err := checkForeignKeys(ctx, tx); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// checkForeignKeys fails when PRAGMA foreign_key_check reports any violation.
+func checkForeignKeys(ctx context.Context, tx *sql.Tx) error {
+	rows, err := tx.QueryContext(ctx, `PRAGMA foreign_key_check`)
+	if err != nil {
+		return fmt.Errorf("sqlite foreign_key_check: %w", err)
+	}
+	defer rows.Close()
+	var violations []string
+	for rows.Next() {
+		var table, parent string
+		var rowid sql.NullInt64
+		var fkid int64
+		if err := rows.Scan(&table, &rowid, &parent, &fkid); err != nil {
+			return fmt.Errorf("sqlite foreign_key_check scan: %w", err)
+		}
+		if len(violations) < 10 {
+			violations = append(violations, fmt.Sprintf("%s(rowid=%v)->%s", table, rowid.Int64, parent))
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("sqlite foreign_key_check: %w", err)
+	}
+	if len(violations) > 0 {
+		return fmt.Errorf("sqlite migration left foreign key violations: %s", strings.Join(violations, ", "))
+	}
+	return nil
 }
 
 func (s *Store) UpsertAgentHeartbeat(ctx context.Context, a store.AgentRecord) error {

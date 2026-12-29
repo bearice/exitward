@@ -701,7 +701,7 @@
   // Auto-created inventory hosts (unknown-<ip> / mac-<hex>) can be claimed
   // (renamed / re-roled / annotated) or merged into another host.
   const isObservedHost = id => /^(unknown|mac)-/.test(id || '');
-  const HOST_ROLES = ['unknown', 'workstation', 'server', 'infra', 'iot', 'container', 'vpn_client'];
+  const HOST_ROLES = ['unknown', 'workstation', 'mobile', 'server', 'infra', 'iot', 'container', 'vpn_client'];
   const hostPath = (netId, hostId) => `/api/v1/hosts/${encodeURIComponent(netId)}/${encodeURIComponent(hostId)}`;
   // Fetches the exact current host record; null if the drawer was superseded.
   async function freshHost(netId, hostId, ctrl) {

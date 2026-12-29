@@ -2,7 +2,9 @@ package sqlite
 
 import (
 	"context"
+	"database/sql"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -185,5 +187,281 @@ func TestIncrementalMigrationTo0007(t *testing.T) {
 	}
 	if af, err := st.ListActiveAgentAlertFilters(ctx, "net-1"); err != nil || len(af) != 1 || af[0].SID != 1 {
 		t.Fatalf("agent filter post-upgrade: %+v %v", af, err)
+	}
+}
+
+var preMobileMigrations = []string{
+	"0001_init.sql", "0002_phase2.sql", "0003_storage_opt.sql", "0004_inventory.sql", "0004_signal_domain.sql",
+	"0005_signal_suppressions.sql", "0006_external_decisions.sql", "0007_dynamic_triage.sql", "0008_host_context.sql",
+}
+
+// openV031 opens a fresh SQLite file and applies exactly the v0.3.1 schema (0001..0008).
+func openV031(t *testing.T) (*Store, string) {
+	t.Helper()
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "v031.db")
+	st, err := Open(ctx, config.DatabaseConfig{Driver: "sqlite", DSN: dbPath, SQLiteSyncMode: "FULL", MaxOpenConns: 4})
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	if _, err := st.writer.ExecContext(ctx, `CREATE TABLE schema_migrations (version TEXT PRIMARY KEY, sha256 TEXT NOT NULL, applied_at TEXT NOT NULL)`); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range preMobileMigrations {
+		body, err := store.MigrationsFS.ReadFile("migrations/sqlite/" + name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.writer.ExecContext(ctx, string(body)); err != nil {
+			t.Fatalf("apply %s: %v", name, err)
+		}
+		if _, err := st.writer.ExecContext(ctx, `INSERT INTO schema_migrations (version, sha256, applied_at) VALUES (?, ?, ?)`,
+			name, store.SHA256Hex(body), store.FormatTime(time.Now().UTC())); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return st, dbPath
+}
+
+type hostRow struct {
+	ID, NetworkID, DisplayName, Role, Mode, AgentAutonomy, Notes, CreatedAt, UpdatedAt string
+	Protected, ModeLocked, ContextVersion                                              int64
+	NameSource, ContextJSON, ContextUpdatedBy                                          string
+	ContextUpdatedAt                                                                   sql.NullString
+}
+
+func dumpHosts(t *testing.T, db *sql.DB) map[string]hostRow {
+	t.Helper()
+	rows, err := db.Query(`SELECT id, network_id, display_name, role, mode, protected, agent_autonomy, notes, created_at, updated_at,
+		mode_locked, name_source, context_json, context_version, context_updated_at, context_updated_by FROM hosts`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	out := map[string]hostRow{}
+	for rows.Next() {
+		var h hostRow
+		if err := rows.Scan(&h.ID, &h.NetworkID, &h.DisplayName, &h.Role, &h.Mode, &h.Protected, &h.AgentAutonomy, &h.Notes, &h.CreatedAt, &h.UpdatedAt,
+			&h.ModeLocked, &h.NameSource, &h.ContextJSON, &h.ContextVersion, &h.ContextUpdatedAt, &h.ContextUpdatedBy); err != nil {
+			t.Fatal(err)
+		}
+		out[h.NetworkID+"/"+h.ID] = h
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func dumpStrings(t *testing.T, db *sql.DB, q string) []string {
+	t.Helper()
+	rows, err := db.Query(q)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var s string
+		if err := rows.Scan(&s); err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, s)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func pragmaInt(t *testing.T, db *sql.DB, pragma string) int {
+	t.Helper()
+	var v int
+	if err := db.QueryRow(`PRAGMA ` + pragma).Scan(&v); err != nil {
+		t.Fatalf("PRAGMA %s: %v", pragma, err)
+	}
+	return v
+}
+
+const (
+	bindingsDump = `SELECT id||'|'||network_id||'|'||ip||'|'||host_id||'|'||mac||'|'||source||'|'||valid_from||'|'||COALESCE(valid_to,'-') FROM host_address_bindings ORDER BY id`
+	aliasesDump  = `SELECT network_id||'|'||mac||'|'||host_id||'|'||created_at FROM host_mac_aliases ORDER BY network_id, mac`
+)
+
+func seedV031Inventory(t *testing.T, db *sql.DB) {
+	t.Helper()
+	ts := "2026-12-01T00:00:00Z"
+	stmts := []string{
+		`INSERT INTO hosts (id, network_id, display_name, role, mode, protected, agent_autonomy, notes, created_at, updated_at, mode_locked, name_source, context_json, context_version, context_updated_at, context_updated_by)
+		 VALUES ('srv-1', 'net-a', 'Server One', 'server', 'enforce_whitelist', 1, 'none', 'rack 4', '` + ts + `', '2026-12-02T00:00:00Z', 1, 'config', '{"summary":"db"}', 3, '2026-12-03T00:00:00Z', 'api:alice')`,
+		`INSERT INTO hosts (id, network_id, display_name, role, mode, protected, agent_autonomy, notes, created_at, updated_at, mode_locked, name_source, context_json, context_version, context_updated_at, context_updated_by)
+		 VALUES ('mac-02005e000001', 'net-a', 'pixel-phone', 'unknown', 'observe', 0, 'suggest_only', '', '` + ts + `', '` + ts + `', 0, 'dhcp', '{}', 0, NULL, '')`,
+		`INSERT INTO hosts (id, network_id, display_name, role, mode, protected, agent_autonomy, notes, created_at, updated_at, mode_locked, name_source, context_json, context_version, context_updated_at, context_updated_by)
+		 VALUES ('unknown-192_0_2_9', 'net-b', 'unknown 192.0.2.9', 'iot', 'warn', 0, 'auto_low_risk', 'n', '` + ts + `', '` + ts + `', 0, 'operator', '{"tags":["x"]}', 1, '` + ts + `', 'mcp:bot')`,
+		`INSERT INTO host_address_bindings (id, network_id, ip, host_id, mac, source, valid_from, valid_to) VALUES ('b1', 'net-a', '192.0.2.10', 'srv-1', '', 'static_inventory', '` + ts + `', NULL)`,
+		`INSERT INTO host_address_bindings (id, network_id, ip, host_id, mac, source, valid_from, valid_to) VALUES ('b2', 'net-a', '192.0.2.11', 'mac-02005e000001', '02:00:5e:00:00:01', 'observed', '` + ts + `', '2026-12-05T00:00:00Z')`,
+		`INSERT INTO host_address_bindings (id, network_id, ip, host_id, mac, source, valid_from, valid_to) VALUES ('b3', 'net-b', '192.0.2.9', 'unknown-192_0_2_9', '', 'observed', '` + ts + `', NULL)`,
+		`INSERT INTO host_mac_aliases (network_id, mac, host_id, created_at) VALUES ('net-a', '02:00:5e:00:00:02', 'mac-02005e000001', '` + ts + `')`,
+		`INSERT INTO host_mac_aliases (network_id, mac, host_id, created_at) VALUES ('net-a', '02:00:5e:00:00:03', 'srv-1', '` + ts + `')`,
+	}
+	for _, s := range stmts {
+		if _, err := db.Exec(s); err != nil {
+			t.Fatalf("seed %q: %v", s, err)
+		}
+	}
+}
+
+// TestMigrationV031To0009MobileRole upgrades a populated v0.3.1 (0008) database
+// to 0009_host_role_mobile and proves the hosts rebuild preserves every column,
+// index and child row (no ON DELETE CASCADE fallout) and that FK enforcement is
+// back on when Migrate returns.
+func TestMigrationV031To0009MobileRole(t *testing.T) {
+	ctx := context.Background()
+	st, _ := openV031(t)
+	db := st.writer
+	seedV031Inventory(t, db)
+
+	// v0.3.1 rejects the new role.
+	if _, err := db.Exec(`UPDATE hosts SET role = 'mobile' WHERE id = 'srv-1'`); err == nil {
+		t.Fatal("v0.3.1 schema unexpectedly accepted role mobile")
+	}
+	beforeHosts := dumpHosts(t, db)
+	beforeBindings := dumpStrings(t, db, bindingsDump)
+	beforeAliases := dumpStrings(t, db, aliasesDump)
+	if len(beforeHosts) != 3 || len(beforeBindings) != 3 || len(beforeAliases) != 2 {
+		t.Fatalf("seed counts: hosts=%d bindings=%d aliases=%d", len(beforeHosts), len(beforeBindings), len(beforeAliases))
+	}
+
+	if err := st.Migrate(ctx); err != nil {
+		t.Fatalf("Migrate 0008 -> 0009: %v", err)
+	}
+	var n int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM schema_migrations WHERE version = '0009_host_role_mobile.sql'`).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("0009 not recorded: n=%d err=%v", n, err)
+	}
+
+	afterHosts := dumpHosts(t, db)
+	if len(afterHosts) != len(beforeHosts) {
+		t.Fatalf("hosts: %d before, %d after", len(beforeHosts), len(afterHosts))
+	}
+	for k, b := range beforeHosts {
+		if a, ok := afterHosts[k]; !ok || a != b {
+			t.Fatalf("host %s changed:\nbefore %+v\nafter  %+v", k, b, a)
+		}
+	}
+	if got := dumpStrings(t, db, bindingsDump); strings.Join(got, "\n") != strings.Join(beforeBindings, "\n") {
+		t.Fatalf("host_address_bindings changed:\nbefore %v\nafter  %v", beforeBindings, got)
+	}
+	if got := dumpStrings(t, db, aliasesDump); strings.Join(got, "\n") != strings.Join(beforeAliases, "\n") {
+		t.Fatalf("host_mac_aliases changed:\nbefore %v\nafter  %v", beforeAliases, got)
+	}
+
+	if got := dumpStrings(t, db, `PRAGMA integrity_check`); len(got) != 1 || got[0] != "ok" {
+		t.Fatalf("integrity_check: %v", got)
+	}
+	rows, err := db.Query(`PRAGMA foreign_key_check`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rows.Next() {
+		rows.Close()
+		t.Fatal("foreign_key_check reported violations after 0009")
+	}
+	rows.Close()
+	if fk := pragmaInt(t, db, "foreign_keys"); fk != 1 {
+		t.Fatalf("PRAGMA foreign_keys = %d after Migrate, want 1", fk)
+	}
+
+	// Schema: no leftover hosts_new, index rebuilt, child FKs still point at hosts.
+	if got := dumpStrings(t, db, `SELECT name FROM sqlite_master WHERE name = 'hosts_new'`); len(got) != 0 {
+		t.Fatalf("leftover hosts_new: %v", got)
+	}
+	if got := dumpStrings(t, db, `SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'hosts' AND name = 'idx_hosts_unknown_gc'`); len(got) != 1 {
+		t.Fatal("idx_hosts_unknown_gc missing after rebuild")
+	}
+	for _, child := range []string{"host_address_bindings", "host_mac_aliases"} {
+		got := dumpStrings(t, db, `SELECT "table" || ':' || on_delete FROM pragma_foreign_key_list('`+child+`')`)
+		if len(got) == 0 || got[0] != "hosts:CASCADE" {
+			t.Fatalf("%s foreign keys after 0009: %v", child, got)
+		}
+	}
+
+	// The new role is accepted, unknown roles are still rejected, other CHECKs survive.
+	if _, err := db.Exec(`UPDATE hosts SET role = 'mobile' WHERE id = 'mac-02005e000001'`); err != nil {
+		t.Fatalf("role mobile rejected after 0009: %v", err)
+	}
+	for _, bad := range []string{
+		`UPDATE hosts SET role = 'phone' WHERE id = 'srv-1'`,
+		`UPDATE hosts SET name_source = 'bogus' WHERE id = 'srv-1'`,
+		`UPDATE hosts SET mode_locked = 2 WHERE id = 'srv-1'`,
+		`UPDATE hosts SET context_version = -1 WHERE id = 'srv-1'`,
+		`INSERT INTO host_mac_aliases (network_id, mac, host_id, created_at) VALUES ('net-a', '02:00:5e:00:00:09', 'nope', 'x')`,
+	} {
+		if _, err := db.Exec(bad); err == nil {
+			t.Fatalf("constraint lost after 0009: %s", bad)
+		}
+	}
+	// Cascade behaviour is intact for genuine deletes after the upgrade.
+	if _, err := db.Exec(`DELETE FROM hosts WHERE network_id = 'net-a' AND id = 'mac-02005e000001'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRow(`SELECT COUNT(*) FROM host_address_bindings WHERE host_id = 'mac-02005e000001'`).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("cascade after 0009: bindings left=%d err=%v", n, err)
+	}
+	if err := db.QueryRow(`SELECT COUNT(*) FROM host_mac_aliases WHERE host_id = 'mac-02005e000001'`).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("cascade after 0009: aliases left=%d err=%v", n, err)
+	}
+
+	// Idempotent re-run (no drift) and the store API reads a mobile host.
+	if err := st.Migrate(ctx); err != nil {
+		t.Fatalf("second Migrate: %v", err)
+	}
+	if fk := pragmaInt(t, db, "foreign_keys"); fk != 1 {
+		t.Fatalf("PRAGMA foreign_keys = %d after second Migrate", fk)
+	}
+	if _, err := db.Exec(`UPDATE hosts SET role = 'mobile' WHERE id = 'srv-1'`); err != nil {
+		t.Fatal(err)
+	}
+	h, err := st.GetHost(ctx, "net-a", "srv-1")
+	if err != nil || h.Role != "mobile" || h.NameSource != "config" || !h.Protected {
+		t.Fatalf("GetHost after 0009: %+v err=%v", h, err)
+	}
+}
+
+// TestMigrateForeignKeyViolationRollsBack proves Migrate refuses to commit when
+// PRAGMA foreign_key_check reports a violation, rolls the whole batch back, and
+// still restores foreign_keys = ON on the writer connection.
+func TestMigrateForeignKeyViolationRollsBack(t *testing.T) {
+	ctx := context.Background()
+	st, _ := openV031(t)
+	db := st.writer
+	seedV031Inventory(t, db)
+	// Plant an orphan child row the way a pre-existing corrupt DB would carry one.
+	if _, err := db.Exec(`PRAGMA foreign_keys = OFF`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO host_mac_aliases (network_id, mac, host_id, created_at) VALUES ('net-a', '02:00:5e:00:00:99', 'ghost', 'x')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`PRAGMA foreign_keys = ON`); err != nil {
+		t.Fatal(err)
+	}
+	err := st.Migrate(ctx)
+	if err == nil || !strings.Contains(err.Error(), "foreign key violations") {
+		t.Fatalf("Migrate with orphan child row: want foreign key violation error, got %v", err)
+	}
+	var n int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM schema_migrations WHERE version = '0009_host_role_mobile.sql'`).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("0009 recorded despite rollback: n=%d err=%v", n, err)
+	}
+	if _, err := db.Exec(`UPDATE hosts SET role = 'mobile' WHERE id = 'srv-1'`); err == nil {
+		t.Fatal("rolled-back schema accepted role mobile")
+	}
+	if got := len(dumpHosts(t, db)); got != 3 {
+		t.Fatalf("hosts after rollback: %d", got)
+	}
+	if fk := pragmaInt(t, db, "foreign_keys"); fk != 1 {
+		t.Fatalf("PRAGMA foreign_keys = %d after failed Migrate, want 1", fk)
 	}
 }

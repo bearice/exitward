@@ -130,7 +130,7 @@ func (r Request) Digest() string {
 }
 
 var (
-	validRoles     = map[string]bool{"server": true, "workstation": true, "infra": true, "iot": true, "container": true, "vpn_client": true, "unknown": true}
+	validRoles     = map[string]bool{"server": true, "workstation": true, "mobile": true, "infra": true, "iot": true, "container": true, "vpn_client": true, "unknown": true}
 	validModes     = map[string]bool{"observe": true, "warn": true, "enforce_whitelist": true}
 	validAutonomy  = map[string]bool{"none": true, "suggest_only": true, "auto_low_risk": true}
 	validActions   = map[string]bool{"allow": true, "deny": true, "override_allow": true, "log_only": true}

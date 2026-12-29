@@ -162,7 +162,7 @@ func (s *Server) phase2Tools(p *authz.Principal) []map[string]any {
 				"network_id":   map[string]any{"type": "string"},
 				"host_id":      map[string]any{"type": "string"},
 				"display_name": map[string]any{"type": "string"},
-				"role":         map[string]any{"type": "string", "enum": []string{"server", "workstation", "infra", "iot", "container", "vpn_client", "unknown"}},
+				"role":         map[string]any{"type": "string", "enum": []string{"server", "workstation", "mobile", "infra", "iot", "container", "vpn_client", "unknown"}},
 				"notes":        map[string]any{"type": "string"},
 				"expected_updated_at": map[string]any{"type": "string", "format": "date-time",
 					"description": "optimistic precondition: the host's updated_at as last read; a mismatch fails with a conflict"},

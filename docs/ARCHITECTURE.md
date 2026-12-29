@@ -322,6 +322,15 @@ Persistent, operator-curated **advisory** context for **every** host — `static
 
 ---
 
+### 8.8 Host Role `mobile` (migration `0009_host_role_mobile`)
+
+Host roles are `server`, `workstation`, `mobile`, `infra`, `iot`, `container`, `vpn_client` and `unknown`. `mobile` covers phones, tablets and watches (APNs/FCM push, app HTTPDNS, randomized Wi-Fi MACs, cloud sync) so they no longer have to be filed as `unknown`, `workstation` or `iot`.
+
+- **Semantics:** `mobile` is a non-protected consumer endpoint, treated like `workstation`. It is **not** a critical role: it does not get the `server` / `infra` / `iot` escalation (risk floor, beacon/new-destination escalation, two-step confirmation for role-scoped suppressions and flow exemptions) unless the host is explicitly `protected: true`.
+- **Everywhere a role is accepted:** `static_hosts[].role`, `update_host` (REST `POST .../profile`, MCP enum, console *Inventory* dialog), `signal_suppressions` / `flow_exemptions` / `policy_rules` with `scope_type: role, scope_id: mobile`.
+- **SQLite migration:** SQLite cannot alter a `CHECK` constraint, so `0009` rebuilds `hosts` (`CREATE hosts_new` → `INSERT ... SELECT` → `DROP hosts` → `RENAME`) preserving every column (`mode_locked`, `name_source`, `notes`, `context_*`) and `idx_hosts_unknown_gc`. Because `host_address_bindings` and `host_mac_aliases` reference `hosts ON DELETE CASCADE` and `PRAGMA foreign_keys` is a no-op inside a transaction, `Store.Migrate` pins the single writer connection, sets `foreign_keys = OFF` **before** the migration transaction, requires `PRAGMA foreign_key_check` to return zero rows before commit, and restores `foreign_keys = ON` on that connection afterwards (success or failure; a connection that cannot be restored is discarded). No child row is cascade-deleted.
+- **PostgreSQL migration:** drops every `CHECK` constraint covering exactly `hosts.role` (normally the auto-generated `hosts_role_check`) and adds `hosts_role_check` with the expanded list; no rows are rewritten.
+
 ## 9. Phased Implementation Plan & Release Gates
 
 | Phase | Deliverable Slice | Mandatory Release Gate Before Promotion |
