@@ -52,6 +52,23 @@ func TestConsoleHostContextForm(t *testing.T) {
 	}
 }
 
+// TestConsoleReviewGroupsUI runs the headless group_by Console regression
+// (grouped Review Inbox: query contract, Expand, stale-render abort, Filter,
+// Dismiss group… with cap note, dry-run and 428; Hosts Group by Role).
+func TestConsoleReviewGroupsUI(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not installed; skipping console group_by test")
+	}
+	out, err := exec.Command(node, filepath.Join("web", "review_groups_ui_test.mjs")).CombinedOutput()
+	if err != nil {
+		t.Fatalf("node internal/web/review_groups_ui_test.mjs: %v\n%s", err, out)
+	}
+	if !strings.Contains(string(out), "review groups ui: ok") {
+		t.Fatalf("unexpected group_by UI test output: %s", out)
+	}
+}
+
 // TestConsoleE2E drives every Phase 2 + bulk-dismiss REST/UI contract the
 // console depends on against a live httptest.Server (embedded assets included).
 func TestConsoleE2E(t *testing.T) {
@@ -156,7 +173,8 @@ func runConsoleE2E(t *testing.T, st store.Store) {
 	if code != http.StatusOK || !strings.Contains(hdr.Get("Content-Type"), "javascript") {
 		t.Fatalf("GET /app.js: %d %s", code, hdr.Get("Content-Type"))
 	}
-	for _, needle := range []string{"/api/v1/reviews/bulk-dismiss", "dry_run: true", "Dismiss selected", "Dismiss matching filter", "expected_count"} {
+	for _, needle := range []string{"/api/v1/reviews/bulk-dismiss", "dry_run: true", "Dismiss selected", "Dismiss matching filter", "expected_count",
+		"/api/v1/reviews/groups", "Dismiss group…", "Group by Role", "Domain (eTLD+1)", "Host × SID"} {
 		if !strings.Contains(js, needle) {
 			t.Fatalf("served app.js missing %q", needle)
 		}

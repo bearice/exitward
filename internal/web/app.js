@@ -1287,17 +1287,66 @@
   }
   // END bulkFilterRequest
 
-  async function viewReviews({ signal, params, alive }) {
-    const status = params.status || 'open';
-    const offset = Number(params.offset) || 0;
-    const limit = PAGE_MAX;
-    const data = await api('/api/v1/reviews', {
-      ...netParam(),
-      status: status === 'open' || status === 'all' ? '' : status,
+  // BEGIN reviewGroups (pure helpers; exercised by internal/web/review_groups_ui_test.mjs)
+  const GROUP_BY_OPTIONS = [['', 'None'], ['host', 'Host'], ['role', 'Role'], ['target', 'Target'], ['domain', 'Domain (eTLD+1)'],
+    ['port', 'Proto / Port'], ['trigger_reason', 'Trigger Reason'], ['ids_sid', 'IDS SID'], ['host_port', 'Host × Port'], ['host_sid', 'Host × SID']];
+  const GROUP_SORT_OPTIONS = [['count', 'Count'], ['risk', 'Max Risk'], ['occurrences', 'Occurrences'], ['recent', 'Recent']];
+  const GROUP_PAGE = 50;
+  // Group filter keys (GET /api/v1/reviews/groups filter object -> list query).
+  const DRILL_KEYS = ['network_id', 'host_id', 'role', 'target_type', 'target', 'domain', 'l4_proto', 'dst_port', 'trigger_reason', 'ids_sid'];
+  // Drill-down route params the server-side bulk filter cannot express.
+  const DRILL_ONLY = ['network_id', 'role', 'target', 'domain', 'l4_proto', 'dst_port', 'ids_sid'];
+  // Inventory role sections, in display order.
+  const ROLE_SECTIONS = ['server', 'infra', 'container', 'workstation', 'mobile', 'iot', 'vpn_client', 'unknown'];
+  const present = v => v !== undefined && v !== null && v !== '';
+  // Review list/group filters shared by the flat list, the group list and
+  // every drill-down, from the Reviews route params.
+  function reviewBaseQuery(params, status, net) {
+    return {
+      network_id: params.network_id || net || '',
+      status: status || 'open',
       min_risk: params.min_risk || '',
       trigger_reason: params.reason || '',
       target_type: params.target_type || '',
       host_id: params.host_id || '',
+      role: params.role || '',
+      target: params.target || '',
+      domain: params.domain || '',
+      l4_proto: params.l4_proto || '',
+      dst_port: present(params.dst_port) ? String(params.dst_port) : '',
+      ids_sid: present(params.ids_sid) ? String(params.ids_sid) : '',
+      search: params.q || '',
+    };
+  }
+  // The exact reviews of one group: its structured filter over the base query.
+  function groupDrillQuery(base, filter) {
+    const q = { ...base };
+    for (const k of DRILL_KEYS) if (filter && present(filter[k])) q[k] = String(filter[k]);
+    return q;
+  }
+  // Flat-view route params selecting exactly one group (the Filter action).
+  function groupFilterParams(params, filter) {
+    const p = { ...params };
+    for (const k of ['group_by', 'gsort', 'goffset', 'offset', 'review']) delete p[k];
+    for (const k of DRILL_KEYS) {
+      if (!filter || !present(filter[k])) continue;
+      p[k === 'trigger_reason' ? 'reason' : k] = String(filter[k]);
+    }
+    return p;
+  }
+  // END reviewGroups
+
+  async function viewReviews({ signal, params, alive }) {
+    const status = params.status || 'open';
+    const offset = Number(params.offset) || 0;
+    const limit = PAGE_MAX;
+    if (params.group_by) return viewReviewGroups();
+    const base = reviewBaseQuery(params, status, state.net);
+    const data = await api('/api/v1/reviews', {
+      ...base,
+      // Open is filtered client-side (below); the server also accepts the alias.
+      status: status === 'open' || status === 'all' ? '' : status,
+      search: '', // flat-view text search stays client-side
       limit, offset,
     }, signal);
     const fetched = data.items || [];
@@ -1321,6 +1370,7 @@
       if (!bulkNetwork()) return 'Select a single network first';
       if (search.value.trim()) return 'Clear the text search (it is client-side only) to dismiss by server filter';
       if (params.min_risk) return 'Minimum-risk filter cannot be used for bulk dismiss (use explicit selection)';
+      if (DRILL_ONLY.some(k => present(params[k]))) return 'Drill-down filters (network, role, target, domain, port, SID) are not bulk-filter fields; use explicit selection or Dismiss group…';
       if (status !== 'open' && !OPEN_STATUSES.includes(status)) return 'Switch to Open to dismiss active reviews';
       return '';
     };
@@ -1429,14 +1479,145 @@
     const toolbar = h('div', null,
       h('div', { class: 'toolbar' }, h('div', { class: 'chips' },
         chipFor('open', 'Open'), ALL_STATUSES.map(s => chipFor(s, statusLabel(s))), chipFor('all', 'All'))),
-      h('div', { class: 'toolbar filter-bar' }, search, hostIn, reasonSel, typeSel, riskSel,
-        (params.min_risk || params.reason || params.host_id || params.target_type || params.q) ? h('button', { class: 'btn btn-ghost btn-sm', onclick: () => go('reviews', { status }) }, 'Clear filters') : null,
+      h('div', { class: 'toolbar filter-bar' }, search, hostIn, reasonSel, typeSel, riskSel, ...groupControls(),
+        hasFilters() ? h('button', { class: 'btn btn-ghost btn-sm', onclick: () => go('reviews', { status }) }, 'Clear filters') : null,
         h('span', { class: 'spacer' }), h('span', { class: 'muted small' }, `${rows.length} item${rows.length === 1 ? '' : 's'}`)),
+      drillBar(),
       bulk ? h('div', { class: 'toolbar bulk-bar' }, selBtn, filterBtn, h('span', { class: 'muted small' }, 'Dismiss only — never creates allow/deny rules.')) : null);
 
     redraw();
     if (params.review) setTimeout(() => $('#drawer').hidden && showReview(params.review), 0);
     return h('div', null, toolbar, h('div', { class: 'card' }, tableBox));
+
+    // ---- shared by the flat and grouped views (hoisted; params/status only)
+    function hasFilters() {
+      return ['min_risk', 'reason', 'host_id', 'target_type', 'q', ...DRILL_ONLY].some(k => present(params[k]));
+    }
+    function groupControls() {
+      const groupSel = h('select', { title: 'Group by', id: 'groupBy', onchange: e => go('reviews', { ...params, group_by: e.target.value, goffset: '', offset: '' }) },
+        GROUP_BY_OPTIONS.map(([v, l]) => h('option', { value: v, selected: (params.group_by || '') === v }, v ? 'Group: ' + l : 'Group: None')));
+      const sortSel = params.group_by ? h('select', { title: 'Group sort', id: 'groupSort', onchange: e => go('reviews', { ...params, gsort: e.target.value, goffset: '' }) },
+        GROUP_SORT_OPTIONS.map(([v, l]) => h('option', { value: v, selected: (params.gsort || 'count') === v }, 'Sort: ' + l))) : null;
+      return [groupSel, sortSel];
+    }
+    // Active drill-down filters (from a group's Filter action) as removable chips.
+    function drillBar() {
+      const active = DRILL_ONLY.filter(k => present(params[k]));
+      if (!active.length) return null;
+      return h('div', { class: 'toolbar drill-bar', id: 'drillBar' }, h('span', { class: 'muted small' }, 'Drill-down:'),
+        active.map(k => h('button', { class: 'chip active', title: 'Remove filter', dataset: { drill: k }, onclick: () => go('reviews', { ...params, [k]: '', offset: '', goffset: '' }) },
+          `${k}=${params[k]} ×`)));
+    }
+
+    // ---- grouped Review Inbox (GET /api/v1/reviews/groups)
+    async function viewReviewGroups() {
+      const goffset = Number(params.goffset) || 0;
+      const base = reviewBaseQuery(params, status, state.net);
+      const dim = params.group_by;
+      const dimLabel = (GROUP_BY_OPTIONS.find(([v]) => v === dim) || [dim, dim])[1];
+      const data = await api('/api/v1/reviews/groups', { ...base, group_by: dim, sort: params.gsort || 'count', limit: GROUP_PAGE, offset: goffset }, signal);
+      const groups = data.groups || [];
+      const bulkOK = canBulkDismiss();
+      const activeView = status === 'open' || OPEN_STATUSES.includes(status);
+
+      const gsearch = h('input', { type: 'search', class: 'search', placeholder: 'Search target, host, reason… (Enter)', value: params.q || '', id: 'viewSearch' });
+      gsearch.addEventListener('change', () => go('reviews', { ...params, q: gsearch.value.trim(), goffset: '' }));
+      const hostIn = h('input', { type: 'text', placeholder: 'Host ID', id: 'filterHost', value: params.host_id || '', style: { width: '140px' } });
+      hostIn.addEventListener('change', () => go('reviews', { ...params, host_id: hostIn.value.trim(), goffset: '' }));
+      const reasonSel = h('select', { title: 'Trigger reason', id: 'filterReason', onchange: e => go('reviews', { ...params, reason: e.target.value, goffset: '' }) },
+        h('option', { value: '' }, 'Any reason'), KNOWN_REASONS.map(r => h('option', { value: r, selected: params.reason === r }, r)));
+      const typeSel = h('select', { title: 'Target type', id: 'filterTargetType', onchange: e => go('reviews', { ...params, target_type: e.target.value, goffset: '' }) },
+        [['', 'Any target'], ['domain', 'Domain'], ['raw_ip', 'Raw IP']].map(([v, l]) => h('option', { value: v, selected: (params.target_type || '') === v }, l)));
+      const riskSel = h('select', { title: 'Minimum risk', onchange: e => go('reviews', { ...params, min_risk: e.target.value, goffset: '' }) },
+        [['', 'Any risk'], ['25', 'Risk ≥ 25'], ['45', 'Risk ≥ 45'], ['75', 'Risk ≥ 75']].map(([v, l]) => h('option', { value: v, selected: (params.min_risk || '') === v }, l)));
+      const chip = (val, label) => h('button', { class: 'chip' + (status === val ? ' active' : ''), onclick: () => go('reviews', { ...params, status: val, goffset: '' }) }, label);
+
+      const stat = (v, l) => h('span', { class: 'rg-stat' }, h('b', null, fmtNum(v)), ' ', l);
+      const cards = groups.map(g => {
+        const body = h('div', { class: 'rg-body', hidden: true });
+        let ctrl = null, loaded = false;
+        const expandBtn = h('button', { class: 'btn btn-sm', 'aria-expanded': 'false', dataset: { act: 'expand' } }, 'Expand');
+        // Lazy inline drill-down; aborted with the view (stale-render guard).
+        expandBtn.addEventListener('click', async () => {
+          const open = body.hidden;
+          body.hidden = !open;
+          expandBtn.textContent = open ? 'Collapse' : 'Expand';
+          expandBtn.setAttribute('aria-expanded', String(open));
+          if (!open) { if (ctrl && !loaded) { ctrl.abort(); ctrl = null; } return; }
+          if (loaded || ctrl) return;
+          const c = ctrl = new AbortController();
+          signal.addEventListener('abort', () => c.abort(), { once: true });
+          body.replaceChildren(h('div', { class: 'muted small rg-loading' }, 'Loading reviews…'));
+          try {
+            const d = await api('/api/v1/reviews', { ...groupDrillQuery(base, g.filter), limit: PAGE_MAX, with_total: 1 }, c.signal);
+            if (!alive() || c.signal.aborted || ctrl !== c) return;
+            loaded = true;
+            const items = d.items || [];
+            const total = d.total_count ?? items.length;
+            body.replaceChildren(reviewTable(items, {}),
+              total > items.length ? h('div', { class: 'muted small rg-more' }, `Showing ${items.length} of ${fmtNum(total)} — use Filter to page through all.`) : null);
+          } catch (err) {
+            if (ctrl === c) ctrl = null;
+            if (err.name === 'AbortError' || !alive()) return;
+            handleInlineErr(body)(err);
+          }
+        });
+        const filterBtn = h('button', { class: 'btn btn-sm', dataset: { act: 'filter' }, title: 'Show exactly this group in the flat list',
+          onclick: () => go('reviews', groupFilterParams(params, g.filter)) }, 'Filter');
+        const dismissBtn = bulkOK ? h('button', {
+          class: 'btn btn-sm', dataset: { act: 'dismiss' }, disabled: !activeView,
+          title: activeView ? 'Preview (dry run) then dismiss this group\'s active reviews' : 'Switch to Open to dismiss active reviews',
+          onclick: () => dismissGroup(g),
+        }, 'Dismiss group…') : null;
+        return h('div', { class: 'rg-card', dataset: { key: g.key } },
+          h('div', { class: 'rg-head' },
+            h('div', { class: 'rg-title' }, h('div', { class: 'primary trunc', title: g.label }, g.label), g.subtitle ? h('div', { class: 'secondary trunc', title: g.subtitle }, g.subtitle) : null),
+            h('div', { class: 'rg-stats' }, stat(g.review_count, g.review_count === 1 ? 'review' : 'reviews'), stat(g.total_occurrences, 'hits'),
+              stat(g.host_count, g.host_count === 1 ? 'host' : 'hosts'), riskMeter(g.max_risk), timeEl(g.newest_updated_at)),
+            h('div', { class: 'rg-actions' }, expandBtn, filterBtn, dismissBtn)),
+          (g.sample_targets || []).length ? h('div', { class: 'rg-samples' }, (g.sample_targets || []).map(tag)) : null,
+          body);
+      });
+
+      // Dismiss group…: load the group's active review ids (capped at the
+      // bulk id limit), then the shared dry-run preview + confirmation modal.
+      async function dismissGroup(g) {
+        const net = (g.filter && g.filter.network_id) || base.network_id || bulkNetwork();
+        if (!net) { toast('Select a single network first', true); return null; }
+        let d;
+        try {
+          d = await api('/api/v1/reviews', { ...groupDrillQuery(base, g.filter), network_id: net, limit: BULK_MAX_IDS, with_total: 1 }, signal);
+        } catch (err) {
+          if (err.name === 'AbortError' || !alive()) return null;
+          if (err instanceof AuthError) { logout(err.message); return null; }
+          toast(err.message, true); return null;
+        }
+        if (!alive()) return null;
+        const ids = (d.items || []).filter(r => OPEN_STATUSES.includes(r.status)).map(r => r.id);
+        if (!ids.length) { toast('No active reviews in this group'); return null; }
+        const fetched = (d.items || []).length;
+        const total = Math.max(d.total_count ?? fetched, fetched);
+        const capped = total > fetched;
+        const desc = h('div', null,
+          h('div', null, `${dimLabel} group “${g.label}” in network ${net}: ${fmtNum(ids.length)} of ${fmtNum(total)} matching review(s) loaded for dismissal.`),
+          capped ? h('div', { class: 'warn', id: 'groupCapNote' }, `Capped at the ${BULK_MAX_IDS}-review bulk limit; dismiss the group again to continue with the remaining ${fmtNum(total - fetched)}.`) : null);
+        const res = await runBulk({ network_id: net, review_ids: ids }, desc);
+        if (res && alive()) render({ silent: true });
+        return res;
+      }
+
+      const toolbar = h('div', null,
+        h('div', { class: 'toolbar' }, h('div', { class: 'chips' }, chip('open', 'Open'), ALL_STATUSES.map(s => chip(s, statusLabel(s))), chip('all', 'All'))),
+        h('div', { class: 'toolbar filter-bar' }, gsearch, hostIn, reasonSel, typeSel, riskSel, ...groupControls(),
+          hasFilters() ? h('button', { class: 'btn btn-ghost btn-sm', onclick: () => go('reviews', { status, group_by: dim, gsort: params.gsort || '' }) }, 'Clear filters') : null,
+          h('span', { class: 'spacer' }),
+          h('span', { class: 'muted small', id: 'groupTotals' }, `${fmtNum(data.total_groups)} group${data.total_groups === 1 ? '' : 's'} · ${fmtNum(data.total_reviews)} review${data.total_reviews === 1 ? '' : 's'}`)),
+        drillBar(),
+        data.note ? h('div', { class: 'muted small rg-note' }, data.note) : null);
+      const list = groups.length ? h('div', { class: 'rg-list', id: 'reviewGroups' }, cards) : emptyState('No review items match');
+      return h('div', null, toolbar, h('div', { class: 'card' }, list,
+        pager({ offset: goffset, count: groups.length, limit: GROUP_PAGE, onPage: o => go('reviews', { ...params, goffset: o }) })));
+    }
   }
 
   async function viewHosts({ signal, params }) {
@@ -1449,13 +1630,42 @@
     const search = h('input', { type: 'search', class: 'search', placeholder: 'Search host, name, IP…  ( / )', value: params.q || '', id: 'viewSearch' });
     const roleSel = h('select', null, h('option', { value: '' }, 'All roles'), roles.map(r => h('option', { value: r, selected: params.role === r }, r)));
     const pendingOnly = h('input', { type: 'checkbox', checked: params.pending === '1' });
+    const byRole = h('input', { type: 'checkbox', id: 'hostsGroupRole', checked: params.group === 'role' });
     const redraw = () => {
       const q = search.value.trim().toLowerCase();
       const rows = all.filter(x => (!roleSel.value || x.role === roleSel.value)
         && (!pendingOnly.checked || x.pending_reviews > 0)
         && (!q || [x.id, x.display_name, x.network_id, x.role, x.mode, ...(x.active_ips || [])].join(' ').toLowerCase().includes(q)));
-      tableBox.replaceChildren(dataTable({
-        id: 'hosts', rows, empty: 'No hosts match',
+      if (byRole.checked) { tableBox.replaceChildren(roleSections(rows)); return; }
+      tableBox.replaceChildren(hostTable('hosts', rows));
+    };
+    // Collapsible per-role sections (Group by Role); collapse state survives redraws.
+    const roleSections = rows => {
+      const roleOf = x => x.role || 'unknown';
+      const order = [...ROLE_SECTIONS, ...[...new Set(rows.map(roleOf))].filter(r => !ROLE_SECTIONS.includes(r)).sort()];
+      state.hostRoleCollapsed = state.hostRoleCollapsed || new Set();
+      return h('div', { class: 'role-sections', id: 'hostRoleSections' }, order.map(role => {
+        const rr = rows.filter(x => roleOf(x) === role);
+        const collapsed = !rr.length || state.hostRoleCollapsed.has(role);
+        const body = h('div', { class: 'role-body', hidden: collapsed }, rr.length ? hostTable('hosts-' + role, rr) : null);
+        const head = h('button', {
+          class: 'role-head' + (rr.length ? '' : ' empty'), type: 'button', 'aria-expanded': String(!collapsed), dataset: { role }, disabled: !rr.length,
+          onclick: () => {
+            const open = body.hidden;
+            body.hidden = !open;
+            head.setAttribute('aria-expanded', String(open));
+            caret.textContent = open ? '▾' : '▸';
+            if (open) state.hostRoleCollapsed.delete(role); else state.hostRoleCollapsed.add(role);
+          },
+        });
+        const caret = h('span', { class: 'caret' }, collapsed ? '▸' : '▾');
+        appendChildren(head, [caret, h('span', { class: 'role-name' }, role), h('span', { class: 'count-pill' }, String(rr.length)),
+          rr.some(x => x.pending_reviews > 0) ? badge(`${fmtNum(rr.reduce((a, x) => a + (x.pending_reviews || 0), 0))} pending`, 'b-high') : null]);
+        return h('section', { class: 'role-section', dataset: { role } }, head, body);
+      }));
+    };
+    const hostTable = (id, rows) => dataTable({
+        id, rows, empty: 'No hosts match',
         onRow: x => showHost(x.network_id, x.id, x),
         selected: x => state.params.host === x.network_id + '/' + x.id,
         columns: [
@@ -1467,12 +1677,12 @@
           { key: 'pending', label: 'Pending', num: true, sort: x => x.pending_reviews, render: x => x.pending_reviews ? h('a', { href: buildHash('reviews', { host_id: x.id }), onclick: e => e.stopPropagation() }, badge(String(x.pending_reviews), 'b-high')) : h('span', { class: 'muted' }, '0') },
           { key: 'updated', label: 'Updated', sort: x => x.updated_at, render: x => timeEl(x.updated_at) },
         ],
-      }));
-    };
-    const sync = () => { setParams({ q: search.value.trim(), role: roleSel.value, pending: pendingOnly.checked ? '1' : '' }); redraw(); };
+      });
+    const sync = () => { setParams({ q: search.value.trim(), role: roleSel.value, pending: pendingOnly.checked ? '1' : '', group: byRole.checked ? 'role' : '' }); redraw(); };
     search.addEventListener('input', debounce(sync, 150));
     roleSel.addEventListener('change', sync);
     pendingOnly.addEventListener('change', sync);
+    byRole.addEventListener('change', sync);
     redraw();
 
     if (params.host) {
@@ -1485,7 +1695,7 @@
     const newHost = can('mode_admin') && canWrite()
       ? h('button', { class: 'btn btn-sm btn-primary', onclick: () => newHostDialog(writableNets()) }, 'New host…') : null;
     return h('div', null,
-      h('div', { class: 'toolbar' }, search, roleSel, h('label', { class: 'toggle' }, pendingOnly, 'Pending only'),
+      h('div', { class: 'toolbar' }, search, roleSel, h('label', { class: 'toggle' }, pendingOnly, 'Pending only'), h('label', { class: 'toggle' }, byRole, 'Group by Role'),
         h('span', { class: 'spacer' }), newHost, h('span', { class: 'muted small' }, `${all.length} hosts`)),
       h('div', { class: 'card' }, tableBox));
   }
@@ -2157,7 +2367,9 @@
   // Test hook: a headless harness (internal/web/hostctx_form_test.mjs) may
   // pre-define this object to reach the host context editor; browsers never do.
   if (globalThis.__exitwardConsoleTest && typeof globalThis.__exitwardConsoleTest === 'object') {
-    Object.assign(globalThis.__exitwardConsoleTest, { hostContextModal, hostContextView });
+    Object.assign(globalThis.__exitwardConsoleTest, {
+      hostContextModal, hostContextView, viewReviews, viewHosts, reviewBaseQuery, groupDrillQuery, groupFilterParams, bulkFilterRequest, state,
+    });
   }
 
   // ------------------------------------------------------------------ boot

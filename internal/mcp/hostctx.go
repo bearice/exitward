@@ -185,6 +185,14 @@ type listReviewArgs struct {
 	Status        string `json:"status"`
 	TriggerReason string `json:"trigger_reason"`
 	MinRisk       int    `json:"min_risk"`
+	Role          string `json:"role"`
+	TargetType    string `json:"target_type"`
+	Target        string `json:"target"`
+	Domain        string `json:"domain"`
+	L4Proto       string `json:"l4_proto"`
+	DstPort       *int   `json:"dst_port"`
+	IDSSID        *int   `json:"ids_sid"`
+	Search        string `json:"search"`
 	Limit         int    `json:"limit"`
 	Cursor        string `json:"cursor"`
 	Compact       *bool  `json:"compact"`
@@ -201,7 +209,8 @@ type reviewPageCursor struct {
 }
 
 func filterFingerprint(nets []string, a listReviewArgs, statuses []string, order string) string {
-	b, _ := json.Marshal([]any{nets, a.HostID, statuses, a.TriggerReason, a.MinRisk, order})
+	b, _ := json.Marshal([]any{nets, a.HostID, statuses, a.TriggerReason, a.MinRisk, order,
+		a.Role, a.TargetType, a.Target, a.Domain, a.L4Proto, a.DstPort, a.IDSSID, a.Search})
 	sum := sha256.Sum256(b)
 	return hex.EncodeToString(sum[:8])
 }
@@ -364,8 +373,14 @@ func (s *Server) listReviewItems(ctx context.Context, p *authz.Principal, rawArg
 	limit := store.NormalizeLimit(a.Limit, 50, 200)
 	compact := a.Compact == nil || *a.Compact
 	fp := filterFingerprint(nets, a, statuses, order)
+	a.Role, a.TargetType, a.Domain, a.L4Proto, a.Search = strings.TrimSpace(a.Role), strings.TrimSpace(a.TargetType),
+		strings.TrimSpace(a.Domain), strings.TrimSpace(a.L4Proto), strings.TrimSpace(a.Search)
+	if err := store.ValidateReviewFilters(a.Role, a.TargetType, a.DstPort, a.MinRisk, a.Search, a.IDSSID); err != nil {
+		return nil, invalidArgs("%v", err)
+	}
 	q := store.ReviewQuery{NetworkIDs: nets, HostID: a.HostID, Statuses: statuses, TriggerReason: a.TriggerReason,
-		MinRisk: a.MinRisk, Order: order, Limit: limit}
+		MinRisk: a.MinRisk, Order: order, Limit: limit, Role: a.Role, TargetType: a.TargetType, Target: a.Target,
+		Domain: a.Domain, L4Proto: a.L4Proto, DstPort: a.DstPort, IDSSID: a.IDSSID, Search: a.Search}
 	if a.Cursor != "" {
 		c, err := decodeCursor(a.Cursor)
 		if err != nil {

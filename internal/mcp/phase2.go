@@ -34,7 +34,8 @@ func toolError(err error) *rpcError {
 		errors.Is(err, policy.ErrHostChanged), errors.Is(err, policy.ErrSelectionChanged),
 		errors.Is(err, store.ErrBindingConflict), errors.Is(err, store.ErrHostExists):
 		return &rpcError{Code: -32009, Message: err.Error()}
-	case errors.Is(err, policy.ErrInvalid), errors.Is(err, policy.ErrRenewalCap), errors.Is(err, errInvalidArgs), errors.Is(err, hostctx.ErrInvalid):
+	case errors.Is(err, policy.ErrInvalid), errors.Is(err, policy.ErrRenewalCap), errors.Is(err, errInvalidArgs), errors.Is(err, hostctx.ErrInvalid),
+		errors.Is(err, store.ErrInvalidReviewQuery):
 		return &rpcError{Code: -32602, Message: err.Error()}
 	}
 	return &rpcError{Code: -32000, Message: err.Error()}
