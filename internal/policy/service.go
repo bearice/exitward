@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -54,6 +55,9 @@ type PreviewResult struct {
 	ConfirmationExpires  *time.Time   `json:"confirmation_expires_at,omitempty"`
 	Summary              string       `json:"summary"`
 	Note                 string       `json:"note"`
+	// MovedRules counts active host-scoped rules a merge_host re-scopes onto
+	// the target host (disclosed before the operator confirms).
+	MovedRules int `json:"moved_rules,omitempty"`
 }
 
 // Result is the committed outcome of a mutation (cached for idempotent replay).
@@ -71,6 +75,7 @@ type Result struct {
 	ReviewStatus   string                `json:"review_status,omitempty"`
 	HostID         string                `json:"host_id,omitempty"`
 	Merge          *store.MergeHostStats `json:"merge,omitempty"`
+	MovedRules     int                   `json:"moved_rules,omitempty"`
 	AuditID        string                `json:"audit_id"`
 	Summary        string                `json:"summary"`
 	CommittedAt    time.Time             `json:"committed_at"`
@@ -114,7 +119,15 @@ func Authorize(p *authz.Principal, req Request) error {
 	if !p.CanAccessNetwork(req.NetworkID) {
 		return fmt.Errorf("%w: network %q outside token scope", authz.ErrForbidden, req.NetworkID)
 	}
-	for _, alt := range RequiredCapabilities(req) {
+	if hasAnyCaps(p, RequiredCapabilities(req)) {
+		return nil
+	}
+	return fmt.Errorf("%w: operation %s requires capability %s", authz.ErrForbidden, req.Operation, describeCaps(RequiredCapabilities(req)))
+}
+
+// hasAnyCaps reports whether p holds every capability of at least one alternative.
+func hasAnyCaps(p *authz.Principal, alts [][]authz.Capability) bool {
+	for _, alt := range alts {
 		ok := true
 		for _, c := range alt {
 			if !p.HasCapability(c) {
@@ -123,10 +136,10 @@ func Authorize(p *authz.Principal, req Request) error {
 			}
 		}
 		if ok {
-			return nil
+			return true
 		}
 	}
-	return fmt.Errorf("%w: operation %s requires capability %s", authz.ErrForbidden, req.Operation, describeCaps(RequiredCapabilities(req)))
+	return false
 }
 
 func describeCaps(alts [][]authz.Capability) string {
@@ -152,16 +165,23 @@ type plan struct {
 	hostChange *store.HostRecord
 	profile    *store.HostRecord
 	merge      *HostMergeSpec
-	review     *store.ReviewItemRecord
-	reviewTo   string
-	resultRule string
-	probe      *probeTarget
-	hostScoped string
-	auditAct   string
-	targetRef  string
-	oldValue   any
-	newValue   any
-	summary    string
+	movedRules int
+	// extraCaps lists additional capability requirements (each an any-of set)
+	// derived from the locked state, e.g. the rules a merge re-scopes.
+	extraCaps [][][]authz.Capability
+	// forceProtected always requires two-step confirmation for these hosts
+	// even when the policy diff leaves them unaffected.
+	forceProtected []string
+	review         *store.ReviewItemRecord
+	reviewTo       string
+	resultRule     string
+	probe          *probeTarget
+	hostScoped     string
+	auditAct       string
+	targetRef      string
+	oldValue       any
+	newValue       any
+	summary        string
 }
 
 func (s *Service) loadState(ctx context.Context, tx store.PolicyTx, networkID string, now time.Time) (state, error) {
@@ -335,7 +355,7 @@ func (s *Service) buildPlan(ctx context.Context, tx store.PolicyTx, p *authz.Pri
 		}
 
 	case OpMergeHost:
-		if err := planMergeHost(req, pl); err != nil {
+		if err := s.planMergeHost(ctx, tx, req, pl, now); err != nil {
 			return nil, err
 		}
 
@@ -542,6 +562,12 @@ func (s *Service) previewFromPlan(p *authz.Principal, req Request, pl *plan, sv 
 		return nil, err
 	}
 	imp := computeImpact(pl.before, pl.after, pl.probe, pl.hostScoped, now)
+	for _, id := range pl.forceProtected {
+		if !slices.Contains(imp.protectedHosts, id) {
+			imp.protectedHosts = append(imp.protectedHosts, id)
+		}
+	}
+	sort.Strings(imp.protectedHosts)
 	pr := &PreviewResult{
 		NetworkID:       req.NetworkID,
 		Operation:       req.Operation,
@@ -552,6 +578,7 @@ func (s *Service) previewFromPlan(p *authz.Principal, req Request, pl *plan, sv 
 		ProtectedHosts:  imp.protectedHosts,
 		Summary:         pl.summary,
 		Note:            DesiredOnlyNote,
+		MovedRules:      pl.movedRules,
 	}
 	if pr.AffectedHosts == nil {
 		pr.AffectedHosts = []HostImpact{}
@@ -639,6 +666,11 @@ func (s *Service) Apply(ctx context.Context, p *authz.Principal, req Request) (*
 		if err != nil {
 			return err
 		}
+		for _, alts := range pl.extraCaps {
+			if !hasAnyCaps(p, alts) {
+				return fmt.Errorf("%w: operation %s requires capability %s", authz.ErrForbidden, req.Operation, describeCaps(alts))
+			}
+		}
 		pv, err := s.previewFromPlan(p, req, pl, sv, now)
 		if err != nil {
 			return err
@@ -660,7 +692,7 @@ func (s *Service) Apply(ctx context.Context, p *authz.Principal, req Request) (*
 			}
 		}
 
-		res := &Result{NetworkID: req.NetworkID, Operation: req.Operation, StateVersion: sv, RuleID: pl.resultRule, Summary: pl.summary, CommittedAt: now, Note: DesiredOnlyNote}
+		res := &Result{NetworkID: req.NetworkID, Operation: req.Operation, StateVersion: sv, RuleID: pl.resultRule, Summary: pl.summary, CommittedAt: now, Note: DesiredOnlyNote, MovedRules: pl.movedRules}
 
 		if pl.review != nil {
 			rv := req.Review

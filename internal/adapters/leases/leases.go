@@ -32,8 +32,16 @@ const (
 	FormatKea     = "kea"
 )
 
-// MaxFileBytes bounds how much of a lease file is read per poll.
+// MaxFileBytes bounds the lease file size; larger files are rejected (never
+// silently truncated, which would read as mass lease withdrawal).
 const MaxFileBytes = 32 << 20
+
+// MaxPending bounds the per-IP coalesced event queue. On overflow the
+// remaining changes are deferred and the file is re-parsed on the next poll.
+const MaxPending = 4096
+
+// ErrFileTooLarge reports a lease file above MaxFileBytes.
+var ErrFileTooLarge = fmt.Errorf("lease file exceeds %d bytes", MaxFileBytes)
 
 // StartupBackdate mirrors neigh.StartupBackdate: leases present at agent start
 // already existed, so the first poll's bindings are backdated.
@@ -91,6 +99,7 @@ func ParseDnsmasq(r io.Reader, now time.Time) ([]Lease, error) {
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 0, 64<<10), 1<<20)
 	var out []Lease
+	byIP := map[string]int{} // ip -> index in out
 	for sc.Scan() {
 		f := strings.Fields(sc.Text())
 		if len(f) < 4 || f[0] == "duid" {
@@ -113,7 +122,7 @@ func ParseDnsmasq(r io.Reader, now time.Time) ([]Lease, error) {
 		}
 		var mac string
 		if addr.Is4() {
-			mac, ok = normalizeMAC(f[1])
+			mac, ok = domain.NormalizeUnicastMAC(f[1])
 		} else if len(f) >= 5 {
 			mac, ok = MACFromDUID(f[4])
 		} else {
@@ -123,9 +132,29 @@ func ParseDnsmasq(r io.Reader, now time.Time) ([]Lease, error) {
 			continue
 		}
 		name, _ := protocol.SanitizeHostname(f[3])
-		out = append(out, Lease{IP: addr.String(), MAC: mac, Hostname: name, Expires: expires})
+		l := Lease{IP: addr.String(), MAC: mac, Hostname: name, Expires: expires}
+		// Conflicting rows for one IP: keep the latest expiry (0 = infinite).
+		if i, dup := byIP[l.IP]; dup {
+			if laterExpiry(l.Expires, out[i].Expires) {
+				out[i] = l
+			}
+			continue
+		}
+		byIP[l.IP] = len(out)
+		out = append(out, l)
 	}
 	return out, sc.Err()
+}
+
+// laterExpiry reports whether a expires after b (zero = never expires).
+func laterExpiry(a, b time.Time) bool {
+	switch {
+	case b.IsZero():
+		return false
+	case a.IsZero():
+		return true
+	}
+	return a.After(b)
 }
 
 // ParseKea parses a Kea DHCPv4 memfile CSV lease file. The memfile is an
@@ -177,11 +206,26 @@ func ParseKea(r io.Reader, now time.Time) ([]Lease, error) {
 		if _, seen := byAddr[key]; !seen {
 			order = append(order, key)
 		}
-		state := get("state")
-		lifetime := get("valid_lifetime")
-		exp, expErr := strconv.ParseInt(get("expire"), 10, 64)
-		mac, macOK := normalizeMAC(get("hwaddr"))
-		if (state != "" && state != "0") || lifetime == "0" || expErr != nil || !macOK {
+		// Strict numeric fields: malformed rows are skipped outright and
+		// never release (or create) a lease.
+		state := int64(0)
+		if raw := get("state"); raw != "" {
+			v, err := strconv.ParseInt(raw, 10, 32)
+			if err != nil || v < 0 {
+				continue
+			}
+			state = v
+		}
+		lifetime, err := strconv.ParseUint(get("valid_lifetime"), 10, 32)
+		if err != nil {
+			continue
+		}
+		exp, err := strconv.ParseInt(get("expire"), 10, 64)
+		if err != nil || exp < 0 {
+			continue
+		}
+		mac, macOK := domain.NormalizeUnicastMAC(get("hwaddr"))
+		if state != 0 || lifetime == 0 || !macOK {
 			delete(byAddr, key)
 			continue
 		}
@@ -231,21 +275,7 @@ func MACFromDUID(raw string) (string, bool) {
 	default:
 		return "", false
 	}
-	return normalizeMAC(net.HardwareAddr(ll).String())
-}
-
-// normalizeMAC accepts only 48-bit unicast, non-zero MACs.
-func normalizeMAC(raw string) (string, bool) {
-	hw, err := net.ParseMAC(strings.TrimSpace(raw))
-	if err != nil || len(hw) != 6 || hw[0]&0x01 != 0 {
-		return "", false
-	}
-	for _, x := range hw {
-		if x != 0 {
-			return strings.ToLower(hw.String()), true
-		}
-	}
-	return "", false
+	return domain.NormalizeUnicastMAC(net.HardwareAddr(ll).String())
 }
 
 // ---------------------------------------------------------------- watcher
@@ -269,11 +299,16 @@ type Watcher struct {
 	mu         sync.Mutex
 	stamp      fileStamp
 	polled     bool
-	lastSent   map[string]string // ip -> mac|hostname
-	pending    []protocol.TelemetryEvent
+	reparse    bool      // force a re-parse (pending overflow)
+	nextExpiry time.Time // earliest finite lease expiry seen in the last parse
+	lastSent   map[string]sentLease
+	pending    map[string]protocol.TelemetryEvent // coalesced by IP
+	order      []string                           // FIFO of pending IPs
 	eventsRead int64
 	lastErr    string
 }
+
+type sentLease struct{ mac, hostname string }
 
 func NewWatcher(path, format string, localCIDRs []string, interval time.Duration, sensorInstanceID, capturePoint string) (*Watcher, error) {
 	format = strings.ToLower(strings.TrimSpace(format))
@@ -301,7 +336,8 @@ func NewWatcher(path, format string, localCIDRs []string, interval time.Duration
 	return &Watcher{
 		path: path, format: format, localPrefixes: prefixes, interval: interval,
 		sensorInstanceID: sensorInstanceID, capturePoint: capturePoint,
-		lastSent: map[string]string{},
+		lastSent: map[string]sentLease{},
+		pending:  map[string]protocol.TelemetryEvent{},
 	}, nil
 }
 
@@ -317,20 +353,31 @@ func (w *Watcher) LastError() string {
 	return w.lastErr
 }
 
-// Drain atomically removes and returns up to maxEvents buffered events.
+// Pending returns the number of buffered (per-IP coalesced) events.
+func (w *Watcher) Pending() int {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return len(w.order)
+}
+
+// Drain atomically removes and returns up to maxEvents buffered events in
+// first-queued order (each IP carries only its latest state).
 func (w *Watcher) Drain(maxEvents int) []protocol.TelemetryEvent {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	n := len(w.pending)
+	n := len(w.order)
 	if n == 0 {
 		return nil
 	}
 	if maxEvents > 0 && n > maxEvents {
 		n = maxEvents
 	}
-	out := make([]protocol.TelemetryEvent, n)
-	copy(out, w.pending[:n])
-	w.pending = w.pending[n:]
+	out := make([]protocol.TelemetryEvent, 0, n)
+	for _, ip := range w.order[:n] {
+		out = append(out, w.pending[ip])
+		delete(w.pending, ip)
+	}
+	w.order = append([]string(nil), w.order[n:]...)
 	return out
 }
 
@@ -363,7 +410,10 @@ func (w *Watcher) Poll(now time.Time) (int, error) {
 	}
 	st := fileStamp{mtime: fi.ModTime(), size: fi.Size(), inode: inodeOf(fi)}
 	w.mu.Lock()
-	unchanged := w.polled && st == w.stamp
+	// Re-parse when the file changed, a previous poll overflowed the queue,
+	// or a lease has expired in place (servers need not rewrite the file).
+	unchanged := w.polled && st == w.stamp && !w.reparse &&
+		(w.nextExpiry.IsZero() || now.Before(w.nextExpiry))
 	w.mu.Unlock()
 	if unchanged {
 		return 0, nil
@@ -373,8 +423,11 @@ func (w *Watcher) Poll(now time.Time) (int, error) {
 		w.setErr(err)
 		return 0, err
 	}
-	data, err := io.ReadAll(io.LimitReader(f, MaxFileBytes))
+	data, err := io.ReadAll(io.LimitReader(f, MaxFileBytes+1))
 	_ = f.Close()
+	if err == nil && len(data) > MaxFileBytes {
+		err = ErrFileTooLarge
+	}
 	if err != nil {
 		w.setErr(err)
 		return 0, err
@@ -403,7 +456,9 @@ func (w *Watcher) ingestLocked(leases []Lease, now time.Time, initial bool) int 
 	if initial {
 		obsAt = obsAt.Add(-StartupBackdate)
 	}
-	next := make(map[string]string, len(leases))
+	w.reparse = false
+	w.nextExpiry = time.Time{}
+	next := make(map[string]sentLease, len(leases))
 	added := 0
 	for _, l := range leases {
 		addr, ok := domain.CanonicalIP(l.IP)
@@ -413,32 +468,69 @@ func (w *Watcher) ingestLocked(leases []Lease, now time.Time, initial bool) int 
 		if len(w.localPrefixes) > 0 && !domain.InAnyPrefix(addr, w.localPrefixes) {
 			continue
 		}
-		key := l.MAC + "|" + l.Hostname
+		if !l.Expires.IsZero() && (w.nextExpiry.IsZero() || l.Expires.Before(w.nextExpiry)) {
+			w.nextExpiry = l.Expires
+		}
 		ip := addr.String()
-		next[ip] = key
-		if w.lastSent[ip] == key {
+		cur := sentLease{mac: l.MAC, hostname: l.Hostname}
+		if prev, ok := w.lastSent[ip]; ok && prev == cur {
+			next[ip] = cur
 			continue
 		}
+		if !w.enqueueLocked(ip, protocol.HostBindingObservation{
+			IP: ip, MAC: l.MAC, State: "dhcp_lease", InitialDump: initial, Hostname: l.Hostname,
+		}, obsAt) {
+			// Deferred: keep the previously sent state so it is retried.
+			if prev, ok := w.lastSent[ip]; ok {
+				next[ip] = prev
+			}
+			continue
+		}
+		next[ip] = cur
 		added++
-		w.eventsRead++
-		sum := sha256.Sum256([]byte(fmt.Sprintf("%s|%s|%d", ip, key, obsAt.UnixNano())))
-		w.pending = append(w.pending, protocol.TelemetryEvent{
-			Kind:             protocol.EventKindHostBinding,
-			EventID:          "lease-" + hex.EncodeToString(sum[:8]),
-			SensorInstanceID: w.sensorInstanceID,
-			CapturePoint:     w.capturePoint,
-			ObservedAt:       obsAt,
-			HostBinding: &protocol.HostBindingObservation{
-				IP:          ip,
-				MAC:         l.MAC,
-				State:       "dhcp_lease",
-				InitialDump: initial,
-				Hostname:    l.Hostname,
-			},
-		})
+	}
+	// Leases that disappeared (expired / released) withdraw their binding,
+	// scoped server-side to the lease owner's MAC. Never on the first parse:
+	// there is no previous state to withdraw.
+	if !initial {
+		for ip, prev := range w.lastSent {
+			if _, still := next[ip]; still {
+				continue
+			}
+			if !w.enqueueLocked(ip, protocol.HostBindingObservation{
+				IP: ip, MAC: prev.mac, State: "dhcp_lease_end", Withdrawn: true,
+			}, obsAt) {
+				next[ip] = prev
+				continue
+			}
+			added++
+		}
 	}
 	w.lastSent = next
 	return added
+}
+
+// enqueueLocked coalesces ev into the per-IP pending queue. It returns false
+// (and schedules a re-parse) when a new IP would exceed MaxPending.
+func (w *Watcher) enqueueLocked(ip string, hb protocol.HostBindingObservation, obsAt time.Time) bool {
+	if _, queued := w.pending[ip]; !queued {
+		if len(w.order) >= MaxPending {
+			w.reparse = true
+			return false
+		}
+		w.order = append(w.order, ip)
+	}
+	w.eventsRead++
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%s|%s|%s|%t|%d", ip, hb.MAC, hb.Hostname, hb.Withdrawn, obsAt.UnixNano())))
+	w.pending[ip] = protocol.TelemetryEvent{
+		Kind:             protocol.EventKindHostBinding,
+		EventID:          "lease-" + hex.EncodeToString(sum[:8]),
+		SensorInstanceID: w.sensorInstanceID,
+		CapturePoint:     w.capturePoint,
+		ObservedAt:       obsAt,
+		HostBinding:      &hb,
+	}
+	return true
 }
 
 func (w *Watcher) setErr(err error) {

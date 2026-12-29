@@ -51,6 +51,9 @@ func inventoryConfig() *config.ServerConfig {
 				Capabilities: []string{"read", "triage", "grant_temp", "policy_admin", "mode_admin"}},
 			{ID: "tok-policy", Principal: "policy", Token: "policy-secret", NetworkIDs: []string{invNet}, Capabilities: []string{"read", "policy_admin", "grant_temp"}},
 			{ID: "tok-reader", Principal: "reader", Token: "reader-secret", NetworkIDs: []string{invNet}, Capabilities: []string{"read"}},
+			{ID: "tok-mode", Principal: "mode", Token: "mode-secret", NetworkIDs: []string{invNet}, Capabilities: []string{"read", "mode_admin"}},
+			{ID: "tok-root", Principal: "root", Token: "root-secret", NetworkIDs: []string{invNet},
+				Capabilities: []string{"read", "triage", "grant_temp", "policy_admin", "mode_admin", "override_deny"}},
 		},
 		Policy: config.PolicyConfig{}.WithDefaults(),
 	}

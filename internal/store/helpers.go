@@ -164,3 +164,55 @@ func NormalizeObservedHost(h HostRecord) HostRecord {
 	}
 	return h
 }
+
+// ReviewDigest binds a review decision to its owning host, evidence and
+// trigger reasons. Any change to the owner or evidence changes the digest, so
+// approvals or assessments computed against an older state are rejected.
+func ReviewDigest(hostID, evidenceJSON string, reasons []string) string {
+	return SHA256Hex([]byte(hostID + "\x00" + evidenceJSON + "\x00" + strings.Join(MergeStringSlices(reasons, nil), ",")))
+}
+
+// MergeReviewEvidence folds a merged-away review's evidence into the target's.
+func MergeReviewEvidence(targetJSON, sourceJSON, sourceReviewID, sourceHostID string) string {
+	tgt := map[string]any{}
+	if err := json.Unmarshal([]byte(targetJSON), &tgt); err != nil || tgt == nil {
+		tgt = map[string]any{"original_evidence": targetJSON}
+	}
+	var src any
+	if err := json.Unmarshal([]byte(sourceJSON), &src); err != nil {
+		src = sourceJSON
+	}
+	merged, _ := tgt["merged_evidence"].([]any)
+	merged = append(merged, map[string]any{"review_id": sourceReviewID, "host_id": sourceHostID, "evidence": src})
+	tgt["merged_evidence"] = merged
+	b, _ := json.Marshal(tgt)
+	return string(b)
+}
+
+// RebindReviewEvidence annotates a review moved from sourceHostID.
+func RebindReviewEvidence(evidenceJSON, sourceHostID string) string {
+	ev := map[string]any{}
+	if err := json.Unmarshal([]byte(evidenceJSON), &ev); err != nil || ev == nil {
+		ev = map[string]any{"original_evidence": evidenceJSON}
+	}
+	prev, _ := ev["merged_from_hosts"].([]any)
+	ev["merged_from_hosts"] = append(prev, sourceHostID)
+	b, _ := json.Marshal(ev)
+	return string(b)
+}
+
+// MACFromHostID recovers the MAC of an auto-created mac-<12hex> host.
+func MACFromHostID(id string) (string, bool) {
+	h, ok := strings.CutPrefix(id, "mac-")
+	if !ok || len(h) != 12 {
+		return "", false
+	}
+	if _, err := hex.DecodeString(h); err != nil {
+		return "", false
+	}
+	parts := make([]string, 6)
+	for i := range parts {
+		parts[i] = strings.ToLower(h[2*i : 2*i+2])
+	}
+	return strings.Join(parts, ":"), true
+}

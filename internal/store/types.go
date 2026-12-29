@@ -2,6 +2,7 @@ package store
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 )
@@ -401,6 +402,34 @@ func (r RetentionStats) TotalDeleted() int64 {
 		r.NoncesDeleted + r.OrphanHostsDeleted
 }
 
+// ErrBindingPrecedence is returned (wrapping ErrOverlapBinding) when a binding
+// would close or overlap an open binding owned by a higher-provenance host.
+var ErrBindingPrecedence = fmt.Errorf("%w: address held by a higher-provenance host", ErrOverlapBinding)
+
+// Address-binding provenance ranks. A new binding may close/displace another
+// host's open binding only when its rank is >= the holder's rank.
+const (
+	RankProvisional = 0 // unknown-<ip>
+	RankAutoMAC     = 1 // auto-created mac-* (auto/DHCP-named)
+	RankNamed       = 2 // static host (any source), or a claimed/protected/locked observed host
+	RankStatic      = 3 // static_inventory bindings from the server config
+)
+
+// BindingRank computes the provenance rank of a binding owned by hostID.
+func BindingRank(hostID, source string, protected, modeLocked bool, nameSource string) int {
+	switch {
+	case source == "static_inventory":
+		return RankStatic
+	case !IsObservedHostID(hostID):
+		return RankNamed
+	case protected || modeLocked || nameSource == "operator":
+		return RankNamed
+	case strings.HasPrefix(hostID, "mac-"):
+		return RankAutoMAC
+	}
+	return RankProvisional
+}
+
 // MergeHostStats reports what MergeHost moved from source to target.
 type MergeHostStats struct {
 	BindingsMoved    int64 `json:"bindings_moved"`
@@ -412,6 +441,8 @@ type MergeHostStats struct {
 	DNSMoved         int64 `json:"dns_moved"`
 	SignalsMoved     int64 `json:"signals_moved"`
 	RulesReassigned  int64 `json:"rules_reassigned"`
+	ReviewsRebound   int64 `json:"reviews_rebound"`
+	AliasesRecorded  int64 `json:"mac_aliases_recorded"`
 	SourceHostDelete bool  `json:"source_host_deleted"`
 }
 

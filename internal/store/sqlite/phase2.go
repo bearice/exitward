@@ -423,7 +423,11 @@ func (s *Store) UpdateBeaconStats(ctx context.Context, key store.BaselineKey, fl
 		var id string
 		var last sql.NullString
 		var st store.BeaconStats
-		err := tx.QueryRowContext(ctx, `
+		var err error
+		if key.HostID, err = resolveWriteHost(ctx, tx, key.NetworkID, key.HostID); err != nil {
+			return err
+		}
+		err = tx.QueryRowContext(ctx, `
 			SELECT id, beacon_last_start, beacon_samples, beacon_mean_sec, beacon_m2, beacon_score FROM egress_baselines
 			WHERE network_id = ? AND host_id = ? AND target_type = ? AND target = ? AND l4_proto = ? AND dst_port = ?`,
 			key.NetworkID, key.HostID, key.TargetType, key.Target, key.L4Proto, key.DstPort).

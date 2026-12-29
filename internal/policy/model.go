@@ -42,6 +42,7 @@ var (
 	ErrDenyShadow           = errors.New("temporary grant would shadow an active mandatory deny")
 	ErrProtectedHost        = errors.New("temporary grants are forbidden on protected hosts")
 	ErrProtectedMerge       = errors.New("protected hosts cannot be merged into another host")
+	ErrHostChanged          = errors.New("host was modified since it was read; reload and retry")
 	ErrRenewalCap           = errors.New("temporary grant exceeds the aggregate renewal window")
 	ErrConfirmationRequired = errors.New("change affects protected hosts and requires two-step confirmation")
 	ErrConfirmationInvalid  = errors.New("confirmation token is invalid, expired, or bound to a different principal/operation/state")
@@ -109,6 +110,8 @@ type HostProfileSpec struct {
 	DisplayName *string `json:"display_name,omitempty"`
 	Role        string  `json:"role,omitempty"`
 	Notes       *string `json:"notes,omitempty"`
+	// ExpectedUpdatedAt, when set, must equal the host's current updated_at.
+	ExpectedUpdatedAt *time.Time `json:"expected_updated_at,omitempty"`
 }
 
 type ReviewResolutionSpec struct {

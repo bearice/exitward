@@ -29,6 +29,7 @@ func TestStaticHostInventoryValidation(t *testing.T) {
 	bad := map[string][]StaticHostConfig{
 		"invalid cidr":     {{ID: "a", NetworkID: "n1", CIDRs: []string{"198.51.100.0/33"}}},
 		"invalid mac":      {{ID: "a", NetworkID: "n1", MACs: []string{"not-a-mac"}}},
+		"48-bit unicast":   {{ID: "a", NetworkID: "n1", MAC: "01:00:5e:00:00:01"}},
 		"already mapped":   {{ID: "a", NetworkID: "n1", CIDRs: []string{"198.51.100.0/24"}}, {ID: "b", NetworkID: "n1", CIDRs: []string{"198.51.100.7/24"}}},
 		"already assigned": {{ID: "a", NetworkID: "n1", MAC: "02:00:5e:00:00:01"}, {ID: "b", NetworkID: "n1", MACs: []string{"02:00:5E:00:00:01"}}},
 		"reserved prefix":  {{ID: "mac-02005e000001", NetworkID: "n1"}},

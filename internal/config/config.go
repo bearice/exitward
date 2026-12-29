@@ -5,13 +5,14 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"net"
 	"net/netip"
 	"os"
 	"strconv"
 	"strings"
 
 	"gopkg.in/yaml.v3"
+
+	"github.com/bearice/exitward/internal/domain"
 )
 
 type ServerConfig struct {
@@ -755,11 +756,11 @@ func (c *ServerConfig) validateStaticHosts(knownNets map[string]struct{}) error 
 		}
 		seenIDs[k] = struct{}{}
 		for _, raw := range sh.AllMACs() {
-			hw, err := net.ParseMAC(strings.TrimSpace(raw))
-			if err != nil {
-				return fmt.Errorf("static_hosts[%d] (%s) invalid mac %q: %v", i, id, raw, err)
+			norm, ok := domain.NormalizeUnicastMAC(raw)
+			if !ok {
+				return fmt.Errorf("static_hosts[%d] (%s) invalid mac %q: want a 48-bit unicast, non-zero MAC", i, id, raw)
 			}
-			mk := netKey{sh.NetworkID, strings.ToLower(hw.String())}
+			mk := netKey{sh.NetworkID, norm}
 			if owner, dup := macOwner[mk]; dup && owner != id {
 				return fmt.Errorf("static_hosts[%d] (%s) mac %s already assigned to %q", i, id, mk.key, owner)
 			}

@@ -34,6 +34,16 @@ type Store interface {
 	// only for hosts whose name is still auto/dhcp-owned and whose posture is
 	// not operator-locked (mode_locked = 0). Returns true when a row changed.
 	SetObservedHostName(ctx context.Context, networkID, hostID, name string, at time.Time) (bool, error)
+	// LookupMACAlias returns the host a merged mac-* host's MAC now belongs to (ErrNotFound if none).
+	LookupMACAlias(ctx context.Context, networkID, mac string) (string, error)
+	// CurrentHost returns hostID's record, following host_merges tombstones
+	// when the host was merged away (ErrNotFound when neither exists).
+	CurrentHost(ctx context.Context, networkID, hostID string) (*HostRecord, error)
+	// GetHostSummary returns one host with active IPs and counters.
+	GetHostSummary(ctx context.Context, networkID, hostID string) (*HostSummary, error)
+	// CloseHostAddress ends hostID's open binding for ip at `at` (lease
+	// expiry/release). Returns true when a binding was closed.
+	CloseHostAddress(ctx context.Context, networkID, ip, hostID string, at time.Time) (bool, error)
 
 	// WithBatchTx groups an ingest batch into a single atomic write transaction on
 	// engines where per-event commits cause excessive fsync amplification (e.g. SQLite).

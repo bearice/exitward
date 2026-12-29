@@ -153,7 +153,10 @@ func main() {
 		lastFlush := time.Now()
 		lastReadErr := ""
 
-		const neighEventApproxBytes int64 = 256
+		// bindingEventMaxBytes upper-bounds one serialized host_binding event
+		// (incl. a 253-byte hostname) and only sizes Drain requests; staged
+		// bytes are always charged from the actual serialized size.
+		const bindingEventMaxBytes int64 = 768
 		// Keep staged batch bytes comfortably within spool.max_bytes so normal
 		// collection never exceeds a tight spool budget.
 		collectMaxBytes := cfg.Spool.MaxBatchBytes
@@ -191,9 +194,7 @@ func main() {
 			}
 			if len(remaining) > 0 {
 				staged = remaining
-				if len(staged) > 0 {
-					stagedBytes = int64(len(staged)) * neighEventApproxBytes
-				}
+				stagedBytes = serializedEventBytes(staged)
 				flushPending = true
 				return
 			}
@@ -227,7 +228,7 @@ func main() {
 						if remEvents <= 0 || remBytes <= 0 {
 							break
 						}
-						maxByBytes := int(remBytes / neighEventApproxBytes)
+						maxByBytes := int(remBytes / bindingEventMaxBytes)
 						if maxByBytes <= 0 {
 							maxByBytes = 1
 						}
@@ -236,7 +237,7 @@ func main() {
 						}
 						if evs := src.Drain(remEvents); len(evs) > 0 {
 							staged = append(staged, evs...)
-							stagedBytes += int64(len(evs)) * neighEventApproxBytes
+							stagedBytes += serializedEventBytes(evs)
 						}
 					}
 					if follower != nil {
@@ -514,4 +515,18 @@ func sendBatch(ctx context.Context, client *http.Client, endpoint, token string,
 		return fmt.Errorf("incomplete ack: accepted=%v seq=%d(want %d) dropped=%d", ack.Accepted, ack.BatchSeq, batch.BatchSeq, ack.Dropped)
 	}
 	return nil
+}
+
+// serializedEventBytes is the JSON wire size of evs, used for the staged
+// batch byte budget.
+func serializedEventBytes(evs []protocol.TelemetryEvent) int64 {
+	var n int64
+	for i := range evs {
+		b, err := json.Marshal(&evs[i])
+		if err != nil {
+			continue
+		}
+		n += int64(len(b)) + 1
+	}
+	return n
 }

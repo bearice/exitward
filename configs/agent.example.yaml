@@ -33,8 +33,11 @@ neighbors:
 
 # Optional DHCP lease-file adapter (pure Go, stat-polled). Emits IP -> MAC
 # bindings with the client hostname so unconfigured devices aggregate into one
-# mac-* host named after their DHCP hostname. Expired leases are skipped and
-# unchanged (ip, mac, hostname) tuples are deduplicated.
+# mac-* host named after their DHCP hostname. Expired leases are skipped,
+# unchanged (ip, mac, hostname) tuples are deduplicated, and expired/released
+# leases withdraw their binding.
+# UPGRADE THE SERVER FIRST: enable this only after the server understands
+# lease hostnames / withdrawals (keep enabled: false until then).
 leases:
   enabled: false
   format: "auto"            # "auto" | "dnsmasq" | "kea" (Kea DHCPv4 memfile CSV)

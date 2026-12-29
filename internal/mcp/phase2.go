@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/bearice/exitward/internal/authz"
 	"github.com/bearice/exitward/internal/policy"
@@ -22,7 +23,8 @@ func toolError(err error) *rpcError {
 	case errors.Is(err, authz.ErrForbidden), errors.Is(err, authz.ErrUnauthenticated), errors.Is(err, policy.ErrProtectedHost), errors.Is(err, policy.ErrProtectedMerge):
 		return &rpcError{Code: -32003, Message: err.Error()}
 	case errors.Is(err, store.ErrIdempotencyConflict), errors.Is(err, store.ErrStaleReview), errors.Is(err, store.ErrStateConflict),
-		errors.Is(err, policy.ErrConfirmationInvalid), errors.Is(err, store.ErrNonceReused), errors.Is(err, policy.ErrDenyShadow):
+		errors.Is(err, policy.ErrConfirmationInvalid), errors.Is(err, store.ErrNonceReused), errors.Is(err, policy.ErrDenyShadow),
+		errors.Is(err, policy.ErrHostChanged):
 		return &rpcError{Code: -32009, Message: err.Error()}
 	case errors.Is(err, policy.ErrInvalid), errors.Is(err, policy.ErrRenewalCap):
 		return &rpcError{Code: -32602, Message: err.Error()}
@@ -156,6 +158,8 @@ func (s *Server) phase2Tools(p *authz.Principal) []map[string]any {
 				"display_name": map[string]any{"type": "string"},
 				"role":         map[string]any{"type": "string", "enum": []string{"server", "workstation", "infra", "iot", "container", "vpn_client", "unknown"}},
 				"notes":        map[string]any{"type": "string"},
+				"expected_updated_at": map[string]any{"type": "string", "format": "date-time",
+					"description": "optimistic precondition: the host's updated_at as last read; a mismatch fails with a conflict"},
 			}), []string{"network_id", "host_id"}))
 	}
 	return tools
@@ -365,13 +369,15 @@ func (s *Server) executePhase2Tool(ctx context.Context, p *authz.Principal, name
 			DisplayName *string `json:"display_name"`
 			Role        string  `json:"role"`
 			Notes       *string `json:"notes"`
+			// ExpectedUpdatedAt is an optional optimistic precondition.
+			ExpectedUpdatedAt *time.Time `json:"expected_updated_at"`
 			writeArgs
 		}
 		if err := strictUnmarshal(raw, &a); err != nil {
 			return nil, true, err
 		}
 		req := policy.Request{Operation: policy.OpUpdateHost, NetworkID: a.NetworkID, Profile: &policy.HostProfileSpec{
-			HostID: a.HostID, DisplayName: a.DisplayName, Role: a.Role, Notes: a.Notes,
+			HostID: a.HostID, DisplayName: a.DisplayName, Role: a.Role, Notes: a.Notes, ExpectedUpdatedAt: a.ExpectedUpdatedAt,
 		}}
 		a.writeArgs.apply(&req)
 		res, err := s.policy.Apply(ctx, p, req)

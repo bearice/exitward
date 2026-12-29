@@ -82,6 +82,10 @@ type HostBindingObservation struct {
 	// Hostname is an optional client-supplied name (e.g. from a DHCP lease).
 	// Servers must pass it through SanitizeHostname before use.
 	Hostname string `json:"hostname,omitempty"`
+	// Withdrawn marks the end of the binding (e.g. an expired or released
+	// DHCP lease): the server closes the owner's open binding for IP instead
+	// of opening one. Withdrawals never create hosts.
+	Withdrawn bool `json:"withdrawn,omitempty"`
 }
 
 // MaxHostnameLen bounds DHCP/lease-derived hostnames.

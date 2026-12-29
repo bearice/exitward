@@ -22,6 +22,7 @@ import (
 type Store struct {
 	writer *sql.DB
 	reader *sql.DB
+	gc     store.GCCursor
 }
 
 func Open(ctx context.Context, cfg config.DatabaseConfig) (*Store, error) {
@@ -435,78 +436,130 @@ func (s *Store) BindHostAddress(ctx context.Context, b store.AddressBinding) err
 	if b.Source == "" {
 		b.Source = "observed"
 	}
+	if b.ValidTo != nil && !b.ValidTo.After(b.ValidFrom) {
+		return store.ErrOverlapBinding
+	}
+	return s.withWriteTx(ctx, func(tx *sql.Tx) error {
+		// A savepoint makes the whole binding atomic even inside an outer ingest
+		// batch transaction that swallows ErrOverlapBinding: a rejected binding
+		// never leaves provisional history deleted or intervals truncated.
+		if _, err := tx.ExecContext(ctx, `SAVEPOINT bind_addr`); err != nil {
+			return err
+		}
+		if err := bindAddressTx(ctx, tx, b); err != nil {
+			_, _ = tx.ExecContext(ctx, `ROLLBACK TO SAVEPOINT bind_addr`)
+			_, _ = tx.ExecContext(ctx, `RELEASE SAVEPOINT bind_addr`)
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `RELEASE SAVEPOINT bind_addr`)
+		return err
+	})
+}
+
+func bindAddressTx(ctx context.Context, tx *sql.Tx, b store.AddressBinding) error {
+	hostID, err := resolveWriteHost(ctx, tx, b.NetworkID, b.HostID)
+	if err != nil {
+		return err
+	}
+	b.HostID = hostID
 	newFrom := store.FormatTime(b.ValidFrom)
 	var newTo any
 	if b.ValidTo != nil {
-		if !b.ValidTo.After(b.ValidFrom) {
-			return store.ErrOverlapBinding
-		}
 		newTo = store.FormatTime(*b.ValidTo)
 	}
 
-	return s.withWriteTx(ctx, func(tx *sql.Tx) error {
-		var sameID string
-		err := tx.QueryRowContext(ctx, `
-			SELECT id FROM host_address_bindings
-			WHERE network_id = ? AND ip = ? AND host_id = ? AND valid_to IS NULL`,
-			b.NetworkID, b.IP, b.HostID).Scan(&sameID)
-		if err == nil && b.ValidTo == nil {
-			return nil
-		}
+	var sameID string
+	err = tx.QueryRowContext(ctx, `
+		SELECT id FROM host_address_bindings
+		WHERE network_id = ? AND ip = ? AND host_id = ? AND valid_to IS NULL`,
+		b.NetworkID, b.IP, b.HostID).Scan(&sameID)
+	if err == nil && b.ValidTo == nil {
+		return nil
+	}
 
-		if b.SupersedeProvisional && b.ValidTo == nil {
-			// Provisional unknown-* bindings that start at/after the new binding
-			// were only ever a guess for an interval the new binding fully
-			// covers: drop them. Closed ones straddling newFrom are truncated.
-			if _, err := tx.ExecContext(ctx, `
-				DELETE FROM host_address_bindings
-				WHERE network_id = ? AND ip = ? AND host_id <> ? AND host_id LIKE 'unknown-%' AND valid_from >= ?`,
-				b.NetworkID, b.IP, b.HostID, newFrom); err != nil {
-				return err
-			}
-			if _, err := tx.ExecContext(ctx, `
-				UPDATE host_address_bindings SET valid_to = ?
-				WHERE network_id = ? AND ip = ? AND host_id <> ? AND host_id LIKE 'unknown-%'
-				  AND valid_from < ? AND valid_to IS NOT NULL AND valid_to > ?`,
-				newFrom, b.NetworkID, b.IP, b.HostID, newFrom, newFrom); err != nil {
-				return err
-			}
+	// Provenance preflight (before any mutation): never displace or overlap an
+	// open binding owned by a higher-provenance host.
+	inRank, err := sqliteHostRank(ctx, tx, b.NetworkID, b.HostID, b.Source)
+	if err != nil {
+		return err
+	}
+	rows, err := tx.QueryContext(ctx, `
+		SELECT x.host_id, x.source, COALESCE(h.protected, 0), COALESCE(h.mode_locked, 0), COALESCE(h.name_source, 'config')
+		FROM host_address_bindings x
+		LEFT JOIN hosts h ON h.network_id = x.network_id AND h.id = x.host_id
+		WHERE x.network_id = ? AND x.ip = ? AND x.host_id <> ? AND x.valid_to IS NULL`,
+		b.NetworkID, b.IP, b.HostID)
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		var hid, src, ns string
+		var prot, locked int
+		if err := rows.Scan(&hid, &src, &prot, &locked, &ns); err != nil {
+			rows.Close()
+			return err
+		}
+		if store.BindingRank(hid, src, prot == 1, locked == 1, ns) > inRank {
+			rows.Close()
+			return store.ErrBindingPrecedence
+		}
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+
+	if b.SupersedeProvisional && b.ValidTo == nil {
+		// Provisional unknown-* bindings that start at/after the new binding
+		// were only ever a guess for an interval the new binding fully
+		// covers: drop them. Closed ones straddling newFrom are truncated.
+		if _, err := tx.ExecContext(ctx, `
+			DELETE FROM host_address_bindings
+			WHERE network_id = ? AND ip = ? AND host_id <> ? AND host_id LIKE 'unknown-%' AND valid_from >= ?`,
+			b.NetworkID, b.IP, b.HostID, newFrom); err != nil {
+			return err
 		}
 		if _, err := tx.ExecContext(ctx, `
-			UPDATE host_address_bindings
-			SET valid_to = ?
-			WHERE network_id = ? AND ip = ? AND valid_to IS NULL AND valid_from < ?`,
-			newFrom, b.NetworkID, b.IP, newFrom); err != nil {
+			UPDATE host_address_bindings SET valid_to = ?
+			WHERE network_id = ? AND ip = ? AND host_id <> ? AND host_id LIKE 'unknown-%'
+			  AND valid_from < ? AND valid_to IS NOT NULL AND valid_to > ?`,
+			newFrom, b.NetworkID, b.IP, b.HostID, newFrom, newFrom); err != nil {
 			return err
 		}
-
-		var overlapCnt int
-		if b.ValidTo == nil {
-			err = tx.QueryRowContext(ctx, `
-				SELECT COUNT(*) FROM host_address_bindings
-				WHERE network_id = ? AND ip = ?
-				  AND (valid_to IS NULL OR valid_to > ?)`,
-				b.NetworkID, b.IP, newFrom).Scan(&overlapCnt)
-		} else {
-			err = tx.QueryRowContext(ctx, `
-				SELECT COUNT(*) FROM host_address_bindings
-				WHERE network_id = ? AND ip = ?
-				  AND valid_from < ? AND (valid_to IS NULL OR valid_to > ?)`,
-				b.NetworkID, b.IP, newTo, newFrom).Scan(&overlapCnt)
-		}
-		if err != nil {
-			return err
-		}
-		if overlapCnt > 0 {
-			return store.ErrOverlapBinding
-		}
-
-		_, err = tx.ExecContext(ctx, `
-			INSERT INTO host_address_bindings (id, network_id, ip, host_id, mac, source, valid_from, valid_to)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-			b.ID, b.NetworkID, b.IP, b.HostID, b.MAC, b.Source, newFrom, newTo)
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE host_address_bindings
+		SET valid_to = ?
+		WHERE network_id = ? AND ip = ? AND valid_to IS NULL AND valid_from < ?`,
+		newFrom, b.NetworkID, b.IP, newFrom); err != nil {
 		return err
-	})
+	}
+
+	var overlapCnt int
+	if b.ValidTo == nil {
+		err = tx.QueryRowContext(ctx, `
+			SELECT COUNT(*) FROM host_address_bindings
+			WHERE network_id = ? AND ip = ?
+			  AND (valid_to IS NULL OR valid_to > ?)`,
+			b.NetworkID, b.IP, newFrom).Scan(&overlapCnt)
+	} else {
+		err = tx.QueryRowContext(ctx, `
+			SELECT COUNT(*) FROM host_address_bindings
+			WHERE network_id = ? AND ip = ?
+			  AND valid_from < ? AND (valid_to IS NULL OR valid_to > ?)`,
+			b.NetworkID, b.IP, newTo, newFrom).Scan(&overlapCnt)
+	}
+	if err != nil {
+		return err
+	}
+	if overlapCnt > 0 {
+		return store.ErrOverlapBinding
+	}
+
+	_, err = tx.ExecContext(ctx, `
+		INSERT INTO host_address_bindings (id, network_id, ip, host_id, mac, source, valid_from, valid_to)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		b.ID, b.NetworkID, b.IP, b.HostID, b.MAC, b.Source, newFrom, newTo)
+	return err
 }
 
 func (s *Store) ResolveHostAt(ctx context.Context, networkID, ip string, at time.Time) (*store.HostRecord, error) {
@@ -604,7 +657,11 @@ func (s *Store) InsertDNSObservation(ctx context.Context, obs store.DNSObservati
 		obs.CNAMEJSON = "[]"
 	}
 	return s.withWriteTx(ctx, func(tx *sql.Tx) error {
-		_, err := tx.ExecContext(ctx, `
+		var err error
+		if obs.HostID, err = resolveWriteHost(ctx, tx, obs.NetworkID, obs.HostID); err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, `
 			INSERT INTO dns_observations (id, agent_id, network_id, host_id, client_ip, resolver_ip, sensor_source, qname, rrtype, rcode, resolved_ip, cname_chain_json, dns_ttl_sec, observed_at, expires_at)
 			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			obs.ID, obs.AgentID, obs.NetworkID, obs.HostID, obs.ClientIP, obs.ResolverIP, obs.SensorSource,
@@ -659,7 +716,11 @@ func (s *Store) UpsertFlowSummary(ctx context.Context, f store.FlowSummaryRecord
 	err := s.withWriteTx(ctx, func(tx *sql.Tx) error {
 		var prevOut, prevIn int64
 		var prevSNI, prevHost, prevMatched string
-		err := tx.QueryRowContext(ctx, `
+		var err error
+		if f.HostID, err = resolveWriteHost(ctx, tx, f.NetworkID, f.HostID); err != nil {
+			return err
+		}
+		err = tx.QueryRowContext(ctx, `
 			SELECT bytes_out, bytes_in, sni, http_host, matched_domain
 			FROM flow_summaries
 			WHERE network_id = ? AND agent_id = ? AND sensor_instance_id = ? AND sensor_run_id = ? AND sensor_flow_id = ?`,
@@ -778,6 +839,10 @@ func (s *Store) InsertExternalSignal(ctx context.Context, sig store.ExternalSign
 	}
 	var inserted bool
 	err := s.withWriteTx(ctx, func(tx *sql.Tx) error {
+		var err error
+		if sig.HostID, err = resolveWriteHost(ctx, tx, sig.NetworkID, sig.HostID); err != nil {
+			return err
+		}
 		res, err := tx.ExecContext(ctx, `
 			INSERT INTO external_signals (id, agent_id, sensor_instance_id, sensor_run_id, source_event_id, network_id, host_id, source, signal_type, sensor_flow_id, indicator, severity, signature_or_scenario, raw_summary_json, observed_at)
 			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -841,7 +906,11 @@ func (s *Store) UpsertBaseline(ctx context.Context, b store.BaselineRecord) (boo
 	var isNew bool
 	err := s.withWriteTx(ctx, func(tx *sql.Tx) error {
 		var existingID, existingSources string
-		err := tx.QueryRowContext(ctx, `
+		var err error
+		if b.HostID, err = resolveWriteHost(ctx, tx, b.NetworkID, b.HostID); err != nil {
+			return err
+		}
+		err = tx.QueryRowContext(ctx, `
 			SELECT id, signal_sources FROM egress_baselines
 			WHERE network_id = ? AND host_id = ? AND target_type = ? AND target = ? AND l4_proto = ? AND dst_port = ?`,
 			b.NetworkID, b.HostID, b.TargetType, b.Target, b.L4Proto, b.DstPort).Scan(&existingID, &existingSources)
@@ -962,7 +1031,11 @@ func (s *Store) UpsertActiveReview(ctx context.Context, r store.ReviewItemRecord
 		var existingID, existingReasons string
 		var existingRisk int
 		var existingVer, existingOcc int64
-		err := tx.QueryRowContext(ctx, `
+		var err error
+		if r.HostID, err = resolveWriteHost(ctx, tx, r.NetworkID, r.HostID); err != nil {
+			return err
+		}
+		err = tx.QueryRowContext(ctx, `
 			SELECT id, trigger_reasons_json, risk_score, version, occurrence_count
 			FROM review_items
 			WHERE network_id = ? AND host_id = ? AND target_type = ? AND target = ? AND l4_proto = ? AND dst_port = ?
@@ -1590,15 +1663,8 @@ func (s *Store) PruneRetention(ctx context.Context, cfg config.RetentionConfig, 
 	// active address binding and are referenced by no baseline, flow, review,
 	// signal, DNS observation, or host-scoped policy rule (history included).
 	// Closed bindings are removed by ON DELETE CASCADE.
-	orphanCutoff := store.FormatTime(nowUTC.AddDate(0, 0, -max(flowDays, 7)))
-	if stats.OrphanHostsDeleted, err = delChunked("hosts", `id LIKE 'unknown-%' AND updated_at < ?
-		AND NOT EXISTS (SELECT 1 FROM host_address_bindings b WHERE b.network_id = hosts.network_id AND b.host_id = hosts.id AND b.valid_to IS NULL)
-		AND NOT EXISTS (SELECT 1 FROM egress_baselines x WHERE x.network_id = hosts.network_id AND x.host_id = hosts.id)
-		AND NOT EXISTS (SELECT 1 FROM flow_summaries x WHERE x.network_id = hosts.network_id AND x.host_id = hosts.id)
-		AND NOT EXISTS (SELECT 1 FROM review_items x WHERE x.network_id = hosts.network_id AND x.host_id = hosts.id)
-		AND NOT EXISTS (SELECT 1 FROM external_signals x WHERE x.network_id = hosts.network_id AND x.host_id = hosts.id)
-		AND NOT EXISTS (SELECT 1 FROM dns_observations x WHERE x.network_id = hosts.network_id AND x.host_id = hosts.id)
-		AND NOT EXISTS (SELECT 1 FROM policy_rules x WHERE x.network_id = hosts.network_id AND x.scope_type = 'host' AND x.scope_id = hosts.id)`, orphanCutoff); err != nil {
+	orphanCutoff := nowUTC.AddDate(0, 0, -max(flowDays, 7))
+	if stats.OrphanHostsDeleted, err = s.pruneOrphanHosts(ctx, orphanCutoff); err != nil {
 		return stats, err
 	}
 

@@ -293,7 +293,7 @@
       return res;
     } catch (err) {
       if (err instanceof AuthError) { logout(err.message); return null; }
-      const hint = err.code === 'stale_review' || err.code === 'state_conflict' ? ' — reload and retry' : '';
+      const hint = err.code === 'stale_review' || err.code === 'state_conflict' || err.code === 'stale_host' ? ' — reload and retry' : '';
       toast(err.message + hint, true);
       return null;
     }
@@ -665,33 +665,90 @@
   // (renamed / re-roled / annotated) or merged into another host.
   const isObservedHost = id => /^(unknown|mac)-/.test(id || '');
   const HOST_ROLES = ['unknown', 'workstation', 'server', 'infra', 'iot', 'container', 'vpn_client'];
-  function hostInventoryControl(netId, host) {
+  const hostPath = (netId, hostId) => `/api/v1/hosts/${encodeURIComponent(netId)}/${encodeURIComponent(hostId)}`;
+  // Fetches the exact current host record; null if the drawer was superseded.
+  async function freshHost(netId, hostId, ctrl) {
+    try {
+      const data = await api(hostPath(netId, hostId), null, ctrl.signal);
+      return ctrl.signal.aborted ? null : data.host;
+    } catch (err) {
+      if (err.name === 'AbortError') return null;
+      if (err instanceof AuthError) { logout(err.message); return null; }
+      toast(err.message, true);
+      return null;
+    }
+  }
+  // Merge disclosure: shows what moves (incl. host-scoped rules) before apply.
+  function confirmMerge(pv, source, target) {
+    return new Promise(resolve => {
+      const done = v => { closeModal(); resolve(v); };
+      state.modalDone = done;
+      const moved = pv.moved_rules || 0;
+      openModal(
+        h('h3', null, `Merge ${source} into ${target}?`),
+        moved ? h('div', { class: 'warn' }, `${moved} active host-scoped rule(s) will move onto ${target}.`) : h('div', { class: 'muted' }, 'No host-scoped rules move.'),
+        (pv.protected_hosts || []).length ? h('div', { class: 'warn' }, `Protected target: ${(pv.protected_hosts || []).join(', ')} — a second confirmation follows.`) : null,
+        h('div', null, pv.summary || ''),
+        section('Affected hosts', impactList(pv)),
+        h('div', { class: 'muted small' }, 'Moves address bindings, baselines, reviews, flows, DNS and signals to the target, then deletes this host. Audited; cannot be undone.'),
+        h('div', { class: 'actions' }, h('button', { class: 'btn', onclick: () => done(false) }, 'Cancel'),
+          h('button', { class: 'btn btn-primary', onclick: () => done(true) }, 'Merge')));
+    });
+  }
+  function hostInventoryControl(netId, host, ctrl) {
     if (!can('mode_admin') || !canWrite() || !isObservedHost(host.id)) return null;
-    const base = `/api/v1/hosts/${encodeURIComponent(netId)}/${encodeURIComponent(host.id)}`;
+    const base = hostPath(netId, host.id);
     const rename = h('button', { class: 'btn btn-sm', onclick: async () => {
-      const v = await promptModal({ title: `Claim ${host.id}`, submit: 'Save', fields: [
-        { key: 'display_name', label: 'Display name', value: host.display_name || '', required: true, max: 128 },
-        { key: 'role', label: 'Role', type: 'select', value: host.role || 'unknown', options: HOST_ROLES.map(r => [r, r]) },
-        { key: 'notes', label: 'Notes', value: host.notes || '' },
+      // Edit against the exact current record, not the (possibly stale) list row.
+      const cur = await freshHost(netId, host.id, ctrl);
+      if (!cur) return;
+      const v = await promptModal({ title: `Claim ${cur.id}`, submit: 'Save', fields: [
+        { key: 'display_name', label: 'Display name', value: cur.display_name || '', required: true, max: 128 },
+        { key: 'role', label: 'Role', type: 'select', value: cur.role || 'unknown', options: HOST_ROLES.map(r => [r, r]) },
+        { key: 'notes', label: 'Notes', value: cur.notes || '' },
       ], note: 'Operator names are never overwritten by DHCP lease hostnames.' });
-      if (!v) return;
-      const res = await policyWrite('POST', base + '/profile', { ...v, reason: 'console host claim' }, { success: 'Host updated' });
+      if (!v || ctrl.signal.aborted) return;
+      const body = { expected_updated_at: cur.updated_at, reason: 'console host claim' };
+      if (v.display_name.trim() !== (cur.display_name || '')) body.display_name = v.display_name;
+      if (v.role !== (cur.role || 'unknown')) body.role = v.role;
+      if (v.notes.trim() !== (cur.notes || '')) body.notes = v.notes;
+      if (!('display_name' in body || 'role' in body || 'notes' in body)) {
+        // Claiming without edits still pins the current name as operator-owned.
+        body.display_name = cur.display_name || cur.id;
+      }
+      const res = await policyWrite('POST', base + '/profile', body, { success: 'Host updated' });
       if (res) { render({ silent: true }); closeDrawer(); }
     } }, 'Rename / claim…');
     const merge = h('button', { class: 'btn btn-sm', onclick: async () => {
+      const cur = await freshHost(netId, host.id, ctrl);
+      if (!cur) return;
       let hosts = [];
       try {
-        hosts = ((await api('/api/v1/hosts', { limit: PAGE_MAX })).hosts || [])
-          .filter(x => x.network_id === netId && x.id !== host.id)
+        hosts = ((await api('/api/v1/hosts', { network_id: netId, limit: PAGE_MAX }, ctrl.signal)).hosts || [])
+          .filter(x => x.network_id === netId && x.id !== cur.id)
           .sort((a, b) => Number(isObservedHost(a.id)) - Number(isObservedHost(b.id)) || a.id.localeCompare(b.id));
-      } catch (err) { if (err instanceof AuthError) return logout(err.message); return toast(err.message, true); }
+      } catch (err) {
+        if (err.name === 'AbortError') return;
+        if (err instanceof AuthError) return logout(err.message);
+        return toast(err.message, true);
+      }
+      if (ctrl.signal.aborted) return;
       if (!hosts.length) return toast('No other hosts in this network', true);
-      const v = await promptModal({ title: `Merge ${host.id} into…`, submit: 'Merge', fields: [
+      const v = await promptModal({ title: `Merge ${cur.id} into…`, submit: 'Preview', fields: [
         { key: 'target_host_id', label: 'Target host', type: 'select', value: hosts[0].id,
-          options: hosts.map(x => [x.id, x.display_name && x.display_name !== x.id ? `${x.display_name} (${x.id})` : x.id]) },
+          options: hosts.map(x => [x.id, (x.display_name && x.display_name !== x.id ? `${x.display_name} (${x.id})` : x.id) + (x.protected ? ' [protected]' : '')]) },
         { key: 'reason', label: 'Reason', value: 'console host merge' },
-      ], note: 'Moves address bindings, baselines, reviews, flows, DNS and signals to the target, then deletes this host. Audited; cannot be undone.' });
-      if (!v) return;
+      ] });
+      if (!v || ctrl.signal.aborted) return;
+      let pv;
+      try {
+        pv = await apiWrite('POST', '/api/v1/policies/preview', { operation: 'merge_host', network_id: netId,
+          merge: { source_host_id: cur.id, target_host_id: v.target_host_id } });
+      } catch (err) {
+        if (err instanceof AuthError) return logout(err.message);
+        return toast(err.message, true);
+      }
+      if (ctrl.signal.aborted || !(await confirmMerge(pv, cur.id, v.target_host_id))) return;
       const res = await policyWrite('POST', base + '/merge', v, { success: 'Host merged' });
       if (res) { refreshMeta(); render({ silent: true }); closeDrawer(); }
     } }, 'Merge into…');
@@ -705,12 +762,12 @@
     let host = knownHost;
     if (!host) {
       try {
-        const data = await api('/api/v1/hosts', { limit: PAGE_MAX }, ctrl.signal);
-        host = (data.hosts || []).find(x => x.network_id === netId && x.id === hostId);
+        host = (await api(hostPath(netId, hostId), null, ctrl.signal)).host;
       } catch (err) {
         if (err.name === 'AbortError') return;
         if (err instanceof AuthError) return logout(err.message);
       }
+      if (ctrl.signal.aborted) return;
     }
     host = host || { id: hostId, network_id: netId };
     const title = h('div', null,
@@ -752,7 +809,7 @@
         ['Updated', fmtAbs(host.updated_at)],
       ])),
       hostModeControl(netId, host),
-      hostInventoryControl(netId, host),
+      hostInventoryControl(netId, host, ctrl),
       h('div', null, tabBar, tabBody));
     openDrawer(title, body);
     select('baselines');
