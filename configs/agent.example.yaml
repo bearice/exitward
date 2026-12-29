@@ -27,3 +27,32 @@ neighbors:
   interfaces:
     - "lan0"
   resync_interval_sec: 300
+
+# Optional L2 edge alert control for Suricata external_signal (IDS alert) events.
+# Applied after EVE parsing and before spooling. DNS/L7/flow/host-binding/stats
+# events are never touched. Every drop/coalesce is counted and reported in agent
+# health (dropped_alerts / coalesced_alerts) and periodic heartbeat info logs.
+alert_control:
+  # Global burst coalescing for alerts matching no rule: the first alert per
+  # (source, sid/signature, src_ip, dst_ip, dst_port, proto, domain) emits
+  # immediately; repeats inside the window are suppressed and counted; the next
+  # alert after the window carries metadata.coalesced_suppressed=<n>. 0 disables.
+  coalesce_window_sec: 60
+  max_coalesce_keys: 4096 # bounded memory; evicts expired keys first, then oldest
+  # First matching rule wins. Each rule needs reason, action (drop|coalesce) and
+  # at least one narrowing matcher: sid, signature_exact, domain_exact, domain_suffix.
+  filters:
+    - name: "noisy-cdn-sni-mismatch"
+      reason: "known benign SNI mismatch on vendor CDN"
+      action: drop
+      sid: 2230010
+      domain_suffix: "cdn.example.com" # matches cdn.example.com and *.cdn.example.com only
+    - name: "chatty-scanner-probe"
+      reason: "lab scanner triggers repeated policy alerts"
+      action: coalesce
+      signature_exact: "ET POLICY Example Lab Scanner"
+      src_cidrs:
+        - "192.0.2.50/32"
+        - "2001:db8:1::50/128"
+      dst_ports: [443, 8443]
+      window_sec: 300

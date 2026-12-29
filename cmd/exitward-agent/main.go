@@ -22,6 +22,7 @@ import (
 
 	"github.com/bearice/exitward/internal/adapters/neigh"
 	"github.com/bearice/exitward/internal/adapters/suricata"
+	"github.com/bearice/exitward/internal/agent"
 	"github.com/bearice/exitward/internal/config"
 	"github.com/bearice/exitward/internal/protocol"
 	"github.com/bearice/exitward/internal/spool"
@@ -70,6 +71,18 @@ func main() {
 		}
 		follower.SetStartAtEnd(cfg.Suricata.StartAtEnd)
 		defer follower.Close()
+	}
+
+	alertCtl, err := agent.NewAlertController(cfg.AlertControl)
+	if err != nil {
+		logger.Error("init alert controller failed", "err", err)
+		os.Exit(1)
+	}
+	if alertCtl.Enabled() {
+		logger.Info("alert control enabled",
+			"rules", len(cfg.AlertControl.Filters),
+			"coalesce_window_sec", cfg.AlertControl.CoalesceWindowSec,
+			"max_coalesce_keys", cfg.AlertControl.MaxCoalesceKeys)
 	}
 
 	var neighWatcher *neigh.Watcher
@@ -147,7 +160,7 @@ func main() {
 			if len(staged) == 0 && !needHB && stagedCur == nil {
 				return
 			}
-			health := buildHealth(sp, follower, lastReadErr, neighWatcher)
+			health := buildHealth(sp, follower, lastReadErr, neighWatcher, alertCtl)
 			remaining, committed, err := flushEventsToSpool(sp, staged, health, stagedCur, logger)
 			if err != nil {
 				logger.Error("append spool failed; retaining staged batch for retry", "events", len(remaining), "err", err)
@@ -173,6 +186,7 @@ func main() {
 			lastFlush = now
 			if needHB {
 				lastHeartbeat = now
+				logAlertStats(logger, alertCtl)
 			}
 		}
 
@@ -220,9 +234,13 @@ func main() {
 								logger.Warn("read suricata eve batch failed", "err", err)
 							} else {
 								lastReadErr = ""
-								if len(res.Events) > 0 {
-									staged = append(staged, res.Events...)
-									stagedBytes += res.ApproxBytes
+								// L2 alert control: drop/coalesce noisy external_signal
+								// events before staging. Staged events survive failed
+								// spool appends in memory, so decisions commit at once.
+								kept, keptBytes := filterAlerts(alertCtl, res.Events, res.ApproxBytes)
+								if len(kept) > 0 {
+									staged = append(staged, kept...)
+									stagedBytes += keptBytes
 								}
 								if res.Cursor != readStart {
 									c := res.Cursor
@@ -235,15 +253,19 @@ func main() {
 					}
 				}
 
-				shouldFlush := flushPending ||
-					needHB ||
-					hasMore ||
-					rotated ||
-					len(staged) >= cfg.Spool.MaxBatchEvents ||
-					stagedBytes >= collectMaxBytes ||
-					((len(staged) > 0 || stagedCur != nil) && now.Sub(lastFlush) >= flushInterval)
-
-				if shouldFlush {
+				if collectorShouldFlush(flushDecision{
+					flushPending:   flushPending,
+					needHB:         needHB,
+					hasMore:        hasMore,
+					rotated:        rotated,
+					stagedEvents:   len(staged),
+					stagedBytes:    stagedBytes,
+					cursorAdvanced: stagedCur != nil,
+					sinceLastFlush: now.Sub(lastFlush),
+					maxEvents:      cfg.Spool.MaxBatchEvents,
+					maxBytes:       collectMaxBytes,
+					flushInterval:  flushInterval,
+				}) {
 					flushStaged(now, needHB)
 				}
 			}
@@ -301,6 +323,84 @@ func main() {
 	<-ctx.Done()
 	wg.Wait()
 	logger.Info("exitward-agent stopped")
+}
+
+// flushDecision is the collector state consulted on each poll tick.
+type flushDecision struct {
+	flushPending   bool
+	needHB         bool
+	hasMore        bool
+	rotated        bool
+	stagedEvents   int
+	stagedBytes    int64
+	cursorAdvanced bool
+	sinceLastFlush time.Duration
+	maxEvents      int
+	maxBytes       int64
+	flushInterval  time.Duration
+}
+
+// collectorShouldFlush decides whether staged events must be spooled now.
+//
+// A tick that staged no events but advanced the EVE cursor (for example when
+// L2 alert control suppressed every alert read) does not flush on its own:
+// writing an empty spool batch only to checkpoint the cursor would post empty
+// batches every poll during a suppressed alert storm. The cursor is persisted
+// with the next real events, the next heartbeat, or a file rotation. After a
+// crash at most one heartbeat interval of already-suppressed lines is re-read.
+func collectorShouldFlush(d flushDecision) bool {
+	if d.flushPending || d.needHB || d.rotated {
+		return true
+	}
+	if d.stagedEvents == 0 {
+		return false
+	}
+	return d.hasMore ||
+		d.stagedEvents >= d.maxEvents ||
+		d.stagedBytes >= d.maxBytes ||
+		d.sinceLastFlush >= d.flushInterval
+}
+
+// filterAlerts runs freshly read events through L2 alert control and scales
+// the approximate byte estimate to the kept fraction. The output never has
+// more events than the input, so batch event caps are preserved.
+func filterAlerts(ac *agent.AlertController, events []protocol.TelemetryEvent, approxBytes int64) ([]protocol.TelemetryEvent, int64) {
+	if !ac.Enabled() || len(events) == 0 {
+		return events, approxBytes
+	}
+	kept := ac.Filter(events)
+	if len(kept) == len(events) {
+		return kept, approxBytes
+	}
+	return kept, approxBytes * int64(len(kept)) / int64(len(events))
+}
+
+// logAlertStats emits a structured info log at heartbeat time whenever alerts
+// were dropped or coalesced since the previous heartbeat, with cumulative
+// totals and per-rule hits, so suppression is never silent.
+func logAlertStats(logger *slog.Logger, ac *agent.AlertController) {
+	if logger == nil || !ac.Enabled() {
+		return
+	}
+	dDropped, dCoalesced := ac.DrainDeltas()
+	if dDropped == 0 && dCoalesced == 0 {
+		return
+	}
+	st := ac.Snapshot()
+	attrs := []any{
+		"dropped_delta", dDropped,
+		"coalesced_delta", dCoalesced,
+		"dropped_total", st.DroppedAlerts,
+		"coalesced_total", st.CoalescedAlerts,
+		"evicted_keys_total", st.EvictedKeys,
+		"active_keys", st.ActiveKeys,
+	}
+	for _, r := range st.Rules {
+		if r.Hits > 0 {
+			attrs = append(attrs, "rule."+r.Label, fmt.Sprintf("%s:%d (%s)", r.Action, r.Hits, r.Reason))
+		}
+	}
+	logger.Info("alert control suppressed alerts", attrs...)
 }
 
 // flushEventsToSpool persists staged events to sp. If the full slice exceeds
@@ -385,13 +485,21 @@ func flushEventsToSpool(
 	}
 }
 
-func buildHealth(sp *spool.Spool, f *suricata.Follower, lastErr string, nw *neigh.Watcher) *protocol.AgentHealth {
+func buildHealth(sp *spool.Spool, f *suricata.Follower, lastErr string, nw *neigh.Watcher, ac *agent.AlertController) *protocol.AgentHealth {
 	h := &protocol.AgentHealth{
 		AgentVersion:   agentVersion,
 		SpoolBytes:     sp.TotalBytes(),
 		SpoolEvictions: sp.Evictions(),
 		Quarantined:    sp.Quarantined(),
 		ReportedAt:     time.Now().UTC(),
+	}
+	if ac.Enabled() {
+		// Cumulative L2 alert control totals. AgentHealth is outside the
+		// payload hash, so older servers simply ignore unknown fields.
+		st := ac.Snapshot()
+		h.DroppedAlerts = st.DroppedAlerts
+		h.CoalescedAlerts = st.CoalescedAlerts
+		h.EvictedAlertKeys = st.EvictedKeys
 	}
 	if f != nil {
 		status := "ok"

@@ -11,6 +11,8 @@ import (
 	"strings"
 
 	"gopkg.in/yaml.v3"
+
+	"github.com/bearice/exitward/internal/domain"
 )
 
 type ServerConfig struct {
@@ -309,6 +311,111 @@ type AgentConfig struct {
 	Spool            SpoolConfig        `yaml:"spool"`
 	Suricata         SuricataConfig     `yaml:"suricata"`
 	Neighbors        NeighborSyncConfig `yaml:"neighbors"`
+	AlertControl     AlertControlConfig `yaml:"alert_control"`
+}
+
+// AlertControlConfig configures L2 edge filtering and burst coalescing of
+// external_signal (IDS alert) events inside exitward-agent, before they are
+// spooled and shipped. Other event kinds are never touched. Every drop or
+// coalesce is counted and reported in agent health and heartbeat logs.
+type AlertControlConfig struct {
+	// CoalesceWindowSec enables global burst coalescing for alerts that match
+	// no rule. 0 (the Go default) disables global coalescing.
+	CoalesceWindowSec int `yaml:"coalesce_window_sec"`
+	// MaxCoalesceKeys bounds coalescer memory (default 4096). When full, expired
+	// keys are evicted first, then the oldest key.
+	MaxCoalesceKeys int `yaml:"max_coalesce_keys"`
+	// Filters are evaluated in order; the first matching rule wins.
+	Filters []AlertFilterRule `yaml:"filters"`
+}
+
+// Alert filter actions.
+const (
+	AlertActionDrop     = "drop"
+	AlertActionCoalesce = "coalesce"
+)
+
+// DefaultAlertCoalesceWindowSec is the coalesce window used by an
+// action=coalesce rule when neither window_sec nor coalesce_window_sec is set.
+const DefaultAlertCoalesceWindowSec = 60
+
+// DefaultMaxCoalesceKeys is the default coalescer key capacity.
+const DefaultMaxCoalesceKeys = 4096
+
+// AlertFilterRule matches external_signal events. All configured matchers must
+// match (logical AND); empty matchers are ignored. At least one narrowing
+// matcher (sid, signature_exact, domain_exact, domain_suffix) is required.
+type AlertFilterRule struct {
+	Name           string   `yaml:"name"`
+	Reason         string   `yaml:"reason"`
+	Action         string   `yaml:"action"` // "drop" | "coalesce"
+	SID            int64    `yaml:"sid"`
+	SignatureExact string   `yaml:"signature_exact"`
+	DomainExact    string   `yaml:"domain_exact"`
+	DomainSuffix   string   `yaml:"domain_suffix"` // strict DNS label boundary
+	SrcCIDRs       []string `yaml:"src_cidrs"`
+	DstPorts       []int    `yaml:"dst_ports"`
+	WindowSec      int      `yaml:"window_sec"` // coalesce window override (action=coalesce only)
+}
+
+// Label returns a human-readable identifier for logs.
+func (r AlertFilterRule) Label(idx int) string {
+	if name := strings.TrimSpace(r.Name); name != "" {
+		return name
+	}
+	return "filters[" + strconv.Itoa(idx) + "]"
+}
+
+// Validate checks the alert_control block strictly at load time.
+func (c AlertControlConfig) Validate() error {
+	if c.CoalesceWindowSec < 0 {
+		return errors.New("alert_control.coalesce_window_sec must be >= 0")
+	}
+	if c.MaxCoalesceKeys < 0 {
+		return errors.New("alert_control.max_coalesce_keys must be >= 0")
+	}
+	for i, r := range c.Filters {
+		where := fmt.Sprintf("alert_control.filters[%d]", i)
+		if strings.TrimSpace(r.Reason) == "" {
+			return fmt.Errorf("%s: reason is required", where)
+		}
+		switch r.Action {
+		case AlertActionDrop, AlertActionCoalesce:
+		default:
+			return fmt.Errorf("%s: unknown action %q (want %q or %q)", where, r.Action, AlertActionDrop, AlertActionCoalesce)
+		}
+		if r.SID < 0 {
+			return fmt.Errorf("%s: sid must be positive", where)
+		}
+		if r.WindowSec < 0 {
+			return fmt.Errorf("%s: window_sec must be >= 0", where)
+		}
+		if r.WindowSec > 0 && r.Action != AlertActionCoalesce {
+			return fmt.Errorf("%s: window_sec is only valid with action %q", where, AlertActionCoalesce)
+		}
+		if r.SID == 0 && strings.TrimSpace(r.SignatureExact) == "" && r.DomainExact == "" && r.DomainSuffix == "" {
+			return fmt.Errorf("%s: rule is too broad; set at least one of sid, signature_exact, domain_exact, domain_suffix", where)
+		}
+		for _, d := range []struct{ field, val string }{{"domain_exact", r.DomainExact}, {"domain_suffix", r.DomainSuffix}} {
+			if d.val == "" {
+				continue
+			}
+			if _, err := domain.Normalize(d.val); err != nil {
+				return fmt.Errorf("%s: invalid %s %q: %w", where, d.field, d.val, err)
+			}
+		}
+		for _, cidr := range r.SrcCIDRs {
+			if _, err := netip.ParsePrefix(strings.TrimSpace(cidr)); err != nil {
+				return fmt.Errorf("%s: invalid src_cidr %q: %w", where, cidr, err)
+			}
+		}
+		for _, p := range r.DstPorts {
+			if p < 1 || p > 65535 {
+				return fmt.Errorf("%s: invalid dst_port %d (want 1..65535)", where, p)
+			}
+		}
+	}
+	return nil
 }
 
 type NeighborSyncConfig struct {
@@ -633,6 +740,9 @@ func (c *AgentConfig) ApplyDefaults() {
 	if c.Neighbors.ResyncIntervalSec <= 0 {
 		c.Neighbors.ResyncIntervalSec = 300
 	}
+	if c.AlertControl.MaxCoalesceKeys == 0 {
+		c.AlertControl.MaxCoalesceKeys = DefaultMaxCoalesceKeys
+	}
 }
 
 func (c *AgentConfig) Validate() error {
@@ -643,6 +753,9 @@ func (c *AgentConfig) Validate() error {
 		if _, err := netip.ParsePrefix(cidr); err != nil {
 			return fmt.Errorf("invalid local_cidr %q: %w", cidr, err)
 		}
+	}
+	if err := c.AlertControl.Validate(); err != nil {
+		return err
 	}
 	return nil
 }
