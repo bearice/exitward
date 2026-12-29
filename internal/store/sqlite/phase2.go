@@ -85,19 +85,43 @@ func (p *policyTx) ConsumeNonce(ctx context.Context, nonce, principal, networkID
 	return nil
 }
 
-const sqliteHostCols = "id, network_id, display_name, role, mode, protected, agent_autonomy, notes, name_source, created_at, updated_at"
+const sqliteHostCols = "id, network_id, display_name, role, mode, protected, agent_autonomy, notes, name_source, created_at, updated_at, context_json, context_version, context_updated_at, context_updated_by"
 
 func scanSQLiteHost(sc interface{ Scan(...any) error }) (*store.HostRecord, error) {
 	var h store.HostRecord
 	var prot int
-	var cAt, uAt string
-	if err := sc.Scan(&h.ID, &h.NetworkID, &h.DisplayName, &h.Role, &h.Mode, &prot, &h.AgentAutonomy, &h.Notes, &h.NameSource, &cAt, &uAt); err != nil {
+	var cAt, uAt, ctxJSON string
+	var ctxAt sql.NullString
+	if err := sc.Scan(&h.ID, &h.NetworkID, &h.DisplayName, &h.Role, &h.Mode, &prot, &h.AgentAutonomy, &h.Notes, &h.NameSource, &cAt, &uAt,
+		&ctxJSON, &h.ContextVersion, &ctxAt, &h.ContextUpdatedBy); err != nil {
 		return nil, err
 	}
 	h.Protected = prot == 1
 	h.CreatedAt = store.ParseTime(cAt)
 	h.UpdatedAt = store.ParseTime(uAt)
+	h.Context = store.HostContextRaw(ctxJSON)
+	if ctxAt.Valid && ctxAt.String != "" {
+		t := store.ParseTime(ctxAt.String)
+		h.ContextUpdatedAt = &t
+	}
 	return &h, nil
+}
+
+func (p *policyTx) SetHostContext(ctx context.Context, networkID, hostID, contextJSON string, setNotes bool, notes string, expectedVersion int64, by string, at time.Time) (bool, error) {
+	q := `UPDATE hosts SET context_json = ?, context_version = context_version + 1, context_updated_at = ?, context_updated_by = ?, updated_at = ?`
+	args := []any{contextJSON, store.FormatTime(at), by, store.FormatTime(at)}
+	if setNotes {
+		q += `, notes = ?`
+		args = append(args, notes)
+	}
+	q += ` WHERE network_id = ? AND id = ? AND context_version = ?`
+	args = append(args, networkID, hostID, expectedVersion)
+	res, err := p.tx.ExecContext(ctx, q, args...)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n == 1, nil
 }
 
 func (p *policyTx) ListHosts(ctx context.Context, networkID string) ([]store.HostRecord, error) {

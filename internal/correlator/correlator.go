@@ -16,6 +16,7 @@ import (
 	"github.com/bearice/exitward/internal/config"
 	"github.com/bearice/exitward/internal/domain"
 	"github.com/bearice/exitward/internal/dyntriage"
+	"github.com/bearice/exitward/internal/hostctx"
 	"github.com/bearice/exitward/internal/protocol"
 	"github.com/bearice/exitward/internal/store"
 	"github.com/bearice/exitward/internal/suppression"
@@ -197,6 +198,13 @@ func (e *Engine) SeedStaticInventory(ctx context.Context) error {
 	now := time.Now().UTC()
 	return e.store.WithBatchTx(ctx, func(txCtx context.Context) error {
 		for _, sh := range e.cfg.StaticHosts {
+			var seedCtx hostctx.Context
+			if sh.Context != nil {
+				seedCtx = *sh.Context
+				if err := hostctx.Normalize(&seedCtx); err != nil {
+					return fmt.Errorf("seed host %s context: %w", sh.ID, err)
+				}
+			}
 			h := store.HostRecord{
 				ID:            sh.ID,
 				NetworkID:     sh.NetworkID,
@@ -206,8 +214,11 @@ func (e *Engine) SeedStaticInventory(ctx context.Context) error {
 				Protected:     sh.Protected,
 				AgentAutonomy: sh.AgentAutonomy,
 				Notes:         sh.Notes,
-				CreatedAt:     now,
-				UpdatedAt:     now,
+				// YAML context only seeds hosts never edited at runtime
+				// (UpsertHost keeps context/notes once context_version > 0).
+				Context:   json.RawMessage(hostctx.Canonical(&seedCtx)),
+				CreatedAt: now,
+				UpdatedAt: now,
 			}
 			if err := e.store.UpsertHost(txCtx, h); err != nil {
 				return fmt.Errorf("seed host %s: %w", sh.ID, err)
@@ -895,6 +906,10 @@ func (e *Engine) processEvent(ctx context.Context, agent *authz.AgentPrincipal, 
 			"source":    ev.Signal.Source,
 			"signature": ev.Signal.SignatureOrScenario,
 			"category":  ev.Signal.Category,
+		}
+		if hasSID {
+			// Lets summarize_reviews group IDS reviews by exact SID.
+			evidence["sid"] = sid
 		}
 		targetType := "raw_ip"
 		target := ev.Signal.Indicator

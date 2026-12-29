@@ -50,6 +50,10 @@ networks:
 # (mode endpoint, mode_locked) or profile (profile endpoint, name_source =
 # operator) was changed at runtime keeps its DB values for display_name, role,
 # notes, mode, protected and agent_autonomy; YAML edits no longer apply to it.
+# The optional structured `context` (advisory documentation only; it never
+# changes egress policy) and `notes` are seeded only until the host context is
+# first edited at runtime (PUT /api/v1/hosts/{net}/{host}/context or MCP
+# update_host_context); afterwards the DB copy wins.
 static_hosts:
   - id: "app-srv-01"
     network_id: "corp-lan"
@@ -59,6 +63,25 @@ static_hosts:
     protected: true
     agent_autonomy: "suggest_only"
     notes: "Primary application node; expected to contact OS package mirrors and container registries."
+    context:
+      summary: "Primary application node serving the internal web app."
+      os: "Linux"
+      owner: "platform-team"
+      tags: ["app", "production"]
+      services:
+        - name: "https"
+          ports: [443]
+          description: "Reverse proxy in front of the app"
+      expected_egress: # advisory only: never allows or blocks traffic
+        - target: "*.example.com"
+          proto: "tcp"
+          ports: [443]
+          purpose: "OS package mirrors"
+        - target: "198.51.100.0/24"
+          proto: "tcp"
+          ports: [443]
+          purpose: "Container registry"
+      triage_guidance: "Raw-IP HTTPS to the registry range is expected during deploys."
     ips:
       - "192.0.2.10"
       - "2001:db8:1::10"
@@ -150,7 +173,8 @@ llm:
   model: "gpt-4.1-mini"
   structured_output_mode: "json_schema" # "json_schema" | "json_object" | "prompt_json"
   allow_mode_fallback: false
-  include_host_notes: false # notes stay redacted unless explicitly opted in
+  include_host_notes: false # notes stay redacted unless explicitly opted in (also enables host context)
+  include_host_context: false # send a bounded copy of the structured host context (advisory) to the model
   timeout_sec: 30
   max_output_tokens: 512
   daily_budget_requests: 500 # durable aggregate budget (shared across restarts/processes)

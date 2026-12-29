@@ -904,7 +904,7 @@ func TestSeedStaticInventoryRespectsRuntimeOwnership(t *testing.T) {
 			}
 			now := time.Now().UTC()
 			if err := st.WithPolicyTx(ctx, func(tx store.PolicyTx) error {
-				if err := tx.SetHostProfile(ctx, "net-p", "ws-1", "Operator Name", "server", "operator notes", now); err != nil {
+				if err := tx.SetHostProfile(ctx, "net-p", "ws-1", "Operator Name", "server", "operator notes", "test", now); err != nil {
 					return err
 				}
 				return tx.SetHostPosture(ctx, "net-p", "ws-lock", "observe", true, "none", now)

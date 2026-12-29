@@ -56,10 +56,15 @@ func (s *Store) SetObservedHostName(ctx context.Context, networkID, hostID, name
 	return changed, err
 }
 
-func (p *policyTx) SetHostProfile(ctx context.Context, networkID, hostID, displayName, role, notes string, at time.Time) error {
+func (p *policyTx) SetHostProfile(ctx context.Context, networkID, hostID, displayName, role, notes, by string, at time.Time) error {
+	atS := store.FormatTime(at)
+	// SET expressions read the pre-update row, so "notes <> ?" compares the old notes.
 	res, err := p.tx.ExecContext(ctx, `
-		UPDATE hosts SET display_name = ?, role = ?, notes = ?, name_source = 'operator', updated_at = ?
-		WHERE network_id = ? AND id = ?`, displayName, role, notes, store.FormatTime(at), networkID, hostID)
+		UPDATE hosts SET display_name = ?, role = ?, notes = ?, name_source = 'operator', updated_at = ?,
+			context_version = CASE WHEN notes <> ? THEN context_version + 1 ELSE context_version END,
+			context_updated_at = CASE WHEN notes <> ? THEN ? ELSE context_updated_at END,
+			context_updated_by = CASE WHEN notes <> ? THEN ? ELSE context_updated_by END
+		WHERE network_id = ? AND id = ?`, displayName, role, notes, atS, notes, notes, atS, notes, by, networkID, hostID)
 	if err != nil {
 		return err
 	}
@@ -312,6 +317,20 @@ func (p *policyTx) MergeHost(ctx context.Context, networkID, sourceID, targetID 
 		return st, err
 	}
 
+	// 4b. Advisory host context: keep the target's runtime-edited context;
+	// a target without one (context_version 0) inherits the source's.
+	var inherited int64
+	if err := exec(&inherited, `
+		UPDATE hosts SET context_json = src.context_json, context_version = src.context_version,
+			context_updated_at = src.context_updated_at, context_updated_by = src.context_updated_by,
+			notes = CASE WHEN hosts.notes = '' THEN src.notes ELSE hosts.notes END
+		FROM (SELECT context_json, context_version, context_updated_at, context_updated_by, notes FROM hosts WHERE network_id = ? AND id = ?) AS src
+		WHERE hosts.network_id = ? AND hosts.id = ? AND hosts.context_version = 0 AND src.context_version > 0`,
+		networkID, sourceID, networkID, targetID); err != nil {
+		return st, err
+	}
+	st.ContextInherited = inherited == 1
+
 	// 5. Drop the now-empty source and touch the target.
 	var del int64
 	if err := exec(&del, `DELETE FROM hosts WHERE network_id = ? AND id = ?`, networkID, sourceID); err != nil {
@@ -403,17 +422,22 @@ func (s *Store) GetHostSummary(ctx context.Context, networkID, hostID string) (*
 	if err := q.QueryRowContext(ctx, `SELECT COUNT(*) FROM review_items WHERE network_id = ? AND host_id = ? AND status IN ('new','enriching','agent_triaged','needs_human')`, networkID, hostID).Scan(&hs.PendingReviews); err != nil {
 		return nil, err
 	}
-	rows, err := q.QueryContext(ctx, `SELECT ip FROM host_address_bindings WHERE network_id = ? AND host_id = ? AND valid_to IS NULL ORDER BY ip ASC`, networkID, hostID)
+	rows, err := q.QueryContext(ctx, `SELECT ip, mac FROM host_address_bindings WHERE network_id = ? AND host_id = ? AND valid_to IS NULL ORDER BY ip ASC`, networkID, hostID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
+	macs := map[string]struct{}{}
 	for rows.Next() {
-		var ip string
-		if err := rows.Scan(&ip); err != nil {
+		var ip, mac string
+		if err := rows.Scan(&ip, &mac); err != nil {
 			return nil, err
 		}
 		hs.ActiveIPs = append(hs.ActiveIPs, ip)
+		if _, dup := macs[mac]; mac != "" && !dup {
+			macs[mac] = struct{}{}
+			hs.ActiveMACs = append(hs.ActiveMACs, mac)
+		}
 	}
 	return hs, rows.Err()
 }
@@ -442,10 +466,10 @@ func (s *Store) CloseHostAddress(ctx context.Context, networkID, ip, hostID stri
 
 // pruneOrphanHosts pages unknown-* GC candidates oldest-first from a resumable
 // cursor (bounded pages + time budget). Protected, posture-locked and
-// operator-claimed hosts are never candidates; each delete re-verifies that no
+// operator-claimed or context-annotated hosts are never candidates; each delete re-verifies that no
 // active binding or evidence/rule reference exists.
 func (s *Store) pruneOrphanHosts(ctx context.Context, cutoff time.Time) (int64, error) {
-	const candidates = `id LIKE 'unknown-%' AND updated_at < ? AND protected = 0 AND mode_locked = 0 AND name_source <> 'operator'`
+	const candidates = `id LIKE 'unknown-%' AND updated_at < ? AND protected = 0 AND mode_locked = 0 AND name_source <> 'operator' AND context_version = 0`
 	deadline := time.Now().Add(store.OrphanGCBudget)
 	var total int64
 	cutoffS := store.FormatTime(cutoff)

@@ -337,39 +337,31 @@ func (s *Store) UpsertHost(ctx context.Context, h store.HostRecord) error {
 			return err
 		}
 		_, err := tx.ExecContext(ctx, `
-			INSERT INTO hosts (id, network_id, display_name, role, mode, protected, agent_autonomy, notes, created_at, updated_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			INSERT INTO hosts (id, network_id, display_name, role, mode, protected, agent_autonomy, notes, created_at, updated_at, context_json)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT(network_id, id) DO UPDATE SET
+				context_json = CASE WHEN hosts.context_version > 0 THEN hosts.context_json ELSE excluded.context_json END,
 				display_name = CASE WHEN hosts.mode_locked = 1 OR hosts.name_source = 'operator' THEN hosts.display_name ELSE excluded.display_name END,
 				role = CASE WHEN hosts.mode_locked = 1 OR hosts.name_source = 'operator' THEN hosts.role ELSE excluded.role END,
 				mode = CASE WHEN hosts.mode_locked = 1 OR hosts.name_source = 'operator' THEN hosts.mode ELSE excluded.mode END,
 				protected = CASE WHEN hosts.mode_locked = 1 OR hosts.name_source = 'operator' THEN hosts.protected ELSE excluded.protected END,
 				agent_autonomy = CASE WHEN hosts.mode_locked = 1 OR hosts.name_source = 'operator' THEN hosts.agent_autonomy ELSE excluded.agent_autonomy END,
-				notes = CASE WHEN hosts.mode_locked = 1 OR hosts.name_source = 'operator' THEN hosts.notes ELSE excluded.notes END,
+				notes = CASE WHEN hosts.mode_locked = 1 OR hosts.name_source = 'operator' OR hosts.context_version > 0 THEN hosts.notes ELSE excluded.notes END,
 				updated_at = CASE WHEN hosts.mode_locked = 1 OR hosts.name_source = 'operator' THEN hosts.updated_at ELSE excluded.updated_at END
-		`, h.ID, h.NetworkID, h.DisplayName, h.Role, h.Mode, prot, h.AgentAutonomy, h.Notes, store.FormatTime(h.CreatedAt), store.FormatTime(h.UpdatedAt))
+		`, h.ID, h.NetworkID, h.DisplayName, h.Role, h.Mode, prot, h.AgentAutonomy, h.Notes, store.FormatTime(h.CreatedAt), store.FormatTime(h.UpdatedAt), store.HostContextText(h.Context))
 		return err
 	})
 }
 
 func (s *Store) GetHost(ctx context.Context, networkID, hostID string) (*store.HostRecord, error) {
-	var h store.HostRecord
-	var prot int
-	var cAt, uAt string
-	err := s.readExec(ctx).QueryRowContext(ctx, `
-		SELECT id, network_id, display_name, role, mode, protected, agent_autonomy, notes, name_source, created_at, updated_at
-		FROM hosts WHERE network_id = ? AND id = ?`, networkID, hostID).
-		Scan(&h.ID, &h.NetworkID, &h.DisplayName, &h.Role, &h.Mode, &prot, &h.AgentAutonomy, &h.Notes, &h.NameSource, &cAt, &uAt)
+	h, err := scanSQLiteHost(s.readExec(ctx).QueryRowContext(ctx, `SELECT `+sqliteHostCols+` FROM hosts WHERE network_id = ? AND id = ?`, networkID, hostID))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, store.ErrNotFound
 	}
 	if err != nil {
 		return nil, err
 	}
-	h.Protected = prot == 1
-	h.CreatedAt = store.ParseTime(cAt)
-	h.UpdatedAt = store.ParseTime(uAt)
-	return &h, nil
+	return h, nil
 }
 
 func (s *Store) ListHosts(ctx context.Context, networkIDs []string, limit int) ([]store.HostSummary, error) {
@@ -380,7 +372,7 @@ func (s *Store) ListHosts(ctx context.Context, networkIDs []string, limit int) (
 	ph, args := inClause(networkIDs)
 	args = append(args, limit)
 	rows, err := s.readExec(ctx).QueryContext(ctx, `
-		SELECT h.id, h.network_id, h.display_name, h.role, h.mode, h.protected, h.agent_autonomy, h.notes, h.name_source, h.created_at, h.updated_at,
+		SELECT h.id, h.network_id, h.display_name, h.role, h.mode, h.protected, h.agent_autonomy, h.notes, h.name_source, h.created_at, h.updated_at, h.context_version,
 		       (SELECT COUNT(*) FROM egress_baselines b WHERE b.network_id = h.network_id AND b.host_id = h.id) AS baseline_cnt,
 		       (SELECT COUNT(*) FROM review_items r WHERE r.network_id = h.network_id AND r.host_id = h.id AND r.status IN ('new','enriching','agent_triaged','needs_human')) AS pending_cnt
 		FROM hosts h
@@ -396,7 +388,7 @@ func (s *Store) ListHosts(ctx context.Context, networkIDs []string, limit int) (
 		var hs store.HostSummary
 		var prot int
 		var cAt, uAt string
-		if err := rows.Scan(&hs.ID, &hs.NetworkID, &hs.DisplayName, &hs.Role, &hs.Mode, &prot, &hs.AgentAutonomy, &hs.Notes, &hs.NameSource, &cAt, &uAt, &hs.BaselineCount, &hs.PendingReviews); err != nil {
+		if err := rows.Scan(&hs.ID, &hs.NetworkID, &hs.DisplayName, &hs.Role, &hs.Mode, &prot, &hs.AgentAutonomy, &hs.Notes, &hs.NameSource, &cAt, &uAt, &hs.ContextVersion, &hs.BaselineCount, &hs.PendingReviews); err != nil {
 			return nil, err
 		}
 		hs.Protected = prot == 1
@@ -1072,7 +1064,7 @@ func (s *Store) UpsertActiveReview(ctx context.Context, r store.ReviewItemRecord
 	var created bool
 	var out store.ReviewItemRecord
 	err := s.withWriteTx(ctx, func(tx *sql.Tx) error {
-		var existingID, existingReasons string
+		var existingID, existingReasons, existingUpdated string
 		var existingRisk int
 		var existingVer, existingOcc int64
 		var err error
@@ -1080,12 +1072,12 @@ func (s *Store) UpsertActiveReview(ctx context.Context, r store.ReviewItemRecord
 			return err
 		}
 		err = tx.QueryRowContext(ctx, `
-			SELECT id, trigger_reasons_json, risk_score, version, occurrence_count
+			SELECT id, trigger_reasons_json, risk_score, version, occurrence_count, updated_at
 			FROM review_items
 			WHERE network_id = ? AND host_id = ? AND target_type = ? AND target = ? AND l4_proto = ? AND dst_port = ?
 			  AND status IN ('new', 'enriching', 'agent_triaged', 'needs_human')`,
 			r.NetworkID, r.HostID, r.TargetType, r.Target, r.L4Proto, r.DstPort).
-			Scan(&existingID, &existingReasons, &existingRisk, &existingVer, &existingOcc)
+			Scan(&existingID, &existingReasons, &existingRisk, &existingVer, &existingOcc, &existingUpdated)
 		if errors.Is(err, sql.ErrNoRows) {
 			created = true
 			reasonsJSON := store.MarshalStringSlice(r.TriggerReasons)
@@ -1107,6 +1099,12 @@ func (s *Store) UpsertActiveReview(ctx context.Context, r store.ReviewItemRecord
 			return err
 		}
 		mergedReasons := store.MergeStringSlices(store.UnmarshalStringSlice(existingReasons), r.TriggerReasons)
+		// Event-time semantics (same as PostgreSQL): the supplied activity
+		// time, never moving backwards for out-of-order observations.
+		newUpdated := store.ParseTime(existingUpdated)
+		if r.UpdatedAt.After(newUpdated) {
+			newUpdated = r.UpdatedAt
+		}
 		newRisk := existingRisk
 		replaceEvidence := false
 		if r.RiskScore >= existingRisk {
@@ -1124,7 +1122,7 @@ func (s *Store) UpsertActiveReview(ctx context.Context, r store.ReviewItemRecord
 					occurrence_count = occurrence_count + 1,
 					updated_at = ?
 				WHERE id = ?`,
-				store.MarshalStringSlice(mergedReasons), newRisk, r.EvidenceDigest, r.EvidenceJSON, store.FormatTime(now), existingID)
+				store.MarshalStringSlice(mergedReasons), newRisk, r.EvidenceDigest, r.EvidenceJSON, store.FormatTime(newUpdated), existingID)
 		} else {
 			_, err = tx.ExecContext(ctx, `
 				UPDATE review_items SET
@@ -1133,7 +1131,7 @@ func (s *Store) UpsertActiveReview(ctx context.Context, r store.ReviewItemRecord
 					occurrence_count = occurrence_count + 1,
 					updated_at = ?
 				WHERE id = ?`,
-				store.MarshalStringSlice(mergedReasons), store.FormatTime(now), existingID)
+				store.MarshalStringSlice(mergedReasons), store.FormatTime(newUpdated), existingID)
 		}
 		if err != nil {
 			return err
@@ -1144,7 +1142,7 @@ func (s *Store) UpsertActiveReview(ctx context.Context, r store.ReviewItemRecord
 		out.RiskScore = newRisk
 		out.Version = existingVer + 1
 		out.OccurrenceCount = existingOcc + 1
-		out.UpdatedAt = now
+		out.UpdatedAt = store.ParseTime(store.FormatTime(newUpdated))
 		return nil
 	})
 	if err != nil {
@@ -1162,11 +1160,8 @@ func (s *Store) CountActiveReviews(ctx context.Context, networkID, hostID string
 	return cnt, err
 }
 
-func (s *Store) ListReviewItems(ctx context.Context, q store.ReviewQuery) ([]store.ReviewItemRecord, error) {
-	if len(q.NetworkIDs) == 0 {
-		return []store.ReviewItemRecord{}, nil
-	}
-	limit := store.NormalizeLimit(q.Limit, 50, 200)
+// reviewWhere renders q's filters (excluding pagination).
+func reviewWhere(q store.ReviewQuery) ([]string, []any) {
 	ph, args := inClause(q.NetworkIDs)
 	where := []string{"network_id IN (" + ph + ")"}
 	if q.HostID != "" {
@@ -1176,6 +1171,11 @@ func (s *Store) ListReviewItems(ctx context.Context, q store.ReviewQuery) ([]sto
 	if q.Status != "" {
 		where = append(where, "status = ?")
 		args = append(args, q.Status)
+	}
+	if len(q.Statuses) > 0 {
+		sph, sargs := inClause(q.Statuses)
+		where = append(where, "status IN ("+sph+")")
+		args = append(args, sargs...)
 	}
 	if q.Target != "" {
 		where = append(where, "target = ?")
@@ -1204,12 +1204,48 @@ func (s *Store) ListReviewItems(ctx context.Context, q store.ReviewQuery) ([]sto
 	if q.ActiveOnly {
 		where = append(where, "status IN ('new', 'enriching', 'agent_triaged', 'needs_human')")
 	}
+	return where, args
+}
+
+func (s *Store) CountReviewItems(ctx context.Context, q store.ReviewQuery) (int, error) {
+	if len(q.NetworkIDs) == 0 {
+		return 0, nil
+	}
+	where, args := reviewWhere(q)
+	var n int
+	err := s.readExec(ctx).QueryRowContext(ctx, `SELECT COUNT(*) FROM review_items WHERE `+strings.Join(where, " AND "), args...).Scan(&n)
+	return n, err
+}
+
+func (s *Store) ListReviewItems(ctx context.Context, q store.ReviewQuery) ([]store.ReviewItemRecord, error) {
+	if len(q.NetworkIDs) == 0 {
+		return []store.ReviewItemRecord{}, nil
+	}
+	limit := store.NormalizeLimit(q.Limit, 50, 200)
+	where, args := reviewWhere(q)
 	order, offset := "risk_score DESC, updated_at DESC", q.Offset
-	if q.ByID {
+	switch {
+	case q.ByID:
 		order, offset = "id ASC", 0
 		if q.AfterID != "" {
 			where = append(where, "id > ?")
 			args = append(args, q.AfterID)
+		}
+	case q.Order == store.ReviewOrderNewest:
+		order = "created_at DESC, id DESC"
+		if q.After != nil {
+			offset = 0
+			c := store.FormatTime(q.After.CreatedAt)
+			where = append(where, "(created_at < ? OR (created_at = ? AND id < ?))")
+			args = append(args, c, c, q.After.ID)
+		}
+	default:
+		order = "risk_score DESC, updated_at DESC, id DESC"
+		if q.After != nil {
+			offset = 0
+			u := store.FormatTime(q.After.UpdatedAt)
+			where = append(where, "(risk_score < ? OR (risk_score = ? AND (updated_at < ? OR (updated_at = ? AND id < ?))))")
+			args = append(args, q.After.RiskScore, q.After.RiskScore, u, u, q.After.ID)
 		}
 	}
 	args = append(args, limit, offset)
@@ -1275,7 +1311,10 @@ func (s *Store) GetReviewDetail(ctx context.Context, networkIDs []string, review
 	}
 
 	host, _ := s.GetHost(ctx, r.NetworkID, r.HostID)
-	signals, _ := s.ListExternalSignalsForHost(ctx, r.NetworkID, r.HostID, 20, false)
+	signals, match, err := s.correlatedSignals(ctx, r, store.ReviewSignalLimit)
+	if err != nil {
+		return nil, err
+	}
 
 	aRows, err := s.readExec(ctx).QueryContext(ctx, `
 		SELECT id, review_item_id, actor_type, actor_id, provider, model_name, prompt_version, evidence_digest, recommended_action, risk_score, confidence, reasoning, evidence_refs_json, created_at
@@ -1302,6 +1341,8 @@ func (s *Store) GetReviewDetail(ctx context.Context, networkIDs []string, review
 		Assessments:     assessments,
 		ExternalSignals: signals,
 		Enrichment:      s.lookupEnrichmentForTarget(ctx, r.TargetType, r.Target),
+
+		ExternalSignalsMatch: match,
 	}, nil
 }
 

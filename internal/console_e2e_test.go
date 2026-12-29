@@ -36,6 +36,22 @@ func TestConsoleJSSyntax(t *testing.T) {
 	}
 }
 
+// TestConsoleHostContextForm runs the headless Host Context editor regression
+// (structured rows, target_type round-trip, "|" in strings, notes omission).
+func TestConsoleHostContextForm(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not installed; skipping console form test")
+	}
+	out, err := exec.Command(node, filepath.Join("web", "hostctx_form_test.mjs")).CombinedOutput()
+	if err != nil {
+		t.Fatalf("node internal/web/hostctx_form_test.mjs: %v\n%s", err, out)
+	}
+	if !strings.Contains(string(out), "hostctx form: ok") {
+		t.Fatalf("unexpected form test output: %s", out)
+	}
+}
+
 // TestConsoleE2E drives every Phase 2 + bulk-dismiss REST/UI contract the
 // console depends on against a live httptest.Server (embedded assets included).
 func TestConsoleE2E(t *testing.T) {

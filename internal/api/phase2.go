@@ -29,6 +29,7 @@ func (s *Server) registerPhase2(mux *http.ServeMux) {
 	s.registerDynamicTriage(mux)
 	mux.HandleFunc("POST /api/v1/hosts/{network_id}/{host_id}/merge", s.handleMergeHost)
 	mux.HandleFunc("POST /api/v1/hosts/{network_id}/{host_id}/profile", s.handleUpdateHost)
+	mux.HandleFunc("PUT /api/v1/hosts/{network_id}/{host_id}/context", s.handlePutHostContext)
 }
 
 func (s *Server) authenticate(w http.ResponseWriter, r *http.Request) (*authz.Principal, bool) {
@@ -82,6 +83,12 @@ func decodeBody(w http.ResponseWriter, r *http.Request, dst any) bool {
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(dst); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid json body: "+err.Error())
+		return false
+	}
+	// Exactly one JSON value: `{...} {}` or trailing garbage is rejected
+	// before any mutation or audit happens.
+	if _, err := dec.Token(); err != io.EOF {
+		writeError(w, http.StatusBadRequest, "invalid json body: unexpected data after the JSON value")
 		return false
 	}
 	return true

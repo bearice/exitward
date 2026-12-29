@@ -110,6 +110,11 @@ type Store interface {
 	UpsertActiveReview(ctx context.Context, r ReviewItemRecord) (created bool, item *ReviewItemRecord, err error)
 	CountActiveReviews(ctx context.Context, networkID, hostID string) (int, error)
 	ListReviewItems(ctx context.Context, q ReviewQuery) ([]ReviewItemRecord, error)
+	// CountReviewItems counts every row matching q's filters (cursor, limit
+	// and offset are ignored).
+	CountReviewItems(ctx context.Context, q ReviewQuery) (int, error)
+	// SummarizeReviews returns exact aggregate counts over q's review items.
+	SummarizeReviews(ctx context.Context, q ReviewSummaryQuery) (*ReviewSummary, error)
 	GetReviewDetail(ctx context.Context, networkIDs []string, reviewID string) (*ReviewDetail, error)
 
 	InsertAssessment(ctx context.Context, a AssessmentRecord) error
@@ -176,8 +181,18 @@ type PolicyTx interface {
 	ListHosts(ctx context.Context, networkID string) ([]HostRecord, error)
 	GetHost(ctx context.Context, networkID, hostID string) (*HostRecord, error)
 	SetHostPosture(ctx context.Context, networkID, hostID, mode string, protected bool, autonomy string, at time.Time) error
-	// SetHostProfile sets operator-owned display_name/role/notes (name_source=operator).
-	SetHostProfile(ctx context.Context, networkID, hostID, displayName, role, notes string, at time.Time) error
+	// SetHostProfile sets operator-owned display_name/role/notes (name_source=operator)
+	// and advances updated_at. A notes change also advances context_version
+	// (and context_updated_at/by): notes are shared with the host context
+	// editor, so its expected_context_version precondition catches the edit.
+	SetHostProfile(ctx context.Context, networkID, hostID, displayName, role, notes, by string, at time.Time) error
+	// SetHostContext replaces the structured advisory context (and, when
+	// setNotes, the legacy notes) with compare-and-set on context_version,
+	// incrementing it and advancing updated_at (so the profile editor's
+	// expected_updated_at precondition catches the edit). Returns false when
+	// the version no longer matches.
+	// It never touches policy rules, state_version, or revisions.
+	SetHostContext(ctx context.Context, networkID, hostID, contextJSON string, setNotes bool, notes string, expectedVersion int64, by string, at time.Time) (bool, error)
 	// MergeHost folds every row owned by sourceID (address bindings, baselines,
 	// reviews, flows, DNS observations, external signals, host-scoped policy
 	// rules) into targetID and deletes the source host. Colliding baselines are

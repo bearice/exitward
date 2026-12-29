@@ -15,6 +15,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/bearice/exitward/internal/domain"
+	"github.com/bearice/exitward/internal/hostctx"
 )
 
 type ServerConfig struct {
@@ -275,16 +276,20 @@ type NetworkConfig struct {
 }
 
 type StaticHostConfig struct {
-	ID            string   `yaml:"id"`
-	NetworkID     string   `yaml:"network_id"`
-	DisplayName   string   `yaml:"display_name"`
-	Role          string   `yaml:"role"`
-	Mode          string   `yaml:"mode"`
-	Protected     bool     `yaml:"protected"`
-	AgentAutonomy string   `yaml:"agent_autonomy"`
-	Notes         string   `yaml:"notes"`
-	IPs           []string `yaml:"ips"`
-	MAC           string   `yaml:"mac"`
+	ID            string `yaml:"id"`
+	NetworkID     string `yaml:"network_id"`
+	DisplayName   string `yaml:"display_name"`
+	Role          string `yaml:"role"`
+	Mode          string `yaml:"mode"`
+	Protected     bool   `yaml:"protected"`
+	AgentAutonomy string `yaml:"agent_autonomy"`
+	Notes         string `yaml:"notes"`
+	// Context is optional structured advisory host context seeded into the
+	// DB only while the host has never been edited at runtime
+	// (context_version 0); runtime edits always win over YAML afterwards.
+	Context *hostctx.Context `yaml:"context"`
+	IPs     []string         `yaml:"ips"`
+	MAC     string           `yaml:"mac"`
 	// MACs lists additional NIC MACs (multi-homed hosts); MAC stays supported.
 	MACs []string `yaml:"macs"`
 	// CIDRs attributes every source address inside these prefixes to this host
@@ -372,11 +377,15 @@ type LLMConfig struct {
 	StructuredOutputMode string `yaml:"structured_output_mode"` // "json_schema" | "json_object" | "prompt_json"
 	AllowModeFallback    bool   `yaml:"allow_mode_fallback"`
 	IncludeHostNotes     bool   `yaml:"include_host_notes"` // default false (notes redacted unless explicitly opted in)
-	TimeoutSec           int    `yaml:"timeout_sec"`
-	MaxOutputTokens      int    `yaml:"max_output_tokens"`
-	DailyBudgetRequests  int    `yaml:"daily_budget_requests"`
-	WorkerIntervalSec    int    `yaml:"worker_interval_sec"` // background triage poll interval (default 60s)
-	WorkerBatchSize      int    `yaml:"worker_batch_size"`   // reviews assessed per tick (default 5)
+	// IncludeHostContext (default false) adds a bounded copy of the
+	// structured host context to LLM prompts; include_host_notes also
+	// enables it. Both are privacy opt-ins.
+	IncludeHostContext  bool `yaml:"include_host_context"`
+	TimeoutSec          int  `yaml:"timeout_sec"`
+	MaxOutputTokens     int  `yaml:"max_output_tokens"`
+	DailyBudgetRequests int  `yaml:"daily_budget_requests"`
+	WorkerIntervalSec   int  `yaml:"worker_interval_sec"` // background triage poll interval (default 60s)
+	WorkerBatchSize     int  `yaml:"worker_batch_size"`   // reviews assessed per tick (default 5)
 }
 
 type AgentConfig struct {
@@ -1031,6 +1040,11 @@ func (c *ServerConfig) validateStaticHosts(knownNets map[string]struct{}) error 
 		if len(knownNets) > 0 {
 			if _, ok := knownNets[sh.NetworkID]; !ok {
 				return fmt.Errorf("static_hosts[%d] references unknown network_id %q", i, sh.NetworkID)
+			}
+		}
+		if sh.Context != nil {
+			if err := hostctx.Normalize(sh.Context); err != nil {
+				return fmt.Errorf("static_hosts[%d] (%s) context: %w", i, id, err)
 			}
 		}
 		k := netKey{sh.NetworkID, id}

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/bearice/exitward/internal/authz"
+	"github.com/bearice/exitward/internal/hostctx"
 	"github.com/bearice/exitward/internal/policy"
 	"github.com/bearice/exitward/internal/store"
 )
@@ -17,7 +18,12 @@ import (
 // confirmation returns code -32010 with the preview (incl. token) as data.
 func toolError(err error) *rpcError {
 	var cre *policy.ConfirmationRequiredError
+	var typeErr *json.UnmarshalTypeError
+	var syntaxErr *json.SyntaxError
 	switch {
+	case errors.As(err, &typeErr), errors.As(err, &syntaxErr):
+		// Argument decoding failures are JSON-RPC Invalid Params.
+		return &rpcError{Code: -32602, Message: "invalid params: " + err.Error()}
 	case errors.As(err, &cre):
 		return &rpcError{Code: -32010, Message: err.Error() + "; re-call with confirmation_token from data.confirmation_token", Data: cre.Preview}
 	case errors.Is(err, authz.ErrForbidden), errors.Is(err, authz.ErrUnauthenticated), errors.Is(err, policy.ErrProtectedHost), errors.Is(err, policy.ErrProtectedMerge):
@@ -26,7 +32,7 @@ func toolError(err error) *rpcError {
 		errors.Is(err, policy.ErrConfirmationInvalid), errors.Is(err, store.ErrNonceReused), errors.Is(err, policy.ErrDenyShadow),
 		errors.Is(err, policy.ErrHostChanged), errors.Is(err, policy.ErrSelectionChanged):
 		return &rpcError{Code: -32009, Message: err.Error()}
-	case errors.Is(err, policy.ErrInvalid), errors.Is(err, policy.ErrRenewalCap):
+	case errors.Is(err, policy.ErrInvalid), errors.Is(err, policy.ErrRenewalCap), errors.Is(err, errInvalidArgs), errors.Is(err, hostctx.ErrInvalid):
 		return &rpcError{Code: -32602, Message: err.Error()}
 	}
 	return &rpcError{Code: -32000, Message: err.Error()}
