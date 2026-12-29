@@ -21,6 +21,12 @@ var (
 	ErrIdempotencyConflict = errors.New("idempotency key reused with a different request digest")
 	ErrStaleReview         = errors.New("review item changed (version or evidence_digest mismatch) or is no longer active")
 	ErrNonceReused         = errors.New("confirmation token already consumed")
+
+	// ErrBindingConflict: an IP / MAC / CIDR an operator tried to assign is
+	// already owned by (or overlaps one owned by) another host.
+	ErrBindingConflict = errors.New("binding is owned by another host")
+	// ErrHostExists: create_host with an id already present in the network.
+	ErrHostExists = errors.New("host already exists")
 )
 
 type AgentRecord struct {
@@ -62,8 +68,15 @@ type HostRecord struct {
 
 type HostSummary struct {
 	HostRecord
-	ActiveIPs      []string `json:"active_ips"`
-	ActiveMACs     []string `json:"active_macs,omitempty"`
+	ActiveIPs  []string `json:"active_ips"`
+	ActiveMACs []string `json:"active_macs,omitempty"`
+	// Operator-managed (or static_hosts-seeded) bindings, populated by
+	// single-host reads (GetHostSummary): open static_inventory IPs, MAC
+	// ownership entries (host_mac_aliases with source static_inventory /
+	// operator) and CIDR-mapped prefixes (host_cidr_bindings), each sorted.
+	StaticIPs      []string `json:"static_ips,omitempty"`
+	MACs           []string `json:"macs,omitempty"`
+	CIDRs          []string `json:"cidrs,omitempty"`
 	BaselineCount  int      `json:"baseline_count"`
 	PendingReviews int      `json:"pending_reviews"`
 }
@@ -681,6 +694,7 @@ type MergeHostStats struct {
 	ReviewsRebound   int64 `json:"reviews_rebound"`
 	AliasesRecorded  int64 `json:"mac_aliases_recorded"`
 	ExemptionsMoved  int64 `json:"flow_exemptions_moved"`
+	CIDRsMoved       int64 `json:"cidr_bindings_moved"`
 	SourceHostDelete bool  `json:"source_host_deleted"`
 	// ContextInherited is true when the target had no runtime-edited host
 	// context (context_version 0) and inherited the source's context.
@@ -794,3 +808,31 @@ type AgentAlertFilterQuery struct {
 	IncludeInactive bool
 	Limit           int
 }
+
+// HostCIDRBinding maps a canonical masked prefix onto the logical host that
+// owns every address inside it (cidr_map / pod networks), migration 0010.
+type HostCIDRBinding struct {
+	NetworkID string    `json:"network_id"`
+	CIDR      string    `json:"cidr"`
+	HostID    string    `json:"host_id"`
+	Source    string    `json:"source"` // static_inventory | operator
+	CreatedAt time.Time `json:"created_at"`
+	CreatedBy string    `json:"created_by,omitempty"`
+}
+
+// HostMACAlias records durable MAC ownership (host_mac_aliases). Source is
+// merge (a merged-away mac-* device), static_inventory (seeded from
+// static_hosts) or operator (set_host_bindings / create_host).
+type HostMACAlias struct {
+	NetworkID string `json:"network_id"`
+	MAC       string `json:"mac"`
+	HostID    string `json:"host_id"`
+	Source    string `json:"source"`
+}
+
+// Binding sources managed by operators / the static_hosts seed.
+const (
+	BindingSourceStatic   = "static_inventory"
+	BindingSourceOperator = "operator"
+	BindingSourceMerge    = "merge"
+)

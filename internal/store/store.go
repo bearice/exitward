@@ -34,8 +34,18 @@ type Store interface {
 	// only for hosts whose name is still auto/dhcp-owned and whose posture is
 	// not operator-locked (mode_locked = 0). Returns true when a row changed.
 	SetObservedHostName(ctx context.Context, networkID, hostID, name string, at time.Time) (bool, error)
-	// LookupMACAlias returns the host a merged mac-* host's MAC now belongs to (ErrNotFound if none).
+	// LookupMACAlias returns the host that durably owns mac (a merged mac-*
+	// device, a static_hosts seed or an operator assignment; ErrNotFound if none).
 	LookupMACAlias(ctx context.Context, networkID, mac string) (string, error)
+	// ListHostCIDRBindings returns every CIDR-mapped host prefix of a network
+	// (host_cidr_bindings). The correlator loads it at most once per batch.
+	ListHostCIDRBindings(ctx context.Context, networkID string) ([]HostCIDRBinding, error)
+	// SeedHostCIDRBinding inserts a static_hosts[].cidrs prefix if absent; an
+	// existing binding (operator-owned or otherwise) is never modified.
+	SeedHostCIDRBinding(ctx context.Context, b HostCIDRBinding) error
+	// SeedHostMACAlias records static_hosts MAC ownership if absent; an
+	// existing alias (merge / operator) is never modified.
+	SeedHostMACAlias(ctx context.Context, a HostMACAlias, at time.Time) error
 	// CurrentHost returns hostID's record, following host_merges tombstones
 	// when the host was merged away (ErrNotFound when neither exists).
 	CurrentHost(ctx context.Context, networkID, hostID string) (*HostRecord, error)
@@ -185,7 +195,33 @@ type PolicyTx interface {
 	// and advances updated_at. A notes change also advances context_version
 	// (and context_updated_at/by): notes are shared with the host context
 	// editor, so its expected_context_version precondition catches the edit.
-	SetHostProfile(ctx context.Context, networkID, hostID, displayName, role, notes, by string, at time.Time) error
+	// protected is written as given (callers pass the current value to keep it).
+	SetHostProfile(ctx context.Context, networkID, hostID, displayName, role, notes string, protected bool, by string, at time.Time) error
+	// CreateHost inserts an operator-created host (name_source=operator).
+	// A non-empty context or notes starts at context_version 1. ErrHostExists
+	// when the id is taken.
+	CreateHost(ctx context.Context, h HostRecord, by string) error
+	// TouchHost advances updated_at (optimistic-concurrency token).
+	TouchHost(ctx context.Context, networkID, hostID string, at time.Time) error
+	// ListCIDRBindings returns the network's host_cidr_bindings.
+	ListCIDRBindings(ctx context.Context, networkID string) ([]HostCIDRBinding, error)
+	// ListMACAliases returns the network's host_mac_aliases.
+	ListMACAliases(ctx context.Context, networkID string) ([]HostMACAlias, error)
+	// ListOpenBindings returns open (valid_to IS NULL) address bindings whose
+	// ip is in ips or whose mac is in macs.
+	ListOpenBindings(ctx context.Context, networkID string, ips, macs []string) ([]AddressBinding, error)
+	// ListHostStaticIPs returns hostID's open static_inventory addresses.
+	ListHostStaticIPs(ctx context.Context, networkID, hostID string) ([]string, error)
+	// ReplaceHostStaticIPs makes ips exactly hostID's open static_inventory
+	// addresses at `at`: removed ones are closed, new ones are bound (taking
+	// over provisional unknown-* bindings; callers must reject other owners).
+	ReplaceHostStaticIPs(ctx context.Context, networkID, hostID string, ips []string, at time.Time) error
+	// ReplaceHostMACs makes macs exactly hostID's static_inventory/operator
+	// MAC aliases (new rows get source=operator; merge aliases are kept).
+	ReplaceHostMACs(ctx context.Context, networkID, hostID string, macs []string, at time.Time) error
+	// ReplaceHostCIDRs makes cidrs exactly hostID's host_cidr_bindings
+	// (new rows get source=operator).
+	ReplaceHostCIDRs(ctx context.Context, networkID, hostID string, cidrs []string, by string, at time.Time) error
 	// SetHostContext replaces the structured advisory context (and, when
 	// setNotes, the legacy notes) with compare-and-set on context_version,
 	// incrementing it and advancing updated_at (so the profile editor's

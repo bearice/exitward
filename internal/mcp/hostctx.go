@@ -36,7 +36,7 @@ const responseBudget = maxResponseBytes - 64
 // update_host_context is visible to triage or policy_admin tokens.
 func (s *Server) hostContextTools(p *authz.Principal) []map[string]any {
 	tools := []map[string]any{
-		toolDef("get_host", "Get one host: full record, structured advisory context (summary, os, owner, tags, services, expected_egress, triage_guidance), context_version, active IPs/MACs, and baseline/pending-review counts. Follows host merges.", map[string]any{
+		toolDef("get_host", "Get one host: full record, structured advisory context (summary, os, owner, tags, services, expected_egress, triage_guidance), context_version, active IPs/MACs, operator-managed static_ips / macs / cidrs (CIDR-mapped prefixes), and baseline/pending-review counts. Follows host merges.", map[string]any{
 			"network_id": map[string]any{"type": "string"},
 			"host_id":    map[string]any{"type": "string"},
 		}, []string{"network_id", "host_id"}),

@@ -48,7 +48,7 @@ func invalidf(format string, args ...any) error {
 
 var (
 	validSources = map[string]bool{"suricata": true, "crowdsec": true, "generic": true}
-	validRoles   = map[string]bool{"server": true, "workstation": true, "infra": true, "iot": true, "container": true, "vpn_client": true, "unknown": true}
+	validRoles   = map[string]bool{"server": true, "workstation": true, "mobile": true, "infra": true, "iot": true, "container": true, "vpn_client": true, "unknown": true}
 	validProtos  = map[string]bool{"tcp": true, "udp": true, "icmp": true, "icmpv6": true}
 	// ProtectedRoles are role scopes whose suppressions require two-step confirmation.
 	protectedRoles = map[string]bool{"infra": true, "iot": true, "server": true}

@@ -29,6 +29,8 @@ func (s *Server) registerPhase2(mux *http.ServeMux) {
 	s.registerDynamicTriage(mux)
 	mux.HandleFunc("POST /api/v1/hosts/{network_id}/{host_id}/merge", s.handleMergeHost)
 	mux.HandleFunc("POST /api/v1/hosts/{network_id}/{host_id}/profile", s.handleUpdateHost)
+	mux.HandleFunc("POST /api/v1/hosts", s.handleCreateHost)
+	mux.HandleFunc("PUT /api/v1/hosts/{network_id}/{host_id}/bindings", s.handleSetHostBindings)
 	mux.HandleFunc("PUT /api/v1/hosts/{network_id}/{host_id}/context", s.handlePutHostContext)
 }
 
@@ -134,7 +136,8 @@ func writePolicyError(w http.ResponseWriter, err error) {
 		writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"error": err.Error(), "code": "renewal_cap"})
 	case errors.Is(err, store.ErrIdempotencyConflict), errors.Is(err, store.ErrStaleReview), errors.Is(err, store.ErrStateConflict),
 		errors.Is(err, policy.ErrConfirmationInvalid), errors.Is(err, store.ErrNonceReused), errors.Is(err, policy.ErrDenyShadow),
-		errors.Is(err, policy.ErrHostChanged), errors.Is(err, policy.ErrSelectionChanged):
+		errors.Is(err, policy.ErrHostChanged), errors.Is(err, policy.ErrSelectionChanged),
+		errors.Is(err, store.ErrBindingConflict), errors.Is(err, store.ErrHostExists):
 		writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error(), "code": errCode(err)})
 	default:
 		writeError(w, http.StatusInternalServerError, err.Error())
@@ -161,6 +164,10 @@ func errCode(err error) string {
 		return "confirmation_reused"
 	case errors.Is(err, policy.ErrDenyShadow):
 		return "deny_shadow"
+	case errors.Is(err, store.ErrBindingConflict):
+		return "binding_conflict"
+	case errors.Is(err, store.ErrHostExists):
+		return "host_exists"
 	case errors.Is(err, authz.ErrForbidden):
 		return "forbidden"
 	}
@@ -193,6 +200,7 @@ func (s *Server) handleWhoAmI(w http.ResponseWriter, r *http.Request) {
 			"policy_writes":       s.policy != nil,
 			"signal_suppressions": s.policy != nil,
 			"dynamic_triage":      s.policy != nil,
+			"dynamic_hosts":       s.policy != nil,
 			"bulk_review_dismiss": s.policy != nil,
 			"enrichment":          s.enricher != nil,
 			"llm_triage":          s.cfg.LLM.Enabled,
@@ -528,12 +536,13 @@ func (s *Server) handleMergeHost(w http.ResponseWriter, r *http.Request) {
 type hostProfileBody struct {
 	DisplayName       *string    `json:"display_name,omitempty"`
 	Role              string     `json:"role,omitempty"`
+	Protected         *bool      `json:"protected,omitempty"`
 	Notes             *string    `json:"notes,omitempty"`
 	ExpectedUpdatedAt *time.Time `json:"expected_updated_at,omitempty"`
 	writeMeta
 }
 
-// handleUpdateHost renames / re-roles / annotates an observed host.
+// handleUpdateHost renames / re-roles / (un)protects / annotates any host.
 func (s *Server) handleUpdateHost(w http.ResponseWriter, r *http.Request) {
 	p, ok := s.authenticate(w, r)
 	if !ok || !s.requirePolicy(w) || !s.checkWriteOrigin(w, r) {
@@ -546,7 +555,59 @@ func (s *Server) handleUpdateHost(w http.ResponseWriter, r *http.Request) {
 	req := policy.Request{
 		Operation: policy.OpUpdateHost,
 		NetworkID: r.PathValue("network_id"),
-		Profile:   &policy.HostProfileSpec{HostID: r.PathValue("host_id"), DisplayName: body.DisplayName, Role: body.Role, Notes: body.Notes, ExpectedUpdatedAt: body.ExpectedUpdatedAt},
+		Profile: &policy.HostProfileSpec{HostID: r.PathValue("host_id"), DisplayName: body.DisplayName, Role: body.Role, Protected: body.Protected,
+			Notes: body.Notes, ExpectedUpdatedAt: body.ExpectedUpdatedAt},
+	}
+	body.writeMeta.apply(r, &req)
+	s.applyAndRespond(w, r, p, req, http.StatusOK)
+}
+
+type hostCreateBody struct {
+	NetworkID string `json:"network_id"`
+	policy.HostCreateSpec
+	writeMeta
+}
+
+// handleCreateHost creates an operator-managed host (mode_admin).
+func (s *Server) handleCreateHost(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.authenticate(w, r)
+	if !ok || !s.requirePolicy(w) || !s.checkWriteOrigin(w, r) {
+		return
+	}
+	var body hostCreateBody
+	if !decodeBody(w, r, &body) {
+		return
+	}
+	spec := body.HostCreateSpec
+	req := policy.Request{Operation: policy.OpCreateHost, NetworkID: body.NetworkID, Create: &spec}
+	body.writeMeta.apply(r, &req)
+	s.applyAndRespond(w, r, p, req, http.StatusCreated)
+}
+
+type hostBindingsBody struct {
+	IPs               *[]string  `json:"ips,omitempty"`
+	MACs              *[]string  `json:"macs,omitempty"`
+	CIDRs             *[]string  `json:"cidrs,omitempty"`
+	ExpectedUpdatedAt *time.Time `json:"expected_updated_at,omitempty"`
+	writeMeta
+}
+
+// handleSetHostBindings replaces a host's operator-managed IPs / MACs / CIDRs
+// (an omitted kind is left untouched; [] clears it). mode_admin.
+func (s *Server) handleSetHostBindings(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.authenticate(w, r)
+	if !ok || !s.requirePolicy(w) || !s.checkWriteOrigin(w, r) {
+		return
+	}
+	var body hostBindingsBody
+	if !decodeBody(w, r, &body) {
+		return
+	}
+	req := policy.Request{
+		Operation: policy.OpSetHostBindings,
+		NetworkID: r.PathValue("network_id"),
+		Bindings: &policy.HostBindingsSpec{HostID: r.PathValue("host_id"), IPs: body.IPs, MACs: body.MACs, CIDRs: body.CIDRs,
+			ExpectedUpdatedAt: body.ExpectedUpdatedAt},
 	}
 	body.writeMeta.apply(r, &req)
 	s.applyAndRespond(w, r, p, req, http.StatusOK)

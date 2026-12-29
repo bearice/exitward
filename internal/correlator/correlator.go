@@ -96,11 +96,14 @@ type Engine struct {
 	cfg          *config.ServerConfig
 	networkCIDRs map[string][]netip.Prefix
 	macToHost    map[string]map[string]string // network_id -> lowercase MAC -> host_id
-	cidrHosts    map[string][]cidrHost        // network_id -> cidr_map, most-specific first
-	ignoreSIDs   map[int]struct{}
-	exempt       []dyntriage.CompiledExemption // static YAML triage.exempt_flows (read-only fallback)
-	triageYAML   dyntriage.Effective           // static YAML triage defaults
-	networkIDs   []string
+	// cidrHosts holds the static_hosts[].cidrs YAML seed (fallback only):
+	// host_cidr_bindings in the DB is authoritative and is merged on top of
+	// it once per ingest batch (see cidrHostsFor).
+	cidrHosts  map[string][]cidrHost // network_id -> cidr_map, most-specific first
+	ignoreSIDs map[int]struct{}
+	exempt     []dyntriage.CompiledExemption // static YAML triage.exempt_flows (read-only fallback)
+	triageYAML dyntriage.Effective           // static YAML triage defaults
+	networkIDs []string
 	// tiNetworks lists networks with a read-only external decision feed
 	// (crowdsec_lapi); ti_hit lookups are skipped entirely elsewhere.
 	tiNetworks map[string]struct{}
@@ -141,13 +144,7 @@ func New(st store.Store, cfg *config.ServerConfig) *Engine {
 		}
 	}
 	for nid := range cidrHosts {
-		list := cidrHosts[nid]
-		sort.SliceStable(list, func(i, j int) bool {
-			if list[i].prefix.Bits() != list[j].prefix.Bits() {
-				return list[i].prefix.Bits() > list[j].prefix.Bits()
-			}
-			return list[i].prefix.String() < list[j].prefix.String()
-		})
+		sortCIDRHosts(cidrHosts[nid])
 	}
 	ignoreSIDs := make(map[int]struct{}, len(cfg.Triage.IgnoreAlertSIDs))
 	for _, sid := range cfg.Triage.IgnoreAlertSIDs {
@@ -240,6 +237,28 @@ func (e *Engine) SeedStaticInventory(ctx context.Context) error {
 					return fmt.Errorf("bind host %s ip %s: %w", sh.ID, addr.String(), err)
 				}
 			}
+			// Durable MAC ownership and CIDR-mapped prefixes: insert-if-absent,
+			// so operator changes are never overwritten and emptying
+			// static_hosts later loses nothing.
+			for _, raw := range sh.AllMACs() {
+				m, ok := domain.NormalizeUnicastMAC(raw)
+				if !ok {
+					continue
+				}
+				if err := e.store.SeedHostMACAlias(txCtx, store.HostMACAlias{NetworkID: sh.NetworkID, MAC: m, HostID: sh.ID, Source: store.BindingSourceStatic}, now); err != nil {
+					return fmt.Errorf("seed host %s mac %s: %w", sh.ID, m, err)
+				}
+			}
+			for _, raw := range sh.CIDRs {
+				p, err := store.NormalizeCIDR(raw)
+				if err != nil {
+					return fmt.Errorf("seed host %s: %w", sh.ID, err)
+				}
+				if err := e.store.SeedHostCIDRBinding(txCtx, store.HostCIDRBinding{NetworkID: sh.NetworkID, CIDR: p.String(), HostID: sh.ID,
+					Source: store.BindingSourceStatic, CreatedAt: now, CreatedBy: "static_hosts"}); err != nil {
+					return fmt.Errorf("seed host %s cidr %s: %w", sh.ID, p, err)
+				}
+			}
 		}
 		return nil
 	})
@@ -267,6 +286,9 @@ func (e *Engine) ProcessBatch(ctx context.Context, agent *authz.AgentPrincipal, 
 		// DB flow exemptions and per-network triage settings follow the same
 		// lazy once-per-batch discipline (no per-event queries).
 		txCtx = withBatchTriage(txCtx)
+		// DB CIDR-mapped hosts: loaded lazily at most once per batch too, so
+		// operator-created/updated CIDR hosts apply on the next batch.
+		txCtx = withBatchCIDRs(txCtx)
 		// Enrichment lookups are queued only after the batch commits so the
 		// enricher never observes (or races) uncommitted baselines/reviews.
 		pend.reset()
@@ -357,14 +379,15 @@ func (e *Engine) processEvent(ctx context.Context, agent *authz.AgentPrincipal, 
 		if !ok {
 			return nil
 		}
-		hostID := e.macToHost[agent.NetworkID][mac]
+		// Durable MAC ownership in the DB (static_hosts seed, operator
+		// assignment, or a merged-away mac-* device) wins; the in-memory
+		// static_hosts map is only a fallback for unseeded MACs.
+		hostID, err := e.store.LookupMACAlias(ctx, agent.NetworkID, mac)
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
+			return err
+		}
 		if hostID == "" {
-			// A merged-away mac-* device keeps resolving to its merge target.
-			alias, err := e.store.LookupMACAlias(ctx, agent.NetworkID, mac)
-			if err != nil && !errors.Is(err, store.ErrNotFound) {
-				return err
-			}
-			hostID = alias
+			hostID = e.macToHost[agent.NetworkID][mac]
 		}
 		if ev.HostBinding.Withdrawn {
 			// Close only the lease owner's open binding; never create hosts.
@@ -378,15 +401,18 @@ func (e *Engine) processEvent(ctx context.Context, agent *authz.AgentPrincipal, 
 		if hostID == "" {
 			// Operator-declared cidr_map ranges (pod / VPN pools) own their
 			// addresses; never fan them out into per-MAC hosts.
-			if _, mapped := e.matchCIDRHost(agent.NetworkID, addr); mapped {
+			_, mapped, err := e.matchCIDRHost(ctx, agent.NetworkID, addr)
+			if err != nil {
+				return err
+			}
+			if mapped {
 				return nil
 			}
-			var err error
 			if hostID, err = e.ensureMACHost(ctx, agent.NetworkID, mac, ev.HostBinding.Hostname, obsAt); err != nil || hostID == "" {
 				return err
 			}
 		}
-		err := e.store.BindHostAddress(ctx, store.AddressBinding{
+		err = e.store.BindHostAddress(ctx, store.AddressBinding{
 			NetworkID:            agent.NetworkID,
 			IP:                   addr.String(),
 			HostID:               hostID,
@@ -1072,6 +1098,7 @@ func (e *Engine) reconcileTx(ctx context.Context, entries []*pendingRawFlow) err
 	pend := &pendingEnrichments{}
 	err := e.store.WithBatchTx(ctx, func(txCtx context.Context) error {
 		txCtx = withBatchTriage(txCtx)
+		txCtx = withBatchCIDRs(txCtx)
 		pend.reset()
 		txCtx = context.WithValue(txCtx, pendingEnrichKey{}, pend)
 		for _, entry := range entries {
@@ -1238,22 +1265,90 @@ func intSliceContains(list []int, target int) bool {
 	return false
 }
 
-// matchCIDRHost returns the most-specific static_hosts[].cidrs owner of addr.
-func (e *Engine) matchCIDRHost(networkID string, addr netip.Addr) (string, bool) {
-	for _, ch := range e.cidrHosts[networkID] {
+// matchCIDRHost returns the most-specific CIDR-mapped owner of addr
+// (host_cidr_bindings merged over the static_hosts YAML seed).
+func (e *Engine) matchCIDRHost(ctx context.Context, networkID string, addr netip.Addr) (string, bool, error) {
+	list, err := e.cidrHostsFor(ctx, networkID)
+	if err != nil {
+		return "", false, err
+	}
+	for _, ch := range list {
 		if ch.prefix.Contains(addr) {
-			return ch.hostID, true
+			return ch.hostID, true, nil
 		}
 	}
-	return "", false
+	return "", false, nil
+}
+
+func sortCIDRHosts(list []cidrHost) {
+	sort.SliceStable(list, func(i, j int) bool {
+		if list[i].prefix.Bits() != list[j].prefix.Bits() {
+			return list[i].prefix.Bits() > list[j].prefix.Bits()
+		}
+		if c := list[i].prefix.Addr().Compare(list[j].prefix.Addr()); c != 0 {
+			return c < 0
+		}
+		return list[i].hostID < list[j].hostID
+	})
+}
+
+type batchCIDRsKey struct{}
+
+// batchCIDRs caches each network's merged CIDR host list for one batch.
+type batchCIDRs struct {
+	byNetwork map[string][]cidrHost
+}
+
+func withBatchCIDRs(ctx context.Context) context.Context {
+	return context.WithValue(ctx, batchCIDRsKey{}, &batchCIDRs{})
+}
+
+// cidrHostsFor returns the network's CIDR-mapped hosts, longest prefix
+// first: DB host_cidr_bindings (authoritative on an exact prefix) merged with
+// the static_hosts YAML seed. The DB is queried at most once per batch.
+func (e *Engine) cidrHostsFor(ctx context.Context, networkID string) ([]cidrHost, error) {
+	cache, _ := ctx.Value(batchCIDRsKey{}).(*batchCIDRs)
+	if cache != nil {
+		if list, ok := cache.byNetwork[networkID]; ok {
+			return list, nil
+		}
+	}
+	rows, err := e.store.ListHostCIDRBindings(ctx, networkID)
+	if err != nil {
+		return nil, err
+	}
+	seen := make(map[netip.Prefix]bool, len(rows))
+	list := make([]cidrHost, 0, len(rows)+len(e.cidrHosts[networkID]))
+	for _, b := range rows {
+		p, err := store.NormalizeCIDR(b.CIDR)
+		if err != nil || seen[p] {
+			continue
+		}
+		seen[p] = true
+		list = append(list, cidrHost{prefix: p, hostID: b.HostID})
+	}
+	for _, ch := range e.cidrHosts[networkID] {
+		if !seen[ch.prefix] {
+			seen[ch.prefix] = true
+			list = append(list, ch)
+		}
+	}
+	sortCIDRHosts(list)
+	if cache != nil {
+		if cache.byNetwork == nil {
+			cache.byNetwork = make(map[string][]cidrHost)
+		}
+		cache.byNetwork[networkID] = list
+	}
+	return list, nil
 }
 
 // resolveCIDRHost attributes addr to its cidr_map host in memory (no per-IP
 // bindings). Returns nil, nil when no prefix matches.
 func (e *Engine) resolveCIDRHost(ctx context.Context, networkID string, addr netip.Addr) (*store.HostRecord, error) {
-	hostID, ok := e.matchCIDRHost(networkID, addr)
-	if !ok {
-		return nil, nil
+	hostID, ok, err := e.matchCIDRHost(ctx, networkID, addr)
+	if err != nil || !ok {
+		return nil, err
 	}
 	h, err := e.store.GetHost(ctx, networkID, hostID)
 	if errors.Is(err, store.ErrNotFound) {

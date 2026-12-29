@@ -12,6 +12,7 @@ import (
 	"github.com/bearice/exitward/internal/config"
 	"github.com/bearice/exitward/internal/domain"
 	"github.com/bearice/exitward/internal/eval"
+	"github.com/bearice/exitward/internal/hostctx"
 	"github.com/bearice/exitward/internal/protocol"
 	"github.com/bearice/exitward/internal/store"
 )
@@ -25,6 +26,11 @@ const (
 	OpResolveReview = "resolve_review"
 	OpMergeHost     = "merge_host"
 	OpUpdateHost    = "update_host"
+	// OpCreateHost creates an operator-managed host (optionally with static
+	// IPs, MAC ownership and CIDR-mapped prefixes).
+	OpCreateHost = "create_host"
+	// OpSetHostBindings replaces a host's operator-managed IPs / MACs / CIDRs.
+	OpSetHostBindings = "set_host_bindings"
 )
 
 // Review resolution actions.
@@ -70,6 +76,8 @@ type Request struct {
 	Review       *ReviewResolutionSpec `json:"review,omitempty"`
 	Merge        *HostMergeSpec        `json:"merge,omitempty"`
 	Profile      *HostProfileSpec      `json:"profile,omitempty"`
+	Create       *HostCreateSpec       `json:"create,omitempty"`
+	Bindings     *HostBindingsSpec     `json:"bindings,omitempty"`
 	Reason       string                `json:"reason,omitempty"`
 	AssessmentID string                `json:"assessment_id,omitempty"`
 
@@ -103,13 +111,40 @@ type HostMergeSpec struct {
 	TargetHostID string `json:"target_host_id"`
 }
 
-// HostProfileSpec renames / re-roles / annotates (claims) an observed host.
-// Nil fields are left unchanged.
+// HostProfileSpec renames / re-roles / (un)protects / annotates any host
+// (static-seeded or observed). Nil fields are left unchanged.
 type HostProfileSpec struct {
 	HostID      string  `json:"host_id"`
 	DisplayName *string `json:"display_name,omitempty"`
 	Role        string  `json:"role,omitempty"`
+	Protected   *bool   `json:"protected,omitempty"`
 	Notes       *string `json:"notes,omitempty"`
+	// ExpectedUpdatedAt, when set, must equal the host's current updated_at.
+	ExpectedUpdatedAt *time.Time `json:"expected_updated_at,omitempty"`
+}
+
+// HostCreateSpec creates an operator-managed host.
+type HostCreateSpec struct {
+	HostID        string           `json:"host_id"`
+	DisplayName   string           `json:"display_name,omitempty"`
+	Role          string           `json:"role,omitempty"`
+	Mode          string           `json:"mode,omitempty"`
+	Protected     bool             `json:"protected,omitempty"`
+	AgentAutonomy string           `json:"agent_autonomy,omitempty"`
+	IPs           []string         `json:"ips,omitempty"`
+	MACs          []string         `json:"macs,omitempty"`
+	CIDRs         []string         `json:"cidrs,omitempty"`
+	Notes         string           `json:"notes,omitempty"`
+	Context       *hostctx.Context `json:"context,omitempty"`
+}
+
+// HostBindingsSpec replaces a host's operator-managed bindings. A nil list
+// leaves that kind untouched; an empty list clears it.
+type HostBindingsSpec struct {
+	HostID string    `json:"host_id"`
+	IPs    *[]string `json:"ips,omitempty"`
+	MACs   *[]string `json:"macs,omitempty"`
+	CIDRs  *[]string `json:"cidrs,omitempty"`
 	// ExpectedUpdatedAt, when set, must equal the host's current updated_at.
 	ExpectedUpdatedAt *time.Time `json:"expected_updated_at,omitempty"`
 }
@@ -130,7 +165,7 @@ func (r Request) Digest() string {
 }
 
 var (
-	validRoles     = map[string]bool{"server": true, "workstation": true, "infra": true, "iot": true, "container": true, "vpn_client": true, "unknown": true}
+	validRoles     = map[string]bool{"server": true, "workstation": true, "mobile": true, "infra": true, "iot": true, "container": true, "vpn_client": true, "unknown": true}
 	validModes     = map[string]bool{"observe": true, "warn": true, "enforce_whitelist": true}
 	validAutonomy  = map[string]bool{"none": true, "suggest_only": true, "auto_low_risk": true}
 	validActions   = map[string]bool{"allow": true, "deny": true, "override_allow": true, "log_only": true}

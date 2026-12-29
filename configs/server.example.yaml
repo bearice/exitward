@@ -54,11 +54,18 @@ networks:
 # changes egress policy) and `notes` are seeded only until the host context is
 # first edited at runtime (PUT /api/v1/hosts/{net}/{host}/context or MCP
 # update_host_context); afterwards the DB copy wins.
+# static_hosts is an OPTIONAL BOOTSTRAP SEED (migration 0010). The database is
+# the source of truth for hosts and their IP / MAC / CIDR bindings: manage them
+# at runtime with update_host / create_host / set_host_bindings (REST, MCP or
+# the console). Seeding is insert-if-absent and never overwrites operator
+# changes; once seeded, the recommended steady state is `static_hosts: []`
+# (emptying the list never deletes DB hosts, bindings, roles, protected flags
+# or contexts, and the hosts keep attributing live flows).
 static_hosts:
   - id: "app-srv-01"
     network_id: "corp-lan"
     display_name: "Application Server 01"
-    role: "server"
+    role: "server"   # server | workstation | mobile | infra | iot | container | vpn_client | unknown
     mode: "observe"
     protected: true
     agent_autonomy: "suggest_only"
@@ -98,6 +105,16 @@ static_hosts:
     mac: "02:00:5e:00:00:50"   # primary NIC
     macs:                      # optional additional NICs (Wi-Fi, dock, ...)
       - "02:00:5e:00:00:51"
+  # Phones / tablets / watches: role "mobile" (non-critical consumer endpoint,
+  # treated like a workstation unless protected: true).
+  - id: "phone-01"
+    network_id: "corp-lan"
+    display_name: "Staff Phone 01"
+    role: "mobile"
+    mode: "observe"
+    protected: false
+    agent_autonomy: "suggest_only"
+    mac: "02:00:5e:00:00:60"
   # cidr_map: every address inside these prefixes is attributed to one logical host.
   - id: "k8s-pods"
     network_id: "corp-lan"
