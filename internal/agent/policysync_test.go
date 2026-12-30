@@ -182,8 +182,10 @@ func TestPolicySyncRollbackEquivocationAndCache(t *testing.T) {
 	mu.Lock()
 	current = mk(1, 1, now.Add(time.Second), "rev-one", []protocol.PolicyHost{{ID: "mac-02005e000001", Mode: "observe"}})
 	mu.Unlock()
-	if changed, err := tampered.SyncOnce(context.Background()); err == nil || changed {
-		t.Fatalf("unchanged bundle restored tampered cache: %v %v", changed, err)
+	// The signed sidecar is still valid, so the exact bundle it pins may
+	// restore the tampered cache.
+	if changed, err := tampered.SyncOnce(context.Background()); err != nil || !changed {
+		t.Fatalf("sidecar-pinned bundle did not restore tampered cache: %v %v", changed, err)
 	}
 	mu.Lock()
 	current = mk(1, 1, now.Add(2*time.Second), "rev-one", []protocol.PolicyHost{{ID: "mac-02005e000001", Mode: "observe"}})

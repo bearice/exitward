@@ -452,6 +452,11 @@ revision/state/timestamp rollback and equivocation, and atomically persists a
 status in agent health. The bundle is desired policy only; data-plane
 enforcement is not enabled by Phase 3A.
 
+The agent also keeps a signed high-water copy at `<cache_path>.hwm`. If both
+the cache and this copy are corrupted, policy sync fails closed. To reset it,
+stop the agent, delete both `<cache_path>` and `<cache_path>.hwm`, then restart
+the agent so it can fetch and verify a fresh bundle.
+
 `bootstrap_host_allowlist` and the host detail Bootstrap Allowlist dialog
 preview eligible observed baselines, apply deterministic safety filters, and
 create selected host allow rules in one audited transaction and signed

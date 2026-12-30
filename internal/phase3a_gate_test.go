@@ -371,6 +371,12 @@ func TestPhase3AAuditRegressionGate(t *testing.T) {
 				if len(items) != 1 || !slices.Contains(items[0].TriggerReasons, "policy_denied") {
 					t.Fatalf("deny lost under review cap: %+v", items)
 				}
+				if exists, err := st.BaselineExists(context.Background(), "net-p", "srv-1", "raw_ip", "203.0.113.50", "tcp", 8443); err != nil || !exists {
+					t.Fatalf("denied raw IP flow lost its baseline: exists=%v err=%v", exists, err)
+				}
+				if !strings.Contains(items[0].EvidenceJSON, `"bytes_out"`) || !strings.Contains(items[0].EvidenceJSON, `"duration_sec"`) {
+					t.Fatalf("denied raw IP review lost flow evidence: %s", items[0].EvidenceJSON)
+				}
 			})
 			t.Run("F4 cardinality cap", func(t *testing.T) {
 				e, st := fresh(t)
@@ -462,6 +468,16 @@ func TestPhase3AAuditF5SignedHighWater(t *testing.T) {
 	}
 	if changed, err := restarted.SyncOnce(context.Background()); err == nil || changed {
 		t.Fatalf("rollback accepted after corrupt cache: changed=%v err=%v", changed, err)
+	}
+	serve = current
+	if changed, err := restarted.SyncOnce(context.Background()); err != nil || !changed {
+		t.Fatalf("identical signed sidecar bundle did not restore corrupt cache: changed=%v err=%v", changed, err)
+	}
+	if bundle, sha := restarted.Snapshot(); bundle == nil || bundle.PolicyRevision != 5 || sha != current.SHA256 {
+		t.Fatalf("restored bundle mismatch: bundle=%+v sha=%s", bundle, sha)
+	}
+	if restarted.Status().Status != "ok" {
+		t.Fatalf("restored bundle status=%+v", restarted.Status())
 	}
 	// A forged high-water value inside the cache must not replace the signed
 	// sidecar. The original signed bundle remains the only trusted watermark.

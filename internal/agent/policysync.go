@@ -302,7 +302,10 @@ func (s *PolicySyncer) SyncOnce(ctx context.Context) (bool, error) {
 	if err == nil && b.PolicyRevision == h.PolicyRevision && b.StateVersion == h.StateVersion && b.IssuedAt == h.IssuedAt && h.BundleSHA256 != "" && env.SHA256 != h.BundleSHA256 {
 		err = errors.New("agent policy bundle equivocation rejected")
 	}
-	if err == nil && s.requireFresher && !oldIssued.IsZero() && !issued.After(oldIssued) {
+	// A damaged cache can be restored from the exact bundle already pinned by
+	// the verified sidecar. Older or different same-timestamp bundles remain
+	// subject to the rollback and equivocation checks above.
+	if err == nil && s.requireFresher && !oldIssued.IsZero() && !issued.After(oldIssued) && env.SHA256 != h.BundleSHA256 {
 		err = errors.New("fresh agent policy required after invalid cache")
 	}
 	if err != nil {

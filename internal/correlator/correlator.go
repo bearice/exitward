@@ -1243,15 +1243,14 @@ func (e *Engine) finalizeRawIPFlow(ctx context.Context, host *store.HostRecord, 
 		return err
 	}
 	q := observationQuery(host, "raw_ip", dstAddr.String(), fl.L4Proto, fl.DstPort)
-	if denied := policyDenyTrigger(eval.Evaluate(q, rules), &anomalyTrigger{reasons: []string{"raw_ip"}, risk: risk, severity: sev, evidence: map[string]any{"dst_ip": dstAddr.String(), "dst_port": fl.DstPort, "l4_proto": fl.L4Proto}}, "flow_only", ""); denied != nil {
-		return e.raiseReviewAndAlert(ctx, host, "raw_ip", dstAddr.String(), fl.L4Proto, fl.DstPort, denied, flowStart)
-	}
-	if ts.SuppressZeroReplyRawIP && isRejectedTCPProbe(fl) {
+	dec := eval.Evaluate(q, rules)
+	denied := dec.Verdict == "deny" && dec.MatchedRuleID != ""
+	if !denied && ts.SuppressZeroReplyRawIP && isRejectedTCPProbe(fl) {
 		// Unanswered SYN retries and firewall-rejected (single RST) TCP attempts never
 		// complete a handshake and cannot carry SNI; skip high-risk raw_ip reviews.
 		return nil
 	}
-	if ts.IsLowRiskRawIPPort(fl.L4Proto, fl.DstPort) {
+	if !denied && ts.IsLowRiskRawIPPort(fl.L4Proto, fl.DstPort) {
 		// Infrastructure protocols like NTP (udp/123) or ICMP ping are recorded in baselines
 		// without escalating to raw_ip or first_seen alerts.
 		return e.recordObservation(ctx, host, "raw_ip", dstAddr.String(), fl.L4Proto, fl.DstPort, "flow_only", deltaOut, deltaIn, fl.DurationSec, flowStart, false, true, nil)
