@@ -43,6 +43,11 @@
     lastUpdated: null,
     sort: {},
     me: null,
+    // `${network_id}/${host_id}` -> display_name, filled from every
+    // /api/v1/hosts response so views can label hosts by name (Issue #22).
+    hostNames: new Map(),
+    hostNamesAt: 0,
+    hostNamesLoading: null,
   };
 
   const $ = (sel, root = document) => root.querySelector(sel);
@@ -239,6 +244,63 @@
     if (!res.ok) throw new ApiError(res.status, data);
     return data;
   }
+  // ------------------------------------------------------------------ host display names
+  const hostKey = (netId, hostId) => `${netId || ''}/${hostId || ''}`;
+  // Records display names from a hosts response. `complete` marks an
+  // unfiltered load, which satisfies ensureHostNames for this refresh cycle.
+  function recordHosts(hosts, { complete = false } = {}) {
+    for (const x of hosts || []) {
+      if (!x || !x.id) continue;
+      const k = hostKey(x.network_id, x.id);
+      if (typeof x.display_name === 'string' && x.display_name.trim()) state.hostNames.set(k, x.display_name);
+      else state.hostNames.delete(k);
+    }
+    if (complete) state.hostNamesAt = Date.now();
+  }
+  // Lazily loads host names for views that never fetch hosts themselves.
+  // Never rejects: a failure only means rows fall back to raw host ids.
+  async function ensureHostNames(signal) {
+    if (state.hostNamesAt && Date.now() - state.hostNamesAt < REFRESH_MS) return;
+    if (!state.hostNamesLoading) {
+      state.hostNamesLoading = api('/api/v1/hosts', { limit: PAGE_MAX }, signal)
+        .then(d => recordHosts(d && d.hosts, { complete: true }), () => {})
+        .finally(() => { state.hostNamesLoading = null; });
+    }
+    await state.hostNamesLoading;
+  }
+  function hostLabel(netId, hostId) {
+    const name = state.hostNames.get(hostKey(netId, hostId));
+    return typeof name === 'string' && name.trim() ? name : (hostId || '');
+  }
+  // Plain-text form for modal copy: "name (id)", or just the id.
+  function hostText(netId, hostId) {
+    const label = hostLabel(netId, hostId);
+    return label && label !== hostId ? `${label} (${hostId})` : (hostId || '');
+  }
+  // Table/detail cell: display name as primary text (raw id in title) and the
+  // compact monospace id as secondary text only when they differ. Rendered
+  // through h()/text nodes only.
+  function hostPrimarySecondary(netId, hostId, { href, extra } = {}) {
+    const label = hostLabel(netId, hostId) || '—';
+    const primary = h('div', { class: 'primary', title: hostId || null },
+      href ? h('a', { href, onclick: e => e.stopPropagation() }, label) : label);
+    return h('div', { class: 'host-cell' }, primary,
+      hostId && label !== hostId ? h('div', { class: 'secondary mono host-id' }, hostId) : null,
+      extra ? h('div', { class: 'secondary' }, extra) : null);
+  }
+  // Scope cell for policies / suppressions / exemptions.
+  function scopeCell(r) {
+    const id = r.scope_id || '';
+    if (r.scope_type === 'host' && id) {
+      const label = hostLabel(r.network_id, id);
+      return h('div', null, h('div', null, r.scope_type),
+        h('div', { class: 'secondary', title: id }, label + ' @ ' + r.network_id),
+        label !== id ? h('div', { class: 'secondary mono host-id' }, id) : null);
+    }
+    return h('div', null, h('div', null, r.scope_type), h('div', { class: 'secondary' }, (id || '—') + ' @ ' + r.network_id));
+  }
+  const scopeText = r => r.scope_type === 'host' && r.scope_id ? hostText(r.network_id, r.scope_id) : (r.scope_id || '');
+
   const can = cap => !!(state.me && (state.me.capabilities || []).includes(cap));
   const canWrite = () => !!(state.me && state.me.features && state.me.features.policy_writes);
   async function loadWhoAmI() {
@@ -257,10 +319,11 @@
     $('#modal').hidden = false; $('#modalBackdrop').hidden = false;
   }
   function impactList(pv) {
+    const label = id => hostLabel(pv.network_id, id);
     const rows = (pv.affected_hosts || []).slice(0, 25);
     if (!rows.length) return h('div', { class: 'muted small' }, 'No host verdicts change.');
     return h('div', { class: 'impact' }, rows.map(x => h('div', { class: 'impact-row' },
-      h('b', null, x.host_id), x.protected ? badge('protected', 'b-high') : null, x.indirect ? badge('indirect', 'b-mute') : null,
+      h('b', { title: x.host_id }, label(x.host_id)), label(x.host_id) !== x.host_id ? h('span', { class: 'mono muted' }, x.host_id) : null, x.protected ? badge('protected', 'b-high') : null, x.indirect ? badge('indirect', 'b-mute') : null,
       x.mode_before || x.mode_after ? h('span', { class: 'mono' }, `mode ${x.mode_before || '—'} → ${x.mode_after || '—'}`) : null,
       x.probe_target ? h('span', { class: 'mono muted' }, x.probe_target) : null,
       x.verdict_before || x.verdict_after ? h('span', { class: 'mono' }, `${x.verdict_before || '—'} → ${x.verdict_after || '—'}`) : null)),
@@ -278,8 +341,8 @@
       openModal(
         h('h3', null, 'Confirm change affecting protected hosts'),
         h('div', { class: 'warn' }, isSuppressionOp(pv.operation)
-          ? `This ${pv.operation} affects protected scope(s): ${(pv.protected_hosts || []).join(', ')}.`
-          : `This ${pv.operation} changes the desired policy for protected host(s): ${(pv.protected_hosts || []).join(', ')}.`),
+          ? `This ${pv.operation} affects protected scope(s): ${(pv.protected_hosts || []).map(x => hostText(pv.network_id, x)).join(', ')}.`
+          : `This ${pv.operation} changes the desired policy for protected host(s): ${(pv.protected_hosts || []).map(x => hostText(pv.network_id, x)).join(', ')}.`),
         h('div', null, pv.summary || ''),
         isSuppressionOp(pv.operation) ? null : section('Affected hosts', impactList(pv)),
         h('div', { class: 'muted small' }, `State version ${pv.state_version}. The confirmation is single-use, bound to this exact operation and state, and expires ${pv.confirmation_expires_at ? fmtRel(pv.confirmation_expires_at) : 'soon'}. ${isSuppressionOp(pv.operation) ? (/signal_suppression/.test(pv.operation) ? SUPPRESS_NOTE : TRIAGE_NOTE) : DESIRED_NOTE + '.'}`),
@@ -516,6 +579,7 @@
     try {
       const d = await api('/api/v1/reviews/' + encodeURIComponent(id), null, ctrl.signal);
       const it = d.item;
+      if (d.host) recordHosts([d.host]);
       const lv = riskLevel(it.risk_score);
       const title = h('div', null,
         h('h2', null, it.target),
@@ -535,7 +599,7 @@
         section('Trigger reasons', h('div', { class: 'chips' }, (it.trigger_reasons || []).map(reasonBadge))),
         section('Summary', kv([
           ['Risk score', riskMeter(it.risk_score)],
-          ['Host', h('span', null, h('b', null, it.host_id), ' ', h('span', { class: 'muted' }, '@ ' + it.network_id))],
+          ['Host', hostPrimarySecondary(it.network_id, it.host_id, { extra: '@ ' + it.network_id })],
           ['Destination', h('span', { class: 'mono' }, `${it.target} · ${it.l4_proto}/${it.dst_port}`)],
           ['Occurrences', fmtNum(it.occurrence_count)],
           ['First raised', h('span', null, fmtAbs(it.created_at), ' ', h('span', { class: 'muted' }, '(' + fmtRel(it.created_at) + ')'))],
@@ -639,7 +703,7 @@
           const v = await promptModal({ title: 'Grant temporary allow', submit: 'Grant', fields: [
             { key: 'ttl', label: 'Duration', type: 'select', options: TEMP_TTLS.map(([s, l]) => [String(s), l]), value: '3600' },
             { key: 'note', label: 'Reason', type: 'textarea' }],
-          note: `Exact domain ${it.target} · ${it.l4_proto}/${it.dst_port} on ${it.host_id}. Cannot shadow deny rules. ${DESIRED_NOTE}.` });
+          note: `Exact domain ${it.target} · ${it.l4_proto}/${it.dst_port} on ${hostText(it.network_id, it.host_id)}. Cannot shadow deny rules. ${DESIRED_NOTE}.` });
           if (v) resolve('approve_temp', { ttl_sec: Number(v.ttl), note: v.note, reason: v.note }, 'Temporary grant');
         } }, 'Grant Temp'));
       }
@@ -730,9 +794,9 @@
       state.modalDone = done;
       const moved = pv.moved_rules || 0;
       openModal(
-        h('h3', null, `Merge ${source} into ${target}?`),
-        moved ? h('div', { class: 'warn' }, `${moved} active host-scoped rule(s) will move onto ${target}.`) : h('div', { class: 'muted' }, 'No host-scoped rules move.'),
-        (pv.protected_hosts || []).length ? h('div', { class: 'warn' }, `Protected target: ${(pv.protected_hosts || []).join(', ')} — a second confirmation follows.`) : null,
+        h('h3', null, `Merge ${hostText(pv.network_id, source)} into ${hostText(pv.network_id, target)}?`),
+        moved ? h('div', { class: 'warn' }, `${moved} active host-scoped rule(s) will move onto ${hostText(pv.network_id, target)}.`) : h('div', { class: 'muted' }, 'No host-scoped rules move.'),
+        (pv.protected_hosts || []).length ? h('div', { class: 'warn' }, `Protected target: ${(pv.protected_hosts || []).map(x => hostText(pv.network_id, x)).join(', ')} — a second confirmation follows.`) : null,
         h('div', null, pv.summary || ''),
         section('Affected hosts', impactList(pv)),
         h('div', { class: 'muted small' }, 'Moves address bindings, baselines, reviews, flows, DNS and signals to the target, then deletes this host. Audited; cannot be undone.'),
@@ -857,7 +921,9 @@
       if (!cur) return;
       let hosts = [];
       try {
-        hosts = ((await api('/api/v1/hosts', { network_id: netId, limit: PAGE_MAX }, ctrl.signal)).hosts || [])
+        const all = (await api('/api/v1/hosts', { network_id: netId, limit: PAGE_MAX }, ctrl.signal)).hosts || [];
+        recordHosts(all);
+        hosts = all
           .filter(x => x.network_id === netId && x.id !== cur.id)
           .sort((a, b) => Number(isObservedHost(a.id)) - Number(isObservedHost(b.id)) || a.id.localeCompare(b.id));
       } catch (err) {
@@ -867,7 +933,7 @@
       }
       if (ctrl.signal.aborted) return;
       if (!hosts.length) return toast('No other hosts in this network', true);
-      const v = await promptModal({ title: `Merge ${cur.id} into…`, submit: 'Preview', fields: [
+      const v = await promptModal({ title: `Merge ${hostText(netId, cur.id)} into…`, submit: 'Preview', fields: [
         { key: 'target_host_id', label: 'Target host', type: 'select', value: hosts[0].id,
           options: hosts.map(x => [x.id, (x.display_name && x.display_name !== x.id ? `${x.display_name} (${x.id})` : x.id) + (x.protected ? ' [protected]' : '')]) },
         { key: 'reason', label: 'Reason', value: 'console host merge' },
@@ -1147,6 +1213,7 @@
     if (!host) {
       try {
         host = (await api(hostPath(netId, hostId), null, ctrl.signal)).host;
+        if (host) recordHosts([host]);
       } catch (err) {
         if (err.name === 'AbortError') return;
         if (err instanceof AuthError) return logout(err.message);
@@ -1274,7 +1341,7 @@
       },
       { key: 'risk', label: 'Risk', sort: r => r.risk_score, render: r => riskMeter(r.risk_score) },
       { key: 'target', label: 'Target', sort: r => r.target, render: r => h('div', null, h('div', { class: 'primary trunc mono', title: r.target }, r.target), h('div', { class: 'secondary' }, `${r.target_type} · ${r.l4_proto}/${r.dst_port}`)) },
-      !compact && { key: 'host', label: 'Host', sort: r => r.host_id, render: r => h('div', null, h('div', { class: 'primary' }, r.host_id), h('div', { class: 'secondary' }, r.network_id)) },
+      !compact && { key: 'host', label: 'Host', sort: r => hostLabel(r.network_id, r.host_id), render: r => hostPrimarySecondary(r.network_id, r.host_id, { extra: r.network_id }) },
       { key: 'reasons', label: 'Reasons', render: r => h('div', { class: 'chips' }, (r.trigger_reasons || []).map(reasonBadge)) },
       { key: 'status', label: 'Status', sort: r => r.status, render: r => statusBadge(r.status) },
       { key: 'hits', label: 'Hits', num: true, sort: r => r.occurrence_count, render: r => fmtNum(r.occurrence_count) },
@@ -1288,7 +1355,9 @@
   function flowTable(rows, { compact } = {}) {
     const cols = [
       { key: 'started', label: 'Started', sort: r => r.started_at, render: r => timeEl(r.started_at) },
-      !compact && { key: 'host', label: 'Host', sort: r => r.host_id, render: r => h('div', null, h('a', { href: buildHash('hosts', { host: r.network_id + '/' + r.host_id }), onclick: e => e.stopPropagation() }, r.host_id || '—'), h('div', { class: 'secondary' }, r.network_id)) },
+      !compact && { key: 'host', label: 'Host', sort: r => hostLabel(r.network_id, r.host_id), render: r => r.host_id
+        ? hostPrimarySecondary(r.network_id, r.host_id, { href: buildHash('hosts', { host: r.network_id + '/' + r.host_id }), extra: r.network_id })
+        : h('div', null, h('div', { class: 'primary' }, '—'), h('div', { class: 'secondary' }, r.network_id)) },
       { key: 'dest', label: 'Destination', sort: r => r.matched_domain || r.sni || r.http_host || r.dst_ip, render: r => {
         const name = r.matched_domain || r.sni || r.http_host;
         return h('div', null,
@@ -1312,6 +1381,7 @@
       api('/api/v1/gateways', null, signal),
       apiAll('/api/v1/flows', 'flows', netParam(), 600, signal),
     ]);
+    recordHosts(hostsData.hosts, { complete: true });
     const hosts = (hostsData.hosts || []).filter(inNet);
     const agents = (gwData.agents || []).filter(inNet);
     updateNetworks(hostsData.hosts, gwData.agents);
@@ -1376,7 +1446,7 @@
 
     const hostPending = card('Hosts with most pending reviews', hbars(
       hosts.filter(x => x.pending_reviews > 0).sort((a, b) => b.pending_reviews - a.pending_reviews).slice(0, 8)
-        .map(x => ({ name: x.network_id + '/' + x.id, label: x.display_name && x.display_name !== x.id ? `${x.display_name} (${x.id})` : x.id, value: x.pending_reviews, color: 'var(--high)', host: x })),
+        .map(x => ({ name: x.network_id + '/' + x.id, label: x.display_name || x.id, title: `${x.id} @ ${x.network_id}`, value: x.pending_reviews, color: 'var(--high)', host: x })),
       { onClick: i => showHost(i.host.network_id, i.host.id, i.host) }));
 
     const topOpen = open.slice().sort((a, b) => b.risk_score - a.risk_score || (b.updated_at > a.updated_at ? 1 : -1)).slice(0, 8);
@@ -1507,7 +1577,7 @@
     const base = reviewBaseQuery(params, status, state.net);
     // status (incl. the open/all aliases) and text search are server-side, so
     // a page is never re-filtered client-side into a partial view.
-    const data = await api('/api/v1/reviews', { ...base, limit, offset }, signal);
+    const [data] = await Promise.all([api('/api/v1/reviews', { ...base, limit, offset }, signal), ensureHostNames(signal)]);
     const fetched = data.items || [];
     const rows = fetched;
     const bulk = canBulkDismiss();
@@ -1783,6 +1853,7 @@
 
   async function viewHosts({ signal, params }) {
     const data = await api('/api/v1/hosts', { ...netParam(), limit: PAGE_MAX }, signal);
+    recordHosts(data.hosts, { complete: !state.net });
     updateNetworks(data.hosts, null);
     const all = (data.hosts || []).filter(inNet);
     // The hosts endpoint returns at most PAGE_MAX rows: never present a
@@ -1870,9 +1941,9 @@
     const limit = Number(params.limit) || 100;
     const offset = Number(params.offset) || 0;
     const net = params.net || state.net;
-    const data = await api('/api/v1/flows', {
+    const [data] = await Promise.all([api('/api/v1/flows', {
       network_id: net || '', host_id: params.host || '', target: params.target || '', limit, offset,
-    }, signal);
+    }, signal), ensureHostNames(signal)]);
     const rows = data.flows || [];
     const hostIn = h('input', { type: 'text', placeholder: 'Host ID', value: params.host || '', style: { width: '150px' } });
     const targetIn = h('input', { type: 'search', class: 'search', placeholder: 'Exact domain / SNI / IP', value: params.target || '', id: 'viewSearch' });
@@ -1945,7 +2016,7 @@
   }
 
   async function viewPolicies({ signal, params }) {
-    const data = await api('/api/v1/policies', null, signal);
+    const [data] = await Promise.all([api('/api/v1/policies', null, signal), ensureHostNames(signal)]);
     const all = (data.rules || []).filter(inNet);
     const actions = [...new Set(all.map(r => r.action))].sort();
     const tableBox = h('div');
@@ -1965,19 +2036,19 @@
     const canRevoke = () => canWrite() && can('policy_admin');
     const redraw = () => {
       const q = search.value.trim().toLowerCase();
-      const rows = all.filter(r => (!action || r.action === action) && (!q || [r.pattern, r.scope_type, r.scope_id, r.reason, r.created_by, r.network_id].join(' ').toLowerCase().includes(q)));
+      const rows = all.filter(r => (!action || r.action === action) && (!q || [r.pattern, r.scope_type, r.scope_id, scopeText(r), r.reason, r.created_by, r.network_id].join(' ').toLowerCase().includes(q)));
       tableBox.replaceChildren(dataTable({
         id: 'policies', rows, empty: 'No policy rules. Approve or grant from the Review Inbox to create desired-policy rules.',
         columns: [
           { key: 'action', label: 'Action', sort: r => r.action, render: r => actionBadge(r.action) },
           { key: 'pattern', label: 'Match', sort: r => r.pattern, render: r => h('div', null, h('div', { class: 'primary mono trunc' }, r.pattern), h('div', { class: 'secondary' }, r.match_type + (r.dst_port ? ` · ${r.l4_proto || 'any'}/${r.dst_port}` : r.l4_proto ? ` · ${r.l4_proto}` : ''))) },
-          { key: 'scope', label: 'Scope', sort: r => r.scope_type + r.scope_id, render: r => h('div', null, h('div', null, r.scope_type), h('div', { class: 'secondary' }, (r.scope_id || '—') + ' @ ' + r.network_id)) },
+          { key: 'scope', label: 'Scope', sort: r => r.scope_type + scopeText(r), render: scopeCell },
           { key: 'state', label: 'State', render: ruleState },
           { key: 'by', label: 'Created', sort: r => r.created_at, render: r => h('div', null, timeEl(r.created_at), h('div', { class: 'secondary' }, r.created_by)) },
           { key: 'reason', label: 'Reason', render: r => h('div', { class: 'trunc', title: r.reason }, r.reason || '—') },
           { key: 'ops', label: '', render: r => isActive(r) && canRevoke(r) ? h('button', { class: 'btn btn-sm btn-danger', onclick: async e => {
             e.stopPropagation();
-            const v = await promptModal({ title: `Revoke ${r.action} rule`, submit: 'Revoke', fields: [{ key: 'reason', label: 'Reason', type: 'textarea' }], note: `${r.pattern} · ${r.scope_type} ${r.scope_id || ''} @ ${r.network_id}. ${DESIRED_NOTE}.` });
+            const v = await promptModal({ title: `Revoke ${r.action} rule`, submit: 'Revoke', fields: [{ key: 'reason', label: 'Reason', type: 'textarea' }], note: `${r.pattern} · ${r.scope_type} ${scopeText(r)} @ ${r.network_id}. ${DESIRED_NOTE}.` });
             if (!v) return;
             const res = await policyWrite('DELETE', `/api/v1/policies/${encodeURIComponent(r.id)}?network_id=${encodeURIComponent(r.network_id)}`, { reason: v.reason }, { success: 'Revoked' });
             if (res) render({ silent: true });
@@ -2057,7 +2128,7 @@
       const isDomain = it.target_type === 'domain';
       const ipDefault = isDomain ? (info.ip || '') : it.target;
       const scopeSel = h('select', null, [
-        ['host', `Host ${it.host_id}`],
+        ['host', `Host ${hostText(it.network_id, it.host_id)}`],
         admin && host && host.role ? ['role', `Role ${host.role}`] : null,
         admin ? ['network', `Network ${it.network_id}`] : null,
       ].filter(Boolean).map(([v, l]) => h('option', { value: v }, l)));
@@ -2135,7 +2206,7 @@
   }
   async function viewSuppressions({ signal, params }) {
     const inactive = params.inactive === '1';
-    const data = await api('/api/v1/suppressions', { ...netParam(), include_inactive: inactive ? 'true' : '' }, signal);
+    const [data] = await Promise.all([api('/api/v1/suppressions', { ...netParam(), include_inactive: inactive ? 'true' : '' }, signal), ensureHostNames(signal)]);
     const all = (data.suppressions || []).filter(inNet);
     const tableBox = h('div');
     const search = h('input', { type: 'search', class: 'search', placeholder: 'Search SID, scope, target, reason…  ( / )', value: params.q || '', id: 'viewSearch' });
@@ -2143,12 +2214,12 @@
     toggle.addEventListener('change', () => { setParams({ inactive: toggle.checked ? '1' : '' }); render({ silent: true }); });
     const redraw = () => {
       const q = search.value.trim().toLowerCase();
-      const rows = all.filter(r => !q || [r.source, r.match_kind, r.match_value, r.scope_type, r.scope_id, r.target_type, r.target_value, r.reason, r.created_by, r.network_id].join(' ').toLowerCase().includes(q));
+      const rows = all.filter(r => !q || [r.source, r.match_kind, r.match_value, r.scope_type, r.scope_id, scopeText(r), r.target_type, r.target_value, r.reason, r.created_by, r.network_id].join(' ').toLowerCase().includes(q));
       tableBox.replaceChildren(dataTable({
         id: 'suppressions', rows, empty: inactive ? 'No signal suppressions.' : 'No active signal suppressions. Use “Suppress SID” on an IDS review to create one.',
         columns: [
           { key: 'match', label: 'Match', sort: r => r.match_value, render: r => h('div', null, h('div', { class: 'primary mono' }, (r.match_kind === 'sid' ? 'SID ' : '') + r.match_value), h('div', { class: 'secondary' }, r.source + ' · ' + r.match_kind)) },
-          { key: 'scope', label: 'Scope', sort: r => r.scope_type + r.scope_id, render: r => h('div', null, h('div', null, r.scope_type), h('div', { class: 'secondary' }, r.scope_id + ' @ ' + r.network_id)) },
+          { key: 'scope', label: 'Scope', sort: r => r.scope_type + scopeText(r), render: scopeCell },
           { key: 'target', label: 'Target', sort: r => r.target_value, render: r => h('div', null, h('div', { class: 'primary mono trunc', title: r.target_value }, r.target_value || 'any'), h('div', { class: 'secondary' }, r.target_type + (r.l4_proto || r.dst_port ? ` · ${r.l4_proto || 'any'}/${r.dst_port || '*'}` : ''))) },
           { key: 'state', label: 'State', render: suppressionState },
           { key: 'hits', label: 'Hits', num: true, sort: r => r.hit_count, render: r => fmtNum(r.hit_count) },
@@ -2158,7 +2229,7 @@
           { key: 'ops', label: '', render: r => !r.revoked_at && canRevokeSuppression(r) ? h('button', { class: 'btn btn-sm btn-danger', onclick: async e => {
             e.stopPropagation();
             const v = await promptModal({ title: 'Revoke signal suppression', submit: 'Revoke', fields: [{ key: 'reason', label: 'Reason', type: 'textarea' }],
-              note: `${r.source} ${r.match_kind} ${r.match_value} · ${r.scope_type} ${r.scope_id} · ${r.target_type} ${r.target_value || ''}. Matching signals will raise reviews again.` });
+              note: `${r.source} ${r.match_kind} ${r.match_value} · ${r.scope_type} ${scopeText(r)} · ${r.target_type} ${r.target_value || ''}. Matching signals will raise reviews again.` });
             if (!v) return;
             const res = await policyWrite('POST', `/api/v1/suppressions/${encodeURIComponent(r.id)}/revoke`, { network_id: r.network_id, reason: v.reason }, { success: 'Revoked' });
             if (res) render({ silent: true });
@@ -2199,7 +2270,7 @@
     } }, 'Revoke');
   }
   async function exemptionsCard(signal, inactive) {
-    const data = await api('/api/v1/exemptions', { ...netParam(), include_inactive: inactive ? 'true' : '' }, signal);
+    const [data] = await Promise.all([api('/api/v1/exemptions', { ...netParam(), include_inactive: inactive ? 'true' : '' }, signal), ensureHostNames(signal)]);
     const rows = (data.exemptions || []).filter(inNet);
     const create = async () => {
       const nets = triageNets();
@@ -2225,7 +2296,7 @@
     const table = dataTable({
       id: 'exemptions', rows, empty: inactive ? 'No flow exemptions.' : 'No active DB flow exemptions.' + (data.static_exempt_flows ? ` ${data.static_exempt_flows} static YAML exempt_flows also apply.` : ''),
       columns: [
-        { key: 'scope', label: 'Scope', sort: r => r.scope_type + r.scope_id, render: r => h('div', null, h('div', null, r.scope_type), h('div', { class: 'secondary' }, r.scope_id + ' @ ' + r.network_id)) },
+        { key: 'scope', label: 'Scope', sort: r => r.scope_type + scopeText(r), render: scopeCell },
         { key: 'proto', label: 'Proto', sort: r => r.proto, render: r => h('span', { class: 'mono' }, r.proto) },
         { key: 'src', label: 'Src ports', render: r => h('span', { class: 'mono' }, portsText(r.src_ports, r.src_port_ranges)) },
         { key: 'dst', label: 'Dst ports', render: r => h('span', { class: 'mono' }, portsText(r.dst_ports, r.dst_port_ranges)) },
@@ -2234,7 +2305,7 @@
         { key: 'reason', label: 'Reason', render: r => h('div', { class: 'trunc', title: r.reason }, r.reason || '—') },
         { key: 'by', label: 'Created', sort: r => r.created_at, render: r => h('div', null, timeEl(r.created_at), h('div', { class: 'secondary' }, r.created_by)) },
         { key: 'ops', label: '', render: r => !r.revoked_at && canTriageAdmin() ? revokeButton('Revoke flow exemption', `/api/v1/exemptions/${encodeURIComponent(r.id)}/revoke`, r,
-          `${r.scope_type} ${r.scope_id} · ${r.proto} src ${portsText(r.src_ports, r.src_port_ranges)} dst ${portsText(r.dst_ports, r.dst_port_ranges)}. Matching flows will raise reviews again.`) : null },
+          `${r.scope_type} ${scopeText(r)} · ${r.proto} src ${portsText(r.src_ports, r.src_port_ranges)} dst ${portsText(r.dst_ports, r.dst_port_ranges)}. Matching flows will raise reviews again.`) : null },
       ],
     });
     return card('Flow exemptions', table, { flush: true, actions: canTriageAdmin() ? h('button', { class: 'btn btn-sm btn-primary', onclick: create }, 'New exemption') : null });
@@ -2419,6 +2490,7 @@
   async function refreshMeta() {
     try {
       const [hosts, gws] = await Promise.all([api('/api/v1/hosts', { limit: PAGE_MAX }), api('/api/v1/gateways')]);
+      recordHosts(hosts.hosts, { complete: true });
       updateNetworks(hosts.hosts, gws.agents);
       setPendingCount((hosts.hosts || []).filter(inNet).reduce((s, x) => s + (x.pending_reviews || 0), 0));
     } catch (err) {
@@ -2546,6 +2618,8 @@
     Object.assign(globalThis.__exitwardConsoleTest, {
       hostContextModal, hostContextView, viewReviews, viewHosts, reviewBaseQuery, groupDrillQuery, groupFilterParams, bulkFilterRequest, state, onNetworkChange,
       setParams, buildHash, showReview, closeDrawer, hostInventoryControl, deleteHostFlow, confirmDeleteHost, hostBootstrapControl, bootstrapAllowlist, viewGateways,
+      recordHosts, ensureHostNames, hostLabel, hostText, hostPrimarySecondary, scopeCell, reviewTable, flowTable, impactList, confirmMerge, confirmProtected,
+      viewFlows, viewPolicies, viewSuppressions, viewOverview, suppressSIDModal,
     });
   }
 
