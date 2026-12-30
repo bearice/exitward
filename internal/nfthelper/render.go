@@ -667,13 +667,18 @@ func Render(rc RenderConfig, b *protocol.AgentPolicyBundle, now time.Time) (*Rul
 				}
 			}
 		}
-		dports := []string{"443"}
+		type redirect struct{ dport, to string }
+		dports := []redirect{{"443", port}}
+		httpPort := port
+		if rc.Proxy.HTTPTProxyPort != 0 {
+			httpPort = strconv.Itoa(rc.Proxy.HTTPTProxyPort)
+		}
 		if rc.Proxy.EnableHTTP80 {
-			dports = []string{"80", "443"}
+			dports = []redirect{{"80", httpPort}, {"443", port}}
 		}
 		for _, f := range fams {
 			for _, p := range dports {
-				w.line(2, f.kw+" saddr @enforced_"+f.sfx+" tcp dport "+p+" "+mark+" tproxy "+f.kw+" to "+f.loopback+":"+port+" accept")
+				w.line(2, f.kw+" saddr @enforced_"+f.sfx+" tcp dport "+p.dport+" "+mark+" tproxy "+f.kw+" to "+f.loopback+":"+p.to+" accept")
 			}
 		}
 		w.line(1, "}")
@@ -682,6 +687,9 @@ func Render(rc RenderConfig, b *protocol.AgentPolicyBundle, now time.Time) (*Rul
 		w.line(2, "type filter hook input priority filter - 5; policy accept;")
 		w.line(2, "iifname \"lo\" accept")
 		w.line(2, fmt.Sprintf("tcp dport %s meta mark & 0x%08x != 0x%08x drop", port, rc.FwmarkMask, rc.FwmarkValue))
+		if httpPort != port {
+			w.line(2, fmt.Sprintf("tcp dport %s meta mark & 0x%08x != 0x%08x drop", httpPort, rc.FwmarkMask, rc.FwmarkValue))
+		}
 		w.line(1, "}")
 
 		uid := strconv.Itoa(rc.Proxy.ProxyUID)

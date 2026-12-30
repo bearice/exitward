@@ -762,6 +762,35 @@ func (s *Store) LookupFlowDomain(ctx context.Context, networkID, agentID, sensor
 	return store.PickFlowDomain(sni, httpHost, matched), nil
 }
 
+func (s *Store) LookupPeerFlows(ctx context.Context, q store.PeerFlowQuery) ([]store.FlowSummaryRecord, error) {
+	limit := store.NormalizeLimit(q.Limit, 32, 64)
+	// idx_flows_dst (network_id, dst_ip, started_at) bounds the scan.
+	rows, err := s.db(ctx).Query(ctx, `
+		SELECT id, agent_id, sensor_instance_id, sensor_run_id, sensor_flow_id, capture_point, network_id, host_id, src_ip, src_port, dst_ip, l4_proto, dst_port, sni, http_host, matched_domain, app_proto, bytes_out, bytes_in, duration_sec, started_at, ended_at, state
+		FROM flow_summaries
+		WHERE network_id = $1 AND dst_ip = $2 AND started_at >= $3 AND started_at <= $4
+		  AND src_ip = $5 AND src_port = $6 AND dst_port = $7 AND l4_proto = $8
+		ORDER BY started_at, id
+		LIMIT $9`,
+		q.NetworkID, q.DstIP, q.From.UTC(), q.To.UTC(), q.SrcIP, q.SrcPort, q.DstPort, q.L4Proto, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]store.FlowSummaryRecord, 0)
+	for rows.Next() {
+		var r store.FlowSummaryRecord
+		if err := rows.Scan(&r.ID, &r.AgentID, &r.SensorInstanceID, &r.SensorRunID, &r.SensorFlowID, &r.CapturePoint, &r.NetworkID, &r.HostID,
+			&r.SrcIP, &r.SrcPort, &r.DstIP, &r.L4Proto, &r.DstPort, &r.SNI, &r.HTTPHost, &r.MatchedDomain, &r.AppProto,
+			&r.BytesOut, &r.BytesIn, &r.DurationSec, &r.StartedAt, &r.EndedAt, &r.State); err != nil {
+			return nil, err
+		}
+		r.StartedAt, r.EndedAt = r.StartedAt.UTC(), r.EndedAt.UTC()
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
 func (s *Store) ListFlowTimeline(ctx context.Context, q store.FlowTimelineQuery) ([]store.FlowSummaryRecord, error) {
 	if len(q.NetworkIDs) == 0 {
 		return []store.FlowSummaryRecord{}, nil

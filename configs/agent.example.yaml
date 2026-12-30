@@ -147,6 +147,16 @@ enforcement:
   enabled: false
   helper_socket: "/run/exitward/nft-helper.sock"
   timeout_sec: 10
+  # Phase 3D (default false): after each applied generation, and on every
+  # reconcile tick, cut established flows that moved from allowed to denied
+  # (expired temporary grant, revoked allow, new deny, host moved into
+  # enforce_whitelist). Tracked conntrack egress tuples are deleted with
+  # IPCTNL_MSG_CT_DELETE (needs conntrack.enabled and CAP_NET_ADMIN) and
+  # matching TLS / HTTP proxy connections are closed. Bounded, off the
+  # reconcile path; counters appear as adapter "flow_evictor".
+  evict_on_policy_change: false
+  evict_max_per_run: 256
+  evict_max_tracked_flows: 65536
 
 # Optional Phase 3C transparent TLS-SNI proxy (disabled by default). Requires
 # policy_sync.enabled; with enforcement.enabled the agent performs a
@@ -174,3 +184,43 @@ proxy:
   dns_cache_max_entries: 4096
   max_conns: 1024
   max_queued_events: 8192
+  # Phase 3D opt-in HTTP/1.x origin-form proxy for intercepted TCP/80
+  # (default false). Strict per-request parsing and canonical
+  # re-serialization; CONNECT, Upgrade/h2c, HTTP/2 prior knowledge, non
+  # origin-form targets, missing/duplicate/IP-literal Host and ambiguous
+  # Transfer-Encoding/Content-Length framing are refused; every request on a
+  # keep-alive connection is re-authorized. Ports must equal the helper's
+  # proxy.http_tproxy_port (with enable_http80: true).
+  http_enabled: false
+  http_listen_v4: "127.0.0.1:15080"
+  http_listen_v6: "[::1]:15080"
+
+# Optional Phase 3D exporters (both disabled by default). They consume only
+# the verified signed policy bundle (re-verified with policy_sync.public_key)
+# and export ONLY unconditional global denies: host- and role-scoped denies,
+# denies limited to a protocol/port or with an expiry, and denies shadowed
+# by an override_allow are never exported. Neither exporter lifts the strict
+# UDP/443 rejection, and neither is part of the proxy / nft-helper atomic
+# generation commit (separate desired_digest vs applied_digest).
+export:
+  suricata_dataset:
+    enabled: false
+    # Versioned v-<digest>/ directories, an atomic "current" symlink and
+    # manifest.json. Reference <dir>/current/exitward-deny-domains.lst
+    # (dataset type string, base64 lines), exitward-deny-suffixes.lst
+    # (string, ".domain" lines) and exitward-deny-ips.lst (type ip).
+    dir: "/var/lib/exitward/suricata-datasets"
+    interval_sec: 30
+    # Suricata unix-command socket for "reload-rules" (pure Go; optional).
+    reload_socket: ""
+    reload_timeout_sec: 60
+  dns_rpz:
+    enabled: false
+    # Zone file for the resolver (exact_domain -> "name CNAME .",
+    # suffix_domain "*.base" -> "*.base CNAME ."). The SOA serial is persisted
+    # in state_path and strictly increases on every write, even on rollback.
+    path: "/var/lib/exitward/rpz/exitward.rpz.zone"
+    # state_path: "/var/lib/exitward/rpz/exitward.rpz.zone.state.json"
+    zone: "rpz.exitward."
+    ttl: 60
+    interval_sec: 30

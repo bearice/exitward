@@ -58,6 +58,10 @@ proxy:
   tproxy_port: 15001
   # proxy_uid: 991
   enable_http80: false
+  # Phase 3D: deliver intercepted TCP/80 to the agent's HTTP/1.x proxy
+  # (proxy.http_listen_v4 / http_listen_v6 port). 0 keeps TCP/80 on
+  # tproxy_port, where the TLS-SNI proxy denies it as not_tls.
+  http_tproxy_port: 0
 
 # Render, verify and record bundles without touching the kernel.
 dry_run: false

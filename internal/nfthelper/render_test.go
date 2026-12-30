@@ -255,6 +255,27 @@ func TestRenderProxyChains(t *testing.T) {
 	rc, _ = cfg.RenderConfig()
 	s = mustRender(t, rc, makeBundle(k, renderFixture(k)))
 	rejectLines(t, s, "tcp dport 80 ")
+
+	// Phase 3D: a dedicated HTTP/1.x proxy port receives TCP/80 and gets
+	// its own direct-access guard; TLS stays on tproxy_port.
+	cfg.Proxy.HTTPTProxyPort = 15080
+	if _, err := cfg.RenderConfig(); err == nil {
+		t.Fatal("http_tproxy_port without enable_http80 must fail")
+	}
+	cfg.Proxy.EnableHTTP80 = true
+	rc, err = cfg.RenderConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	s = mustRender(t, rc, makeBundle(k, renderFixture(k)))
+	wantLines(t, s,
+		"ip saddr @enforced_v4 tcp dport 80 "+mark+" tproxy ip to 127.0.0.1:15080 accept",
+		"ip6 saddr @enforced_v6 tcp dport 80 "+mark+" tproxy ip6 to [::1]:15080 accept",
+		"ip saddr @enforced_v4 tcp dport 443 "+mark+" tproxy ip to 127.0.0.1:15001 accept",
+		"tcp dport 15001 meta mark & 0x0000ff00 != 0x00000100 drop",
+		"tcp dport 15080 meta mark & 0x0000ff00 != 0x00000100 drop",
+	)
+	rejectLines(t, s, "tcp dport 80 "+mark+" tproxy ip to 127.0.0.1:15001")
 }
 
 func TestRenderStrictBootstrap(t *testing.T) {

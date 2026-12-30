@@ -485,6 +485,28 @@ type BaselineQuery struct {
 	AfterID string
 }
 
+// PeerFlowQuery selects flow_summaries rows of one network that share a
+// 5-tuple and whose started_at falls inside [From, To] (Phase 3D
+// multi-sensor correlation). Results are ordered by started_at.
+type PeerFlowQuery struct {
+	NetworkID string
+	SrcIP     string
+	SrcPort   int
+	DstIP     string
+	DstPort   int
+	L4Proto   string
+	From      time.Time
+	To        time.Time
+	Limit     int
+}
+
+// FlowCounted reports whether a stored flow row was already credited as a
+// flow (it carries counters, a duration or a close) rather than being an
+// L7-only sighting row (zero counters, still "active").
+func FlowCounted(r FlowSummaryRecord) bool {
+	return r.BytesOut > 0 || r.BytesIn > 0 || r.DurationSec > 0 || r.State == "closed"
+}
+
 type FlowTimelineQuery struct {
 	NetworkIDs []string
 	HostID     string

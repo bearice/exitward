@@ -80,6 +80,9 @@ type Store interface {
 	UpsertFlowSummary(ctx context.Context, f FlowSummaryRecord) (FlowUpsertResult, error)
 	UpdateFlowMatchedDomain(ctx context.Context, networkID, agentID, sensorInstanceID, sensorRunID, sensorFlowID, matchedDomain string) error
 	LookupFlowDomain(ctx context.Context, networkID, agentID, sensorInstanceID, sensorRunID, sensorFlowID string) (string, error)
+	// LookupPeerFlows returns flow rows sharing q's 5-tuple within the time
+	// window, from any sensor (the caller excludes its own row).
+	LookupPeerFlows(ctx context.Context, q PeerFlowQuery) ([]FlowSummaryRecord, error)
 	ListFlowTimeline(ctx context.Context, q FlowTimelineQuery) ([]FlowSummaryRecord, error)
 
 	InsertExternalSignal(ctx context.Context, s ExternalSignalRecord) (inserted bool, err error)

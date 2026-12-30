@@ -16,6 +16,9 @@ const (
 
 	DefaultProxyListenV4 = "127.0.0.1:15001"
 	DefaultProxyListenV6 = "[::1]:15001"
+
+	DefaultHTTPProxyListenV4 = "127.0.0.1:15080"
+	DefaultHTTPProxyListenV6 = "[::1]:15080"
 )
 
 // ProxyConfig enables the Phase 3C unprivileged dual-stack TPROXY TLS-SNI
@@ -44,11 +47,24 @@ type ProxyConfig struct {
 	DNSCacheMaxEntries  int      `yaml:"dns_cache_max_entries"`
 	MaxConns            int      `yaml:"max_conns"`
 	MaxQueuedEvents     int      `yaml:"max_queued_events"`
+
+	// HTTPEnabled turns on the Phase 3D HTTP/1.x origin-form proxy for
+	// intercepted TCP/80 (disabled by default; requires enabled). It shares
+	// resolvers, timeouts, prohibited ranges and the verified policy with
+	// the TLS proxy. HTTPListenV4 / HTTPListenV6 must match the helper's
+	// proxy.http_tproxy_port; they default to 127.0.0.1:15080 and
+	// [::1]:15080, and "off" disables one family.
+	HTTPEnabled  bool   `yaml:"http_enabled"`
+	HTTPListenV4 string `yaml:"http_listen_v4"`
+	HTTPListenV6 string `yaml:"http_listen_v6"`
 }
 
 func (c *ProxyConfig) ApplyDefaults() {
 	if strings.TrimSpace(c.ListenV4) == "" && strings.TrimSpace(c.ListenV6) == "" {
 		c.ListenV4, c.ListenV6 = DefaultProxyListenV4, DefaultProxyListenV6
+	}
+	if strings.TrimSpace(c.HTTPListenV4) == "" && strings.TrimSpace(c.HTTPListenV6) == "" {
+		c.HTTPListenV4, c.HTTPListenV6 = DefaultHTTPProxyListenV4, DefaultHTTPProxyListenV6
 	}
 	if c.DNSValidationMode == "" {
 		c.DNSValidationMode = ProxyDNSValidateOriginalDst
@@ -80,9 +96,20 @@ func (c *ProxyConfig) ApplyDefaults() {
 }
 
 // ListenAddrs returns the enabled TPROXY listen addresses.
-func (c ProxyConfig) ListenAddrs() []string {
+func (c ProxyConfig) ListenAddrs() []string { return listenAddrs(c.ListenV4, c.ListenV6) }
+
+// HTTPListenAddrs returns the enabled HTTP proxy listen addresses (none
+// unless http_enabled).
+func (c ProxyConfig) HTTPListenAddrs() []string {
+	if !c.HTTPEnabled {
+		return nil
+	}
+	return listenAddrs(c.HTTPListenV4, c.HTTPListenV6)
+}
+
+func listenAddrs(v4, v6 string) []string {
 	var out []string
-	for _, a := range []string{c.ListenV4, c.ListenV6} {
+	for _, a := range []string{v4, v6} {
 		a = strings.TrimSpace(a)
 		if a != "" && !strings.EqualFold(a, "off") {
 			out = append(out, a)
@@ -133,20 +160,23 @@ func (c ProxyConfig) Validate(policySyncEnabled bool) error {
 	if len(addrs) == 0 {
 		return errors.New("proxy: at least one of listen_v4 / listen_v6 is required")
 	}
-	for i, raw := range []string{c.ListenV4, c.ListenV6} {
-		raw = strings.TrimSpace(raw)
-		if raw == "" || strings.EqualFold(raw, "off") {
-			continue
+	if err := validateListen("proxy.listen", c.ListenV4, c.ListenV6); err != nil {
+		return err
+	}
+	if c.HTTPEnabled {
+		httpAddrs := c.HTTPListenAddrs()
+		if len(httpAddrs) == 0 {
+			return errors.New("proxy: at least one of http_listen_v4 / http_listen_v6 is required when http_enabled")
 		}
-		ap, err := netip.ParseAddrPort(raw)
-		if err != nil || ap.Port() == 0 || ap.Addr().Zone() != "" {
-			return fmt.Errorf("proxy: listen address %q must be a literal IP:port", raw)
+		if err := validateListen("proxy.http_listen", c.HTTPListenV4, c.HTTPListenV6); err != nil {
+			return err
 		}
-		if i == 0 && !ap.Addr().Is4() {
-			return errors.New("proxy.listen_v4 must be an IPv4 address")
-		}
-		if i == 1 && (!ap.Addr().Is6() || ap.Addr().Is4In6()) {
-			return errors.New("proxy.listen_v6 must be a native IPv6 address")
+		for _, h := range httpAddrs {
+			for _, t := range addrs {
+				if h == t {
+					return fmt.Errorf("proxy: http listen address %s collides with the TLS listener", h)
+				}
+			}
 		}
 	}
 	rs, err := c.Resolvers()
@@ -182,6 +212,26 @@ func (c ProxyConfig) Validate(policySyncEnabled bool) error {
 	}
 	if c.DNSCacheMaxEntries < 1 || c.MaxConns < 1 || c.MaxQueuedEvents < 1 {
 		return errors.New("proxy: dns_cache_max_entries, max_conns and max_queued_events must be positive")
+	}
+	return nil
+}
+
+func validateListen(prefix, v4, v6 string) error {
+	for i, raw := range []string{v4, v6} {
+		raw = strings.TrimSpace(raw)
+		if raw == "" || strings.EqualFold(raw, "off") {
+			continue
+		}
+		ap, err := netip.ParseAddrPort(raw)
+		if err != nil || ap.Port() == 0 || ap.Addr().Zone() != "" {
+			return fmt.Errorf("proxy: listen address %q must be a literal IP:port", raw)
+		}
+		if i == 0 && !ap.Addr().Is4() {
+			return errors.New(prefix + "_v4 must be an IPv4 address")
+		}
+		if i == 1 && (!ap.Addr().Is6() || ap.Addr().Is4In6()) {
+			return errors.New(prefix + "_v6 must be a native IPv6 address")
+		}
 	}
 	return nil
 }

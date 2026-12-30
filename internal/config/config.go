@@ -406,6 +406,7 @@ type AgentConfig struct {
 	Enforcement      EnforcementConfig  `yaml:"enforcement"`
 	Proxy            ProxyConfig        `yaml:"proxy"`
 	DNSTap           DNSTapConfig       `yaml:"dnstap"`
+	Export           AgentExportConfig  `yaml:"export"`
 }
 
 // DNSTapConfig enables the pure-Go dnstap (Frame Streams) DNS receiver.
@@ -952,6 +953,7 @@ func (c *AgentConfig) ApplyDefaults() {
 	c.PolicySync.ApplyDefaults(c.Spool.Dir)
 	c.Enforcement.ApplyDefaults()
 	c.Proxy.ApplyDefaults()
+	c.Export.ApplyDefaults()
 	if c.Spool.MaxBytes <= 0 {
 		c.Spool.MaxBytes = 64 << 20
 	}
@@ -1021,6 +1023,9 @@ func (c *AgentConfig) Validate() error {
 		return err
 	}
 	if err := c.Proxy.Validate(c.PolicySync.Enabled); err != nil {
+		return err
+	}
+	if err := c.Export.Validate(c.PolicySync.Enabled); err != nil {
 		return err
 	}
 	if err := c.Suricata.validateEthernet(c.LocalCIDRs); err != nil {

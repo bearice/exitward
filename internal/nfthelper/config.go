@@ -75,6 +75,11 @@ type ProxyConfig struct {
 	TProxyPort   int  `yaml:"tproxy_port"`
 	ProxyUID     *int `yaml:"proxy_uid"`
 	EnableHTTP80 bool `yaml:"enable_http80"`
+	// HTTPTProxyPort (Phase 3D) is where intercepted TCP/80 is delivered:
+	// the agent's proxy.http_listen_v4 / http_listen_v6 port. 0 keeps the
+	// legacy behaviour of sharing tproxy_port (which the TLS-SNI proxy
+	// denies as not_tls).
+	HTTPTProxyPort int `yaml:"http_tproxy_port"`
 }
 
 func (c *Config) UnmarshalYAML(node *yaml.Node) error {
@@ -289,10 +294,11 @@ type RenderConfig struct {
 }
 
 type RenderProxy struct {
-	Enabled      bool
-	TProxyPort   int
-	ProxyUID     int
-	EnableHTTP80 bool
+	Enabled        bool
+	TProxyPort     int
+	ProxyUID       int
+	EnableHTTP80   bool
+	HTTPTProxyPort int
 }
 
 // RenderConfig parses and validates every network literal in the config.
@@ -331,7 +337,14 @@ func (c Config) RenderConfig() (RenderConfig, error) {
 		if c.Proxy.ProxyUID == nil || *c.Proxy.ProxyUID < 0 {
 			return rc, errors.New("proxy.proxy_uid is required (>= 0) when proxy is enabled")
 		}
-		rc.Proxy = RenderProxy{Enabled: true, TProxyPort: c.Proxy.TProxyPort, ProxyUID: *c.Proxy.ProxyUID, EnableHTTP80: c.Proxy.EnableHTTP80}
+		if c.Proxy.HTTPTProxyPort < 0 || c.Proxy.HTTPTProxyPort > 65535 {
+			return rc, errors.New("proxy.http_tproxy_port must be in 0..65535")
+		}
+		if c.Proxy.HTTPTProxyPort != 0 && !c.Proxy.EnableHTTP80 {
+			return rc, errors.New("proxy.http_tproxy_port requires proxy.enable_http80")
+		}
+		rc.Proxy = RenderProxy{Enabled: true, TProxyPort: c.Proxy.TProxyPort, ProxyUID: *c.Proxy.ProxyUID, EnableHTTP80: c.Proxy.EnableHTTP80,
+			HTTPTProxyPort: c.Proxy.HTTPTProxyPort}
 	}
 	return rc, nil
 }
