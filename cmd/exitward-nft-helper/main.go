@@ -16,9 +16,8 @@ import (
 	"time"
 
 	"github.com/bearice/exitward/internal/nfthelper"
+	"github.com/bearice/exitward/internal/version"
 )
-
-const helperVersion = "0.5.0"
 
 func main() {
 	cfgPath := flag.String("config", "/etc/exitward/nft-helper.yaml", "path to nft-helper YAML config")
@@ -90,7 +89,7 @@ func main() {
 		defer cancel()
 		_ = hs.Shutdown(sctx)
 	}()
-	logger.Info("exitward-nft-helper listening", "version", helperVersion, "socket", cfg.SocketPath, "dry_run", cfg.DryRun)
+	logger.Info("exitward-nft-helper listening", "version", version.Version, "socket", cfg.SocketPath, "dry_run", cfg.DryRun)
 	if err := hs.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		logger.Error("serve failed", "err", err)
 		os.Exit(1)
