@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/bearice/exitward/internal/dyntriage"
+	"github.com/bearice/exitward/internal/eval"
 	"github.com/bearice/exitward/internal/store"
 )
 
@@ -16,14 +17,16 @@ type batchTriageKey struct{}
 // loaded lazily at most once, so a large batch costs O(1) queries per network
 // and a new batch always sees fresh operator changes.
 type batchTriage struct {
-	exemptions map[string][]dyntriage.CompiledExemption
-	settings   map[string]dyntriage.Effective
+	exemptions  map[string][]dyntriage.CompiledExemption
+	settings    map[string]dyntriage.Effective
+	policyRules map[string][]eval.PolicyRule
 }
 
 func withBatchTriage(ctx context.Context) context.Context {
 	return context.WithValue(ctx, batchTriageKey{}, &batchTriage{
-		exemptions: map[string][]dyntriage.CompiledExemption{},
-		settings:   map[string]dyntriage.Effective{},
+		exemptions:  map[string][]dyntriage.CompiledExemption{},
+		settings:    map[string]dyntriage.Effective{},
+		policyRules: map[string][]eval.PolicyRule{},
 	})
 }
 
@@ -73,4 +76,26 @@ func (e *Engine) triageSettings(ctx context.Context, networkID string) (dyntriag
 		cache.settings[networkID] = eff
 	}
 	return eff, nil
+}
+
+// activeEvalRules loads one coherent ruleset per network and ingest batch.
+func (e *Engine) activeEvalRules(ctx context.Context, networkID string) ([]eval.PolicyRule, error) {
+	cache, _ := ctx.Value(batchTriageKey{}).(*batchTriage)
+	if cache != nil {
+		if v, ok := cache.policyRules[networkID]; ok {
+			return v, nil
+		}
+	}
+	recs, err := e.store.ListActivePolicyRules(ctx, networkID, time.Now().UTC())
+	if err != nil {
+		return nil, err
+	}
+	out := make([]eval.PolicyRule, 0, len(recs))
+	for _, r := range recs {
+		out = append(out, eval.PolicyRule{ID: r.ID, NetworkID: r.NetworkID, ScopeType: r.ScopeType, ScopeID: r.ScopeID, Action: r.Action, MatchType: r.MatchType, Pattern: r.Pattern, L4Proto: r.L4Proto, DstPort: r.DstPort, ExpiresAt: r.ExpiresAt, Enabled: r.Enabled})
+	}
+	if cache != nil {
+		cache.policyRules[networkID] = out
+	}
+	return out, nil
 }

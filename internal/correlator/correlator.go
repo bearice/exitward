@@ -16,6 +16,7 @@ import (
 	"github.com/bearice/exitward/internal/config"
 	"github.com/bearice/exitward/internal/domain"
 	"github.com/bearice/exitward/internal/dyntriage"
+	"github.com/bearice/exitward/internal/eval"
 	"github.com/bearice/exitward/internal/hostctx"
 	"github.com/bearice/exitward/internal/protocol"
 	"github.com/bearice/exitward/internal/store"
@@ -1531,6 +1532,69 @@ func (e *Engine) recordObservation(ctx context.Context, host *store.HostRecord, 
 		// domain, so hot bursts drop instead of stalling ingest.
 		e.enqueueEnrichment(ctx, targetType, target)
 	}
+	if !isExemptSighting(ctx) && !(signalSource == "dns" && proto == "udp" && port == 53) {
+		rules, err := e.activeEvalRules(ctx, host.NetworkID)
+		if err != nil {
+			return err
+		}
+		q := eval.Query{Host: eval.HostContext{ID: host.ID, NetworkID: host.NetworkID, Role: host.Role, Mode: host.Mode, Protected: host.Protected}, TargetType: targetType, Target: target, L4Proto: proto, DstPort: port, Now: time.Now().UTC()}
+		dec := eval.Evaluate(q, rules)
+		if dec.Verdict == "deny" && dec.MatchedRuleID != "" {
+			if trig == nil {
+				trig = &anomalyTrigger{evidence: map[string]any{}}
+			}
+			trig.reasons = appendReason(trig.reasons, "policy_denied")
+			if trig.risk < 90 {
+				trig.risk = 90
+			}
+			trig.severity = "high"
+			if trig.evidence == nil {
+				trig.evidence = map[string]any{}
+			}
+			trig.evidence["matched_rule_id"] = dec.MatchedRuleID
+			trig.evidence["matched_scope"] = dec.MatchedScope
+			trig.evidence["policy_verdict"] = "deny"
+			trig.evidence["signal"] = signalSource
+			trig.evidence["etld_plus_one"] = etld
+			return e.raiseReviewAndAlert(ctx, host, targetType, target, proto, port, trig, obsAt)
+		}
+		if host.Mode == "warn" || host.Mode == "enforce_whitelist" {
+			q.Host.Mode = "enforce_whitelist"
+			strict := eval.Evaluate(q, rules)
+			if strict.Verdict == "allow" {
+				if forceReview && trig != nil {
+					return e.raiseReviewAndAlert(ctx, host, targetType, target, proto, port, trig, obsAt)
+				}
+				return nil
+			}
+			if forceReview && trig != nil {
+				trig.reasons = appendReason(trig.reasons, "unapproved_egress")
+				if trig.evidence == nil {
+					trig.evidence = map[string]any{}
+				}
+				trig.evidence["would_block"] = true
+				return e.raiseReviewAndAlert(ctx, host, targetType, target, proto, port, trig, obsAt)
+			}
+			if !isNew {
+				open, err := e.activeReviewExists(ctx, host, targetType, target, proto, port)
+				if err != nil {
+					return err
+				}
+				if open {
+					return nil
+				}
+			}
+			reasons := []string{"unapproved_egress"}
+			if isNew {
+				reasons = append(reasons, "first_seen")
+			}
+			risk, sev := 65, "medium"
+			if host.Protected || host.Role == "infra" || host.Role == "iot" {
+				risk, sev = 75, "high"
+			}
+			return e.raiseReviewAndAlert(ctx, host, targetType, target, proto, port, &anomalyTrigger{reasons: reasons, risk: risk, severity: sev, evidence: map[string]any{"would_block": true, "policy_verdict": "deny", "host_mode": host.Mode, "signal": signalSource, "etld_plus_one": etld}}, obsAt)
+		}
+	}
 	if forceReview && trig != nil {
 		return e.raiseReviewAndAlert(ctx, host, targetType, target, proto, port, trig, obsAt)
 	}
@@ -1561,6 +1625,15 @@ func (e *Engine) recordObservation(ctx context.Context, host *store.HostRecord, 
 		}, obsAt)
 	}
 	return nil
+}
+
+func appendReason(reasons []string, reason string) []string {
+	for _, r := range reasons {
+		if r == reason {
+			return reasons
+		}
+	}
+	return append(reasons, reason)
 }
 
 func (e *Engine) recordOverflow(ctx context.Context, host *store.HostRecord, sampleTarget string, obsAt time.Time) error {

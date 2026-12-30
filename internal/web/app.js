@@ -888,6 +888,60 @@
     return section('Inventory', h('div', { class: 'action-bar' }, rename, bindings, merge, del));
   }
 
+  function hostBootstrapControl(netId, host) {
+    if (!can('policy_admin') || !canWrite()) return null;
+    return section('Allowlist', h('div', { class: 'action-bar' },
+      h('button', { class: 'btn btn-sm', onclick: () => bootstrapAllowlist(netId, host.id) }, 'Bootstrap Allowlist…')));
+  }
+
+  // BEGIN bootstrapAllowlist
+  async function bootstrapAllowlist(netId, hostId) {
+    const path = hostPath(netId, hostId) + '/bootstrap-allowlist';
+    const base = { reason: 'console baseline bootstrap' };
+    let preview;
+    try { preview = await apiWrite('POST', path, { ...base, dry_run: true }); }
+    catch (err) { if (err instanceof AuthError) return logout(err.message); return toast(err.message, true); }
+    const selected = new Set((preview.candidates || []).map(c => c.key));
+    return new Promise(resolve => {
+      const done = () => { closeModal(); resolve(); };
+      state.modalDone = done;
+      const rows = (preview.candidates || []).map(c => {
+        const check = h('input', { type: 'checkbox', checked: true, 'aria-label': 'Include ' + c.key });
+        check.addEventListener('change', () => { if (check.checked) selected.add(c.key); else selected.delete(c.key); });
+        return h('tr', null, h('td', null, check), h('td', { class: 'mono small' }, c.key), h('td', null, c.rule.match_type));
+      });
+      const skipped = h('div', { class: 'chips' }, Object.entries(preview.skipped || {}).filter(([, n]) => n).map(([name, n]) => badge(`${name.replaceAll('_', ' ')}: ${n}`, 'b-med')));
+      const commit = h('button', { class: 'btn btn-primary', onclick: async () => {
+        commit.disabled = true;
+        try {
+          const onlyKeys = [...selected].sort();
+          if (!onlyKeys.length) { toast('Select at least one candidate'); return; }
+          const body = { ...base, only_keys: onlyKeys, dry_run: true };
+          const chosen = await apiWrite('POST', path, body);
+          const write = { ...body, dry_run: false, expected_state_version: chosen.state_version,
+            expected_candidate_digest: chosen.candidate_digest };
+          const key = newKey();
+          let result;
+          try { result = await apiWrite('POST', path, write, key); }
+          catch (err) {
+            if (!(err instanceof ApiError) || err.status !== 428 || !err.data.preview) throw err;
+            const conf = err.data.preview;
+            if (!(await confirmProtected(conf))) { done(); return; }
+            result = await apiWrite('POST', path, { ...write, confirmation_token: conf.confirmation_token }, key);
+          }
+          toast(result.summary || 'Allowlist created'); done(); refreshMeta(); render({ silent: true }); closeDrawer();
+        } catch (err) { if (err instanceof AuthError) logout(err.message); else toast(err.message, true); }
+        finally { commit.disabled = false; }
+      } }, 'Create selected allow rules');
+      openModal(h('h3', null, `Bootstrap Allowlist for ${hostId}`),
+        h('div', { class: 'muted small' }, 'Candidate rules from observed baselines. Select destinations to allow before committing one signed revision.'),
+        h('div', { class: 'bootstrap-table-wrap' }, h('table', { class: 'bootstrap-table' },
+          h('thead', null, h('tr', null, h('th', null, 'Use'), h('th', null, 'Baseline key'), h('th', null, 'Match'))), h('tbody', null, rows))),
+        skipped, h('div', { class: 'actions' }, h('button', { class: 'btn', onclick: done }, 'Cancel'), commit));
+    });
+  }
+  // END bootstrapAllowlist
+
   // New Host: create a DB-managed host (optionally CIDR-mapped, e.g. a pod network).
   async function newHostDialog(networks) {
     if (!networks.length) return toast('No network in scope', true);
@@ -1127,6 +1181,7 @@
       hostContextSection(netId, host, ctrl, () => { if (!ctrl.signal.aborted) showHost(netId, hostId); }),
       hostModeControl(netId, host),
       hostInventoryControl(netId, host, ctrl),
+      hostBootstrapControl(netId, host),
       h('div', null, tabBar, tabBody));
     openDrawer(title, body);
     select('baselines');
@@ -1848,6 +1903,7 @@
             ['Role', a.role || '—'],
             ['Version', hl.agent_version || '—'],
             ['Last heartbeat', h('span', { title: fmtAbs(a.last_heartbeat_at) }, fmtRel(a.last_heartbeat_at))],
+            ['Policy sync', hl.policy_status ? h('span', { class: 'chips' }, badge(hl.policy_status, hl.policy_status === 'ok' ? 'b-ok' : hl.policy_status === 'degraded' ? 'b-med' : 'b-crit'), h('span', { class: 'mono small' }, `r${hl.policy_revision || 0} · ${String(hl.policy_bundle_sha256 || '').slice(0, 12)}`), h('span', { class: 'muted small' }, hl.policy_valid_until ? `valid until ${fmtAbs(hl.policy_valid_until)}` : '')) : 'Disabled'],
             ['Policy revision', h('span', { class: 'chips' },
               h('span', { class: 'mono small', title: 'desired / installed / acked' }, `${a.desired_revision} / ${a.installed_revision} / ${a.acked_revision}`),
               badge(synced ? 'in sync' : 'drift', synced ? 'b-ok' : 'b-med'))],
@@ -2470,7 +2526,7 @@
   if (globalThis.__exitwardConsoleTest && typeof globalThis.__exitwardConsoleTest === 'object') {
     Object.assign(globalThis.__exitwardConsoleTest, {
       hostContextModal, hostContextView, viewReviews, viewHosts, reviewBaseQuery, groupDrillQuery, groupFilterParams, bulkFilterRequest, state, onNetworkChange,
-      setParams, buildHash, showReview, closeDrawer, hostInventoryControl, deleteHostFlow, confirmDeleteHost,
+      setParams, buildHash, showReview, closeDrawer, hostInventoryControl, deleteHostFlow, confirmDeleteHost, hostBootstrapControl, bootstrapAllowlist, viewGateways,
     });
   }
 

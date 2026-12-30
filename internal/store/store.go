@@ -25,6 +25,7 @@ type Store interface {
 	GetHost(ctx context.Context, networkID, hostID string) (*HostRecord, error)
 	ListHosts(ctx context.Context, networkIDs []string, limit int) ([]HostSummary, error)
 	BindHostAddress(ctx context.Context, b AddressBinding) error
+	ListActiveAddressBindings(ctx context.Context, networkID string) ([]AddressBinding, error)
 	ResolveHostAt(ctx context.Context, networkID, ip string, at time.Time) (*HostRecord, error)
 	// EnsureObservedHost inserts an auto-created inventory host (mac-*) if it
 	// does not exist yet; an existing row is never modified. NameSource
@@ -149,6 +150,9 @@ type Store interface {
 	// by PolicyTx.LockNetwork). fn may be retried on transient busy errors and
 	// must not perform external side effects.
 	WithPolicyTx(ctx context.Context, fn func(tx PolicyTx) error) error
+	// WithPolicyReadSnapshot presents one consistent read view without
+	// changing policy-writer transaction isolation.
+	WithPolicyReadSnapshot(ctx context.Context, fn func(tx PolicyTx) error) error
 	GetNetworkStateVersion(ctx context.Context, networkID string) (int64, error)
 	ListNetworksWithElapsedRules(ctx context.Context, now time.Time) ([]string, error)
 	GetLatestRevision(ctx context.Context, networkID string) (*PolicyRevisionRecord, error)
@@ -181,6 +185,7 @@ type Store interface {
 
 // PolicyTx is the narrow transactional surface used by the policy service.
 type PolicyTx interface {
+	ReadStateVersion(ctx context.Context, networkID string) (int64, error)
 	// LockNetwork ensures a network_state row exists, serializes concurrent
 	// policy writers for the network, and returns the current state_version.
 	LockNetwork(ctx context.Context, networkID string) (int64, error)
@@ -192,7 +197,11 @@ type PolicyTx interface {
 	ConsumeNonce(ctx context.Context, nonce, principal, networkID string, expiresAt, now time.Time) error
 
 	ListHosts(ctx context.Context, networkID string) ([]HostRecord, error)
+	ListHostsSnapshot(ctx context.Context, networkID string) ([]HostRecord, error)
+	ListActiveAddressBindings(ctx context.Context, networkID string) ([]AddressBinding, error)
 	GetHost(ctx context.Context, networkID, hostID string) (*HostRecord, error)
+	ListHostBaselines(ctx context.Context, networkID, hostID string) ([]BaselineRecord, error)
+	ListHostActiveReviews(ctx context.Context, networkID, hostID string) ([]ReviewItemRecord, error)
 	SetHostPosture(ctx context.Context, networkID, hostID, mode string, protected bool, autonomy string, at time.Time) error
 	// SetHostProfile sets operator-owned display_name/role/notes (name_source=operator)
 	// and advances updated_at. A notes change also advances context_version

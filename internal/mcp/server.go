@@ -251,6 +251,7 @@ func (s *Server) visibleTools(p *authz.Principal) []map[string]any {
 			"limit": map[string]any{"type": "integer", "maximum": 200},
 		}, nil),
 		toolDef("get_gateway_health", "Inspect connected gateway agents, revision convergence, and drop/spool counters.", map[string]any{}, nil),
+		toolDef("get_latest_revision", "Get the latest signed policy revision and its Ed25519 public key.", map[string]any{"network_id": map[string]any{"type": "string"}}, []string{"network_id"}),
 		toolDef("draft_host_whitelist", "Generate a read-only proposed allowlist draft from a host's observed domain baseline.", map[string]any{
 			"network_id": map[string]any{"type": "string"},
 			"host_id":    map[string]any{"type": "string"},
@@ -258,6 +259,9 @@ func (s *Server) visibleTools(p *authz.Principal) []map[string]any {
 		}, []string{"network_id", "host_id"}),
 	}
 	tools = append(tools, s.phase2Tools(p)...)
+	if s.policy != nil && p.HasCapability(authz.CapPolicyAdmin) {
+		tools = append(tools, toolDef("bootstrap_host_allowlist", "Preview or commit host baseline allowlist candidates atomically.", map[string]any{"network_id": map[string]any{"type": "string"}, "host_id": map[string]any{"type": "string"}, "dry_run": map[string]any{"type": "boolean"}, "min_observations": map[string]any{"type": "integer"}, "min_age_sec": map[string]any{"type": "integer"}, "include_raw_ip": map[string]any{"type": "boolean"}, "exclude_unresolved_reviews": map[string]any{"type": "boolean"}, "exclude_dns_only": map[string]any{"type": "boolean"}, "max_rules": map[string]any{"type": "integer"}, "only_keys": map[string]any{"type": "array", "items": map[string]any{"type": "string"}}, "expected_state_version": map[string]any{"type": "integer"}, "expected_candidate_digest": map[string]any{"type": "string"}, "reason": map[string]any{"type": "string"}, "confirmation_token": map[string]any{"type": "string"}, "idempotency_key": map[string]any{"type": "string"}}, []string{"network_id", "host_id"}))
+	}
 	tools = append(tools, s.suppressionTools(p)...)
 	tools = append(tools, s.dynamicTriageTools(p)...)
 	tools = append(tools, s.bulkTools(p)...)
@@ -327,6 +331,30 @@ func (s *Server) executeTool(ctx context.Context, p *authz.Principal, name strin
 		rawArgs = []byte("{}")
 	}
 	switch name {
+	case "bootstrap_host_allowlist":
+		return s.bootstrapTool(ctx, p, rawArgs)
+	case "get_latest_revision":
+		var a struct {
+			NetworkID string `json:"network_id"`
+		}
+		if err := decodeStrictArgs(rawArgs, &a); err != nil {
+			return nil, err
+		}
+		if err := authz.RequireNetwork(p, authz.CapRead, a.NetworkID); err != nil {
+			return nil, err
+		}
+		if s.policy == nil {
+			return nil, errors.New("policy service unavailable")
+		}
+		rev, err := s.policy.LatestRevision(ctx, a.NetworkID)
+		out := map[string]any{"network_id": a.NetworkID, "key_id": s.policy.Signer().KeyID(), "public_key_b64": s.policy.Signer().PublicKeyBase64(), "revision": int64(0)}
+		if err == nil {
+			out["revision"] = rev.Revision
+			out["latest"] = rev
+		} else if !errors.Is(err, store.ErrNotFound) {
+			return nil, err
+		}
+		return out, nil
 	case "list_hosts":
 		var a struct {
 			Limit int `json:"limit"`

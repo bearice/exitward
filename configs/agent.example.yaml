@@ -127,3 +127,14 @@ dnstap:
   # this is set. Only responses (QR=1) with one IN question are admitted, and
   # only answers owned by the qname or a CNAME reachable from it are kept.
   allow_remote_tcp: false
+
+# Optional signed desired-policy sync. Pin the raw 32-byte Ed25519 public key
+# shown by GET /api/v1/revisions/latest (public_key_b64) or server startup log.
+# The cache is private (0600), reverified at startup, and never enforces traffic.
+policy_sync:
+  enabled: false
+  # public_key: "<base64 or hex Ed25519 public key>"
+  # public_key_file: "/etc/exitward/policy-public.pem" # PKIX PEM or raw base64/hex
+  cache_path: "/var/lib/exitward-agent/spool/policy-cache.json"
+  sync_interval_sec: 30
+  max_clock_skew_sec: 300
