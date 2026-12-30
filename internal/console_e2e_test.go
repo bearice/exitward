@@ -6,9 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"os/exec"
-	"path/filepath"
+	"regexp"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -24,66 +22,8 @@ import (
 	"github.com/bearice/exitward/internal/store"
 )
 
-// TestConsoleJSSyntax validates the embedded console script with node when available.
-func TestConsoleJSSyntax(t *testing.T) {
-	node, err := exec.LookPath("node")
-	if err != nil {
-		t.Skip("node not installed; skipping JS syntax check")
-	}
-	out, err := exec.Command(node, "--check", filepath.Join("web", "app.js")).CombinedOutput()
-	if err != nil {
-		t.Fatalf("node --check internal/web/app.js: %v\n%s", err, out)
-	}
-}
-
-// TestConsoleHostContextForm runs the headless Host Context editor regression
-// (structured rows, target_type round-trip, "|" in strings, notes omission).
-func TestConsoleHostContextForm(t *testing.T) {
-	node, err := exec.LookPath("node")
-	if err != nil {
-		t.Skip("node not installed; skipping console form test")
-	}
-	out, err := exec.Command(node, filepath.Join("web", "hostctx_form_test.mjs")).CombinedOutput()
-	if err != nil {
-		t.Fatalf("node internal/web/hostctx_form_test.mjs: %v\n%s", err, out)
-	}
-	if !strings.Contains(string(out), "hostctx form: ok") {
-		t.Fatalf("unexpected form test output: %s", out)
-	}
-}
-
-// TestConsoleSystemStatsSidebar runs the headless Issue #27 regression
-// (Overview egress_24h chart + System card, fallback, sidebar collapse).
-func TestConsoleSystemStatsSidebar(t *testing.T) {
-	node, err := exec.LookPath("node")
-	if err != nil {
-		t.Skip("node not installed; skipping console system stats test")
-	}
-	out, err := exec.Command(node, filepath.Join("web", "system_stats_sidebar_test.mjs")).CombinedOutput()
-	if err != nil {
-		t.Fatalf("node internal/web/system_stats_sidebar_test.mjs: %v\n%s", err, out)
-	}
-	if !strings.Contains(string(out), "system_stats_sidebar_test: ok") {
-		t.Fatalf("unexpected system stats UI test output: %s", out)
-	}
-}
-
-// TestConsoleReviewGroupsUI runs the headless group_by Console regression
-// (grouped Review Inbox: query contract, Expand, stale-render abort, Filter,
-// Dismiss group… with cap note, dry-run and 428; Hosts Group by Role).
-func TestConsoleReviewGroupsUI(t *testing.T) {
-	node, err := exec.LookPath("node")
-	if err != nil {
-		t.Skip("node not installed; skipping console group_by test")
-	}
-	out, err := exec.Command(node, filepath.Join("web", "review_groups_ui_test.mjs")).CombinedOutput()
-	if err != nil {
-		t.Fatalf("node internal/web/review_groups_ui_test.mjs: %v\n%s", err, out)
-	}
-	if !strings.Contains(string(out), "review groups ui: ok") {
-		t.Fatalf("unexpected group_by UI test output: %s", out)
-	}
-}
+// consoleCSP is the strict policy internal/web applies to every console response.
+const consoleCSP = "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
 
 // TestConsoleE2E drives every Phase 2 + bulk-dismiss REST/UI contract the
 // console depends on against a live httptest.Server (embedded assets included).
@@ -178,34 +118,53 @@ func runConsoleE2E(t *testing.T, st store.Store) {
 	}
 
 	// ---------------------------------------------------------- embedded console assets
+	// The React console (web/) is built into internal/web/dist and embedded:
+	// "/" serves index.html (no-cache) with the strict CSP, and every hashed
+	// asset it references loads with 200 + immutable caching.
 	code, hdr, html := get("/")
-	if code != http.StatusOK || !strings.Contains(html, `<script src="app.js">`) || !strings.Contains(html, "Review Inbox") {
-		t.Fatalf("GET /: %d %q", code, html[:min(len(html), 200)])
+	if code != http.StatusOK || !strings.Contains(hdr.Get("Content-Type"), "text/html") || !strings.Contains(html, `<div id="root"></div>`) {
+		t.Fatalf("GET /: %d %s %q", code, hdr.Get("Content-Type"), html[:min(len(html), 200)])
 	}
-	if !strings.Contains(hdr.Get("Content-Security-Policy"), "script-src 'self'") || hdr.Get("X-Frame-Options") != "DENY" {
+	if hdr.Get("Content-Security-Policy") != consoleCSP || hdr.Get("X-Frame-Options") != "DENY" ||
+		hdr.Get("X-Content-Type-Options") != "nosniff" || hdr.Get("Referrer-Policy") != "no-referrer" || hdr.Get("Cache-Control") != "no-cache" {
 		t.Fatalf("console security headers missing: %v", hdr)
 	}
-	code, hdr, js := get("/app.js")
-	if code != http.StatusOK || !strings.Contains(hdr.Get("Content-Type"), "javascript") {
-		t.Fatalf("GET /app.js: %d %s", code, hdr.Get("Content-Type"))
+	if code, hdr, _ := get("/index.html"); code != http.StatusMovedPermanently && code != http.StatusOK {
+		t.Fatalf("GET /index.html: %d %v", code, hdr)
 	}
-	for _, needle := range []string{"/api/v1/reviews/bulk-dismiss", "dry_run: true", "Dismiss selected", "Dismiss matching filter", "expected_count",
-		"/api/v1/reviews/groups", "Dismiss group…", "Group by Role", "Domain (eTLD+1)", "Host × SID"} {
+	scripts := regexp.MustCompile(`<script type="module" crossorigin src="\./(assets/[^"]+\.js)"`).FindAllStringSubmatch(html, -1)
+	styles := regexp.MustCompile(`<link rel="stylesheet" crossorigin href="\./(assets/[^"]+\.css)"`).FindAllStringSubmatch(html, -1)
+	if len(scripts) != 1 || len(styles) != 1 {
+		t.Fatalf("index.html must reference one module script and one stylesheet: %q", html)
+	}
+	if m := regexp.MustCompile(`(?i)(src|href)="(https?:)?//|<script>|<style|\sstyle=`).FindString(html); m != "" {
+		t.Fatalf("index.html contains %q (external origin or inline code breaks the CSP)", m)
+	}
+	code, hdr, js := get("/" + scripts[0][1])
+	if code != http.StatusOK || !strings.Contains(hdr.Get("Content-Type"), "javascript") ||
+		hdr.Get("Cache-Control") != "public, max-age=31536000, immutable" || hdr.Get("Content-Security-Policy") != consoleCSP {
+		t.Fatalf("GET /%s: %d %v", scripts[0][1], code, hdr)
+	}
+	for _, needle := range []string{"/api/v1/reviews/bulk-dismiss", "dry_run", "Dismiss selected", "Dismiss matching filter", "expected_count", "expected_selection_digest",
+		"/api/v1/reviews/groups", "Dismiss group…", "Group by Role", "Domain (eTLD+1)", "Host × SID", "exitward_token", "exitward_sidebar_collapsed",
+		"/api/v1/system/stats", "/bootstrap-allowlist", "signature_prefix", "dst_cidrs", "resolved_domains", "triage_guidance"} {
 		if !strings.Contains(js, needle) {
-			t.Fatalf("served app.js missing %q", needle)
+			t.Fatalf("served console bundle missing %q", needle)
 		}
 	}
-	if node, err := exec.LookPath("node"); err == nil {
-		p := filepath.Join(t.TempDir(), "app.js")
-		if err := os.WriteFile(p, []byte(js), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		if out, err := exec.Command(node, "--check", p).CombinedOutput(); err != nil {
-			t.Fatalf("served app.js fails node --check: %v\n%s", err, out)
-		}
+	code, hdr, css := get("/" + styles[0][1])
+	if code != http.StatusOK || !strings.Contains(hdr.Get("Content-Type"), "text/css") || !strings.Contains(css, "--accent") ||
+		hdr.Get("Cache-Control") != "public, max-age=31536000, immutable" {
+		t.Fatalf("GET /%s: %d %v", styles[0][1], code, hdr)
 	}
-	if code, _, _ := get("/app.css"); code != http.StatusOK {
-		t.Fatalf("GET /app.css: %d", code)
+	if code, _, _ := get("/assets/missing-0000.js"); code != http.StatusNotFound {
+		t.Fatalf("GET missing asset: want 404, got %d", code)
+	}
+	// The retired vanilla SPA is no longer embedded.
+	for _, old := range []string{"/app.js", "/app.css"} {
+		if code, _, _ := get(old); code != http.StatusNotFound {
+			t.Fatalf("GET %s: want 404, got %d", old, code)
+		}
 	}
 
 	// ---------------------------------------------------------- whoami
@@ -479,39 +438,5 @@ func runConsoleE2E(t *testing.T, st store.Store) {
 		if it.(map[string]any)["target_type"] != "raw_ip" {
 			t.Fatalf("target_type filter leaked %v", it)
 		}
-	}
-}
-
-// TestConsoleHostDeleteUI runs the headless Delete Host Console regression
-// (impact preview, typed confirmation, DELETE with token, 409 handling) and
-// the review-drawer blank l4_proto round-trip (Issue #15).
-func TestConsoleHostDeleteUI(t *testing.T) {
-	node, err := exec.LookPath("node")
-	if err != nil {
-		t.Skip("node not installed; skipping console delete-host test")
-	}
-	out, err := exec.Command(node, filepath.Join("web", "host_delete_ui_test.mjs")).CombinedOutput()
-	if err != nil {
-		t.Fatalf("node internal/web/host_delete_ui_test.mjs: %v\n%s", err, out)
-	}
-	if !strings.Contains(string(out), "host delete ui: ok") {
-		t.Fatalf("unexpected delete-host UI test output: %s", out)
-	}
-}
-
-// TestConsoleUIPolish runs the headless Issue #29 regression (Review drawer
-// origin / direction / last occurrence / resolved domains, Host Detail glance
-// card, Suppress signature_prefix, Flow Exemption dst_cidrs).
-func TestConsoleUIPolish(t *testing.T) {
-	node, err := exec.LookPath("node")
-	if err != nil {
-		t.Skip("node not installed; skipping console UI polish test")
-	}
-	out, err := exec.Command(node, filepath.Join("web", "ui_polish_test.mjs")).CombinedOutput()
-	if err != nil {
-		t.Fatalf("node internal/web/ui_polish_test.mjs: %v\n%s", err, out)
-	}
-	if !strings.Contains(string(out), "ui polish: ok") {
-		t.Fatalf("unexpected UI polish test output: %s", out)
 	}
 }

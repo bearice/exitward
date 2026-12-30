@@ -12,3 +12,7 @@
 .DS_Store
 coverage.out
 *.env
+
+# Web console (web/): dependencies are installed by npm ci; the built bundle
+# in internal/web/dist is committed so go build / Nix work offline.
+web/node_modules/

@@ -2,12 +2,8 @@ package integration_test
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"net/http"
-	"os"
-	"os/exec"
-	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -186,57 +182,9 @@ func TestAuditM6BulkStatusFilter(t *testing.T) {
 	})
 }
 
-// TestAuditM6ConsoleBulkFilterBody runs the Console's pure request builder in
-// node and checks that a single status chip is submitted as filter.status.
-func TestAuditM6ConsoleBulkFilterBody(t *testing.T) {
-	node, err := exec.LookPath("node")
-	if err != nil {
-		t.Skip("node not installed")
-	}
-	src, err := os.ReadFile(filepath.Join("web", "app.js"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	s := string(src)
-	i, j := strings.Index(s, "// BEGIN bulkFilterRequest"), strings.Index(s, "// END bulkFilterRequest")
-	if i < 0 || j < i {
-		t.Fatal("bulkFilterRequest markers missing")
-	}
-	for _, needle := range []string{"expected_selection_digest: pv.selection_digest", "bulkFilterRequest(params, status, bulkNetwork(), BULK_MAX_LIMIT)"} {
-		if !strings.Contains(s, needle) {
-			t.Fatalf("app.js missing %q", needle)
-		}
-	}
-	script := s[i:j] + `
-const out = {};
-for (const st of ['open', 'new', 'needs_human']) out[st] = bulkFilterRequest({}, st, 'net-p', 500).body;
-out.hosted = bulkFilterRequest({ host_id: 'ws-1' }, 'agent_triaged', 'net-p', 500).body;
-process.stdout.write(JSON.stringify(out));`
-	p := filepath.Join(t.TempDir(), "probe.js")
-	if err := os.WriteFile(p, []byte(script), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	raw, err := exec.Command(node, p).CombinedOutput()
-	if err != nil {
-		t.Fatalf("node: %v\n%s", err, raw)
-	}
-	var got map[string]map[string]any
-	if err := json.Unmarshal(raw, &got); err != nil {
-		t.Fatalf("%v: %s", err, raw)
-	}
-	if got["open"]["confirm_all_in_network"] != true || got["open"]["filter"] != nil {
-		t.Fatalf("open: %v", got["open"])
-	}
-	for _, st := range []string{"new", "needs_human"} {
-		f, _ := got[st]["filter"].(map[string]any)
-		if got[st]["confirm_all_in_network"] != nil || f["status"] != st {
-			t.Fatalf("%s must send filter.status without confirm_all: %v", st, got[st])
-		}
-	}
-	if f, _ := got["hosted"]["filter"].(map[string]any); f["status"] != "agent_triaged" || f["host_id"] != "ws-1" {
-		t.Fatalf("hosted: %v", got["hosted"])
-	}
-}
+// The Console's pure bulk filter builder (bulkFilterRequest: a single status
+// chip is submitted as filter.status) is covered by the React console's
+// Vitest suite: web/src/lib/review.test.ts.
 
 // TestAuditL1SharedBulkFilterNoRace: concurrent Go callers sharing one filter
 // pointer must not race (run under -race).

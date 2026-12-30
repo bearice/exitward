@@ -63,6 +63,48 @@ jobs:
           CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o dist/linux-amd64/ ./cmd/...
           CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -o dist/linux-arm64/ ./cmd/...
 
+  frontend-test:
+    name: Console (React + Vite) Typecheck, Tests & Embedded Build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Vitest + React Testing Library
+        run: npm test
+
+      - name: Build embedded console bundle
+        run: npm run build
+
+      # The Go binary embeds internal/web/dist; the committed bundle must
+      # match a fresh build of web/ exactly.
+      - name: Check committed dist is up to date
+        working-directory: .
+        run: |
+          git diff --exit-code -- internal/web/dist
+          untracked=$(git status --porcelain --untracked-files=all -- internal/web/dist)
+          if [ -n "$untracked" ]; then
+            echo "internal/web/dist is stale; run 'npm run build' in web/ and commit:"
+            echo "$untracked"
+            exit 1
+          fi
+
   nix-flake:
     name: Nix Flake Build & Cache (${{ matrix.system }})
     needs: [go-test]

@@ -1,0 +1,27 @@
+/* Additions for the React console (layered on app.css design tokens). */
+#root { min-height: 100vh; }
+html, body { overflow-x: hidden; }
+.main, .view, .card, .card-body, .grid > * { min-width: 0; }
+.table-wrap { overflow-x: auto; max-width: 100%; }
+
+/* Mobile: slide-over sidebar with a dismiss scrim. */
+.nav-scrim { display: none; }
+@media (max-width: 900px) {
+  .shell.nav-open .nav-scrim { display: block; position: fixed; inset: 0; z-index: 14; background: rgba(0, 0, 0, .45); }
+}
+
+/* Collapsed desktop rail: hover tooltips for icon-only nav items. */
+@media (min-width: 901px) {
+  .shell.sidebar-collapsed #nav a::after {
+    content: attr(title); position: absolute; left: calc(100% + 10px); top: 50%; transform: translateY(-50%);
+    background: var(--panel-2); color: var(--text); border: 1px solid var(--border-2); border-radius: 6px;
+    padding: 3px 8px; font-size: 12px; white-space: nowrap; pointer-events: none; opacity: 0; transition: opacity .12s; z-index: 30;
+    box-shadow: var(--shadow);
+  }
+  .shell.sidebar-collapsed #nav a:hover::after, .shell.sidebar-collapsed #nav a:focus-visible::after { opacity: 1; }
+  .shell.sidebar-collapsed .sidebar { overflow: visible; }
+}
+
+.row-actions { display: inline-flex; gap: 6px; flex-wrap: nowrap; }
+.modal[hidden] { display: none !important; }
+.kpi.clickable:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
