@@ -28,21 +28,22 @@
   <!-- Shell -->
   <div id="shell" class="shell" hidden>
     <aside class="sidebar">
-      <div class="brand"><span class="logo"></span><span>Exitward</span><span class="phase" title="Desired policy (enforcement activates in Phase 3)">Phase 2</span></div>
+      <div class="brand"><span class="logo"></span><span class="brand-name">Exitward</span><span class="phase" title="Desired policy (enforcement activates in Phase 3)">Phase 2</span></div>
       <nav id="nav">
-        <a href="#/overview" data-route="overview"><i class="ico ico-grid"></i>Overview</a>
-        <a href="#/reviews" data-route="reviews"><i class="ico ico-inbox"></i>Review Inbox<span id="navPending" class="count" hidden></span></a>
-        <a href="#/hosts" data-route="hosts"><i class="ico ico-host"></i>Hosts</a>
-        <a href="#/flows" data-route="flows"><i class="ico ico-flow"></i>Flows</a>
-        <a href="#/gateways" data-route="gateways"><i class="ico ico-gw"></i>Gateways</a>
-        <div class="nav-sep">Governance</div>
-        <a href="#/policies" data-route="policies"><i class="ico ico-shield"></i>Policies</a>
-        <a href="#/suppressions" data-route="suppressions"><i class="ico ico-mute"></i>Suppressions</a>
-        <a href="#/triage" data-route="triage"><i class="ico ico-shield"></i>Triage Rules</a>
-        <a href="#/audit" data-route="audit"><i class="ico ico-log"></i>Audit Log</a>
+        <a href="#/overview" data-route="overview" title="Overview"><i class="ico ico-grid"></i><span class="nav-label">Overview</span></a>
+        <a href="#/reviews" data-route="reviews" title="Review Inbox"><i class="ico ico-inbox"></i><span class="nav-label">Review Inbox</span><span id="navPending" class="count" hidden></span></a>
+        <a href="#/hosts" data-route="hosts" title="Hosts"><i class="ico ico-host"></i><span class="nav-label">Hosts</span></a>
+        <a href="#/flows" data-route="flows" title="Flows"><i class="ico ico-flow"></i><span class="nav-label">Flows</span></a>
+        <a href="#/gateways" data-route="gateways" title="Gateways"><i class="ico ico-gw"></i><span class="nav-label">Gateways</span></a>
+        <div class="nav-sep"><span class="nav-label">Governance</span></div>
+        <a href="#/policies" data-route="policies" title="Policies"><i class="ico ico-shield"></i><span class="nav-label">Policies</span></a>
+        <a href="#/suppressions" data-route="suppressions" title="Suppressions"><i class="ico ico-mute"></i><span class="nav-label">Suppressions</span></a>
+        <a href="#/triage" data-route="triage" title="Triage Rules"><i class="ico ico-shield"></i><span class="nav-label">Triage Rules</span></a>
+        <a href="#/audit" data-route="audit" title="Audit Log"><i class="ico ico-log"></i><span class="nav-label">Audit Log</span></a>
       </nav>
       <div class="sidebar-foot">
         <div id="serverInfo" class="muted small"></div>
+        <button id="sidebarToggle" class="icon-btn sidebar-toggle" type="button" title="Collapse sidebar ([)" aria-label="Collapse sidebar" aria-expanded="true">«</button>
       </div>
     </aside>
 

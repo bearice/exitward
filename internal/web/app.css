@@ -139,7 +139,31 @@ input:focus, select:focus { border-color: var(--accent); box-shadow: 0 0 0 3px v
 #nav a.active { background: var(--accent-soft); color: var(--accent); }
 #nav .count { margin-left: auto; background: var(--crit); color: #fff; font-size: 11px; font-weight: 700; border-radius: 999px; padding: 0 7px; min-width: 20px; text-align: center; }
 .nav-sep { font-size: 11px; text-transform: uppercase; letter-spacing: .08em; color: var(--muted); padding: 16px 10px 6px; }
-.sidebar-foot { margin-top: auto; padding: 8px 10px; }
+.sidebar-foot { margin-top: auto; padding: 8px 10px; display: flex; align-items: center; gap: 8px; }
+.sidebar-foot #serverInfo { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sidebar-toggle { flex: none; margin-left: auto; }
+.nav-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* Collapsed sidebar (desktop only): a slim icon rail; nav items keep their
+   title tooltips and the main column takes the freed width. */
+@media (min-width: 901px) {
+  .shell { transition: grid-template-columns .18s ease; }
+  .shell.sidebar-collapsed { grid-template-columns: 56px minmax(0, 1fr); }
+  .shell.sidebar-collapsed .sidebar { padding: 16px 8px; overflow: hidden; }
+  .shell.sidebar-collapsed .brand { justify-content: center; padding: 4px 0 18px; }
+  .shell.sidebar-collapsed .brand-name,
+  .shell.sidebar-collapsed .phase,
+  .shell.sidebar-collapsed .nav-label,
+  .shell.sidebar-collapsed #serverInfo { display: none; }
+  .shell.sidebar-collapsed #nav a { position: relative; justify-content: center; padding: 9px 0; }
+  .shell.sidebar-collapsed #nav .count {
+    position: absolute; top: 2px; right: 2px; margin: 0; min-width: 0;
+    font-size: 9px; line-height: 14px; padding: 0 4px;
+  }
+  .shell.sidebar-collapsed .nav-sep { padding: 8px 0 0; margin: 8px 6px 6px; border-top: 1px solid var(--border); }
+  .shell.sidebar-collapsed .sidebar-foot { justify-content: center; padding: 8px 0; }
+  .shell.sidebar-collapsed .sidebar-toggle { margin: 0; }
+}
 
 .ico { width: 16px; height: 16px; flex: none; background: currentColor; opacity: .9;
   -webkit-mask: var(--m) center/contain no-repeat; mask: var(--m) center/contain no-repeat; }
@@ -322,6 +346,7 @@ kbd { font: 11px var(--mono); border: 1px solid var(--border-2); border-bottom-w
   .sidebar { position: fixed; z-index: 15; left: 0; width: 240px; transform: translateX(-100%); transition: transform .2s; }
   .shell.nav-open .sidebar { transform: none; box-shadow: var(--shadow); }
   .only-mobile { display: inline-grid; }
+  .sidebar-toggle { display: none; }
   .topbar { padding: 10px 14px; flex-wrap: wrap; }
   .view { padding: 14px; }
   .cols-2, .cols-3 { grid-template-columns: 1fr; }
@@ -448,3 +473,10 @@ td.sel-cell input, th input[type=checkbox] { accent-color: var(--accent); cursor
 .drawer-details .kv dd { overflow-wrap: anywhere; }
 .drawer-details.nested { background: transparent; }
 .drawer-details.nested > summary { padding: 6px 10px; }
+
+/* ---------------------------------------------------------------- System stats (Issue #27) */
+.sys-stats .kv { grid-template-columns: 96px 1fr; gap: 6px 12px; }
+.sys-counts { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; margin-top: 12px; }
+.sys-counts > div { border: 1px solid var(--border); border-radius: 8px; padding: 6px 8px; min-width: 0; }
+.sys-counts b { display: block; font-size: 15px; font-weight: 650; }
+.sys-counts span { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }

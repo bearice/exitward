@@ -65,6 +65,7 @@ func (s *Server) Handler() http.Handler {
 	s.registerReviewGroups(mux)
 	mux.HandleFunc("GET /api/v1/policies", s.handleListPolicies)
 	mux.HandleFunc("GET /api/v1/audit", s.handleListAudit)
+	mux.HandleFunc("GET /api/v1/system/stats", s.handleSystemStats)
 	s.registerPhase2(mux)
 	if s.mcpHandler != nil {
 		mux.Handle("/mcp", s.mcpHandler)
