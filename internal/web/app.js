@@ -891,11 +891,30 @@
   function hostBootstrapControl(netId, host) {
     if (!can('policy_admin') || !canWrite()) return null;
     return section('Allowlist', h('div', { class: 'action-bar' },
-      h('button', { class: 'btn btn-sm', onclick: () => bootstrapAllowlist(netId, host.id) }, 'Bootstrap Allowlist…')));
+      h('button', { class: 'btn btn-sm', onclick: () => bootstrapAllowlist(netId, host.id, !!host.protected) }, 'Bootstrap Allowlist…')));
   }
 
   // BEGIN bootstrapAllowlist
-  async function bootstrapAllowlist(netId, hostId) {
+  function confirmBootstrap(pv, hostId, protectedHost) {
+    return new Promise(resolve => {
+      const done = v => { closeModal(); resolve(v); };
+      state.modalDone = done;
+      const ack = h('input', { type: 'checkbox' });
+      const go = h('button', { class: 'btn btn-primary', disabled: true, onclick: () => done(true) }, 'Confirm change');
+      ack.addEventListener('change', () => { go.disabled = !ack.checked; });
+      const candidates = pv.candidates || [];
+      const rawIP = candidates.some(c => c.rule?.match_type === 'ip_cidr');
+      openModal(h('h3', null, `Confirm allowlist bootstrap for ${hostId}`),
+        h('div', { class: 'warn' }, `${candidates.length} candidate allow rule${candidates.length === 1 ? '' : 's'} for host ${hostId}. ${protectedHost ? 'This host is protected. ' : ''}${rawIP ? 'Raw IP destinations are included. ' : ''}These rules will enter the desired policy.`),
+        h('div', { class: 'bootstrap-table-wrap' }, h('table', { class: 'bootstrap-table' },
+          h('thead', null, h('tr', null, h('th', null, 'Candidate key'), h('th', null, 'Match'))),
+          h('tbody', null, candidates.map(c => h('tr', null, h('td', { class: 'mono small' }, c.key), h('td', null, c.rule?.match_type || '—')))))),
+        h('div', { class: 'muted small' }, `Confirmation expires ${pv.confirmation_expires_at ? fmtRel(pv.confirmation_expires_at) : 'soon'}.`),
+        h('label', { class: 'check' }, ack, ' I understand these allow rules'),
+        h('div', { class: 'actions' }, h('button', { class: 'btn', onclick: () => done(false) }, 'Cancel'), go));
+    });
+  }
+  async function bootstrapAllowlist(netId, hostId, protectedHost = false) {
     const path = hostPath(netId, hostId) + '/bootstrap-allowlist';
     const base = { reason: 'console baseline bootstrap' };
     let preview;
@@ -926,7 +945,7 @@
           catch (err) {
             if (!(err instanceof ApiError) || err.status !== 428 || !err.data.preview) throw err;
             const conf = err.data.preview;
-            if (!(await confirmProtected(conf))) { done(); return; }
+            if (!(await confirmBootstrap(conf, hostId, protectedHost))) { done(); return; }
             result = await apiWrite('POST', path, { ...write, confirmation_token: conf.confirmation_token }, key);
           }
           toast(result.summary || 'Allowlist created'); done(); refreshMeta(); render({ silent: true }); closeDrawer();

@@ -28,7 +28,7 @@ type HostBootstrapSpec struct {
 	ExcludeUnresolvedReviews *bool    `json:"exclude_unresolved_reviews,omitempty"`
 	ExcludeDNSOnly           *bool    `json:"exclude_dns_only,omitempty"`
 	MaxRules                 int      `json:"max_rules,omitempty"`
-	OnlyKeys                 []string `json:"only_keys,omitempty"`
+	OnlyKeys                 []string `json:"only_keys"`
 	ExpectedStateVersion     *int64   `json:"expected_state_version,omitempty"`
 	ExpectedCandidateDigest  string   `json:"expected_candidate_digest,omitempty"`
 }
@@ -47,9 +47,12 @@ type BootstrapCandidate struct {
 }
 type BootstrapSkippedCounts struct {
 	Overflow            int `json:"overflow"`
+	ExemptOnly          int `json:"exempt_only"`
 	BelowThreshold      int `json:"below_threshold"`
 	DNSOnly             int `json:"dns_only"`
 	RawIP               int `json:"raw_ip"`
+	UnsupportedType     int `json:"unsupported_type"`
+	InvalidRule         int `json:"invalid_rule"`
 	OpenReview          int `json:"open_review"`
 	Denied              int `json:"denied"`
 	AlreadyAllowed      int `json:"already_allowed"`
@@ -113,6 +116,9 @@ func normalizeBootstrap(r *BootstrapRequest) error {
 	}
 	if len(r.IdempotencyKey) > 200 || len(r.Reason) > 1000 {
 		return invalidf("idempotency_key or reason too long")
+	}
+	if r.OnlyKeys != nil && len(r.OnlyKeys) == 0 {
+		return invalidf("only_keys must contain at least one key when specified")
 	}
 	sort.Strings(r.OnlyKeys)
 	r.OnlyKeys = uniqueBootstrapKeys(r.OnlyKeys)
@@ -229,6 +235,10 @@ func (s *Service) BootstrapAllowlist(ctx context.Context, p *authz.Principal, re
 				skipped.Overflow++
 				continue
 			}
+			if b.ExemptOnly {
+				skipped.ExemptOnly++
+				continue
+			}
 			if b.HitCount < int64(req.MinObservations) || now.Sub(b.FirstSeen) < time.Duration(req.MinAgeSec)*time.Second {
 				skipped.BelowThreshold++
 				continue
@@ -244,7 +254,7 @@ func (s *Service) BootstrapAllowlist(ctx context.Context, p *authz.Principal, re
 					continue
 				}
 			} else if b.TargetType != "domain" {
-				skipped.RawIP++
+				skipped.UnsupportedType++
 				continue
 			}
 			if *req.ExcludeUnresolvedReviews && reviewKeys[key] {
@@ -278,6 +288,10 @@ func (s *Service) BootstrapAllowlist(ctx context.Context, p *authz.Principal, re
 					bits = 32
 				}
 				rs.Pattern = netip.PrefixFrom(ip, bits).String()
+			}
+			if err := normalizeRuleSpec(&rs); err != nil {
+				skipped.InvalidRule++
+				continue
 			}
 			candidates = append(candidates, BootstrapCandidate{Key: key, Rule: rs})
 		}

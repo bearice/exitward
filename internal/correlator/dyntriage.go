@@ -17,17 +17,36 @@ type batchTriageKey struct{}
 // loaded lazily at most once, so a large batch costs O(1) queries per network
 // and a new batch always sees fresh operator changes.
 type batchTriage struct {
-	exemptions  map[string][]dyntriage.CompiledExemption
-	settings    map[string]dyntriage.Effective
-	policyRules map[string][]eval.PolicyRule
+	exemptions   map[string][]dyntriage.CompiledExemption
+	settings     map[string]dyntriage.Effective
+	policyRules  map[string][]eval.PolicyRule
+	stateVersion map[string]int64
 }
 
 func withBatchTriage(ctx context.Context) context.Context {
 	return context.WithValue(ctx, batchTriageKey{}, &batchTriage{
-		exemptions:  map[string][]dyntriage.CompiledExemption{},
-		settings:    map[string]dyntriage.Effective{},
-		policyRules: map[string][]eval.PolicyRule{},
+		exemptions:   map[string][]dyntriage.CompiledExemption{},
+		settings:     map[string]dyntriage.Effective{},
+		policyRules:  map[string][]eval.PolicyRule{},
+		stateVersion: map[string]int64{},
 	})
+}
+
+func (e *Engine) policyStateVersion(ctx context.Context, networkID string) (int64, error) {
+	cache, _ := ctx.Value(batchTriageKey{}).(*batchTriage)
+	if cache != nil {
+		if v, ok := cache.stateVersion[networkID]; ok {
+			return v, nil
+		}
+	}
+	v, err := e.store.GetNetworkStateVersion(ctx, networkID)
+	if err != nil {
+		return 0, err
+	}
+	if cache != nil {
+		cache.stateVersion[networkID] = v
+	}
+	return v, nil
 }
 
 // activeExemptions returns the network's active DB flow exemptions.

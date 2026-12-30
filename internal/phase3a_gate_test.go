@@ -8,6 +8,9 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
+	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -307,4 +310,203 @@ func TestPhase3APolicyAndBootstrapGate(t *testing.T) {
 			}
 		})
 	}
+}
+
+// These cases reproduce the adversarial F1-F4 and F6 probes against every
+// configured dialect. Each case uses a fresh migrated store and inventory.
+func TestPhase3AAuditRegressionGate(t *testing.T) {
+	for _, driver := range []string{"sqlite", "postgres"} {
+		if driver == "postgres" && os.Getenv("EXITWARD_TEST_PG_DSN") == "" {
+			continue
+		}
+		t.Run(driver, func(t *testing.T) {
+			fresh := func(t *testing.T) (*dynEnv, store.Store) {
+				t.Helper()
+				stores := openTestStores(t)
+				st := stores[0]
+				if driver == "postgres" {
+					st = stores[1]
+				}
+				return newDynEnv(t, st), st
+			}
+			t.Run("F1 exempt baseline", func(t *testing.T) {
+				e, st := fresh(t)
+				now := time.Now().UTC()
+				_, err := st.UpsertBaseline(context.Background(), store.BaselineRecord{NetworkID: "net-p", HostID: "ws-1", TargetType: "domain", Target: "exempted.example.org", L4Proto: "tcp", DstPort: 443, SignalSources: "tls_sni", FirstSeen: now.Add(-time.Hour), LastSeen: now, HitCount: 5, ExemptOnly: true})
+				if err != nil {
+					t.Fatal(err)
+				}
+				code, _, raw := phase3HTTP(t, e, "POST", "/api/v1/hosts/net-p/ws-1/bootstrap-allowlist", "admin-secret", map[string]any{"dry_run": true}, nil)
+				var res policy.BootstrapResult
+				if err := json.Unmarshal(raw, &res); err != nil {
+					t.Fatal(err)
+				}
+				if code != 200 || len(res.Candidates) != 0 || res.Skipped.ExemptOnly != 1 {
+					t.Fatalf("exempt baseline offered: status=%d result=%+v", code, res)
+				}
+			})
+			t.Run("F2 empty selection", func(t *testing.T) {
+				e, st := fresh(t)
+				seedPhase3Baseline(t, st, "ws-1", "domain", "a.example.org", "tcp", 443, 3, "tls_sni")
+				code, _, raw := phase3HTTP(t, e, "POST", "/api/v1/hosts/net-p/ws-1/bootstrap-allowlist", "admin-secret", map[string]any{"dry_run": false, "only_keys": []string{}}, nil)
+				if code != 400 {
+					t.Fatalf("empty selection status=%d %s", code, raw)
+				}
+				rules, err := st.ListActivePolicyRules(context.Background(), "net-p", time.Now().UTC())
+				if err != nil || len(rules) != 0 {
+					t.Fatalf("rules after rejected selection=%v err=%v", rules, err)
+				}
+			})
+			t.Run("F3 deny review cap", func(t *testing.T) {
+				e, st := fresh(t)
+				e.cfg.Limits.MaxActiveReviewsPerHost = 1
+				now := time.Now().UTC()
+				_, _, err := st.UpsertActiveReview(context.Background(), store.ReviewItemRecord{NetworkID: "net-p", HostID: "srv-1", TargetType: "domain", Target: "filler.example.org", L4Proto: "tcp", DstPort: 443, TriggerReasons: []string{"first_seen"}, Status: "new", RiskScore: 35, EvidenceJSON: `{}`, EvidenceDigest: store.SHA256Hex([]byte(`{}`)), CreatedAt: now, UpdatedAt: now})
+				if err != nil {
+					t.Fatal(err)
+				}
+				phase3AuditRule(t, st, "srv-1", "deny", "ip_cidr", "203.0.113.50/32")
+				e.send(t, e.flow("f-denied", "192.0.2.22", "203.0.113.50", "tcp", 41001, 8443))
+				items := e.reviewsFor(t, "srv-1", "203.0.113.50")
+				if len(items) != 1 || !slices.Contains(items[0].TriggerReasons, "policy_denied") {
+					t.Fatalf("deny lost under review cap: %+v", items)
+				}
+			})
+			t.Run("F4 cardinality cap", func(t *testing.T) {
+				e, st := fresh(t)
+				e.cfg.Limits.MaxNewBaselinesPerHostHour = 2
+				phase3AuditRule(t, st, "ws-1", "deny", "exact_domain", "exfil.example.org")
+				e.send(t, auditTLS("c1", "192.0.2.21", "noise1.example.org", 42001), auditTLS("c2", "192.0.2.21", "noise2.example.org", 42002))
+				e.send(t, auditTLS("c3", "192.0.2.21", "exfil.example.org", 42003))
+				items := e.reviewsFor(t, "ws-1", "exfil.example.org")
+				if len(items) != 1 || !slices.Contains(items[0].TriggerReasons, "policy_denied") {
+					t.Fatalf("deny lost under cardinality cap: %+v", items)
+				}
+			})
+			t.Run("F6 dismissed warn review", func(t *testing.T) {
+				e, st := fresh(t)
+				seedPhase3Baseline(t, st, "ws-1", "domain", "legacy.example.org", "tcp", 443, 5, "tls_sni")
+				e.send(t, auditTLS("w1", "192.0.2.21", "legacy.example.org", 43001))
+				items := e.reviewsFor(t, "ws-1", "legacy.example.org")
+				if len(items) != 1 {
+					t.Fatalf("initial review: %+v", items)
+				}
+				it := items[0]
+				code, _, raw := phase3HTTP(t, e, "POST", "/api/v1/reviews/"+it.ID+"/resolve", "admin-secret", map[string]any{"action": "dismiss", "expected_version": it.Version, "expected_evidence_digest": it.EvidenceDigest, "reason": "known legacy"}, nil)
+				if code != 200 {
+					t.Fatalf("dismiss status=%d %s", code, raw)
+				}
+				e.send(t, auditTLS("w2", "192.0.2.21", "legacy.example.org", 43002))
+				if got := e.reviewsFor(t, "ws-1", "legacy.example.org"); len(got) != 1 {
+					t.Fatalf("dismissed review re-raised: %+v", got)
+				}
+			})
+		})
+	}
+}
+
+func phase3AuditRule(t *testing.T, st store.Store, host, action, match, pattern string) {
+	t.Helper()
+	ctx := context.Background()
+	if err := st.WithPolicyTx(ctx, func(tx store.PolicyTx) error {
+		return tx.InsertRule(ctx, store.PolicyRuleRecord{ID: store.NewID(), NetworkID: "net-p", ScopeType: "host", ScopeID: host, Action: action, MatchType: match, Pattern: pattern, L4Proto: "any", DstPort: 0, Kind: "permanent", Enabled: true, CreatedAt: time.Now().UTC()})
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPhase3AAuditF5SignedHighWater(t *testing.T) {
+	signer, err := policy.GenerateSigner()
+	if err != nil {
+		t.Fatal(err)
+	}
+	mk := func(rev int64, issued time.Time) protocol.AgentPolicyEnvelope {
+		c := protocol.AgentPolicyContent{Hosts: []protocol.PolicyHost{}, AddressBindings: []protocol.PolicyAddressBinding{}, CIDRBindings: []protocol.PolicyCIDRBinding{}, Rules: []protocol.PolicyRule{}, MandatoryDenies: []protocol.PolicyMandatoryDeny{}}
+		cd, _ := c.ContentDigest()
+		pcd, _ := (protocol.PolicyContent{Hosts: c.Hosts, Rules: c.Rules}).ContentDigest()
+		b := protocol.AgentPolicyBundle{SchemaVersion: protocol.AgentPolicySchemaV1, AgentID: "gw-p", NetworkID: "net-p", PolicyRevision: rev, StateVersion: rev, PolicyRevisionSHA256: store.SHA256Hex([]byte{byte(rev)}), PolicyContentSHA256: pcd, ContentSHA256: cd, IssuedAt: issued.Format(time.RFC3339Nano), ValidUntil: issued.Add(time.Hour).Format(time.RFC3339Nano), KeyID: signer.KeyID(), Enforcement: protocol.EnforcementDesiredOnly, Content: c}
+		raw, _ := json.Marshal(b)
+		sha, sig := signer.Sign(raw)
+		return protocol.AgentPolicyEnvelope{PayloadJSON: raw, SHA256: sha, SignatureEd25519: sig}
+	}
+	now := time.Now().UTC()
+	current := mk(5, now.Add(-time.Minute))
+	old := mk(3, now.Add(-10*time.Minute))
+	serve := current
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("ETag", `"`+serve.SHA256+`"`)
+		_ = json.NewEncoder(w).Encode(serve)
+	}))
+	defer srv.Close()
+	cfg := config.PolicySyncConfig{Enabled: true, PublicKey: base64.StdEncoding.EncodeToString(signer.PublicKey()), CachePath: t.TempDir() + "/cache.json", SyncIntervalSec: 30, MaxClockSkewSec: 300}
+	first, err := edge.NewPolicySyncer(srv.Client(), srv.URL, "tok", cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := first.SyncOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if fi, err := os.Stat(cfg.CachePath + ".hwm"); err != nil || fi.Mode().Perm() != 0600 {
+		t.Fatalf("signed HWM mode: %v %v", fi, err)
+	}
+	serve = old
+	if err := os.WriteFile(cfg.CachePath, []byte("{"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	restarted, err := edge.NewPolicySyncer(srv.Client(), srv.URL, "tok", cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := restarted.LoadCache(); err == nil || restarted.Status().Status != "error" {
+		t.Fatalf("corrupt cache accepted: status=%+v err=%v", restarted.Status(), err)
+	}
+	if changed, err := restarted.SyncOnce(context.Background()); err == nil || changed {
+		t.Fatalf("rollback accepted after corrupt cache: changed=%v err=%v", changed, err)
+	}
+	// A forged high-water value inside the cache must not replace the signed
+	// sidecar. The original signed bundle remains the only trusted watermark.
+	var forged map[string]any
+	if err := json.Unmarshal(mustJSON(t, map[string]any{"envelope": current}), &forged); err != nil {
+		t.Fatal(err)
+	}
+	forged["high_water"] = map[string]any{"agent_id": "gw-p", "network_id": "net-p", "policy_revision": 999999}
+	if err := os.WriteFile(cfg.CachePath, mustJSON(t, forged), 0600); err != nil {
+		t.Fatal(err)
+	}
+	restarted, err = edge.NewPolicySyncer(srv.Client(), srv.URL, "tok", cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := restarted.LoadCache(); err == nil {
+		t.Fatal("forged cache high-water accepted")
+	}
+	serve = mk(6, now.Add(time.Second))
+	if _, err := restarted.SyncOnce(context.Background()); err != nil {
+		t.Fatalf("signed newer policy blocked by forged cache HWM: %v", err)
+	}
+	if err := os.WriteFile(cfg.CachePath, []byte("{"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cfg.CachePath+".hwm", []byte("{"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	blocked, err := edge.NewPolicySyncer(srv.Client(), srv.URL, "tok", cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := blocked.LoadCache(); err == nil {
+		t.Fatal("accepted two corrupt signed copies")
+	}
+	if changed, err := blocked.SyncOnce(context.Background()); err == nil || changed {
+		t.Fatalf("accepted policy without a trusted high-water mark: changed=%v err=%v", changed, err)
+	}
+}
+
+func mustJSON(t *testing.T, v any) []byte {
+	t.Helper()
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
 }

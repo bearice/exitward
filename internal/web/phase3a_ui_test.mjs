@@ -116,7 +116,7 @@ const tick = () => new Promise(r => setTimeout(r, 0));
 const find = (root, pred) => walk(root).filter(pred);
 const button = (root, label) => find(root, e => e.tagName === 'BUTTON' && e.textContent === label)[0];
 const waitFor = async (pred, label) => { for (let i = 0; i < 80 && !pred(); i++) await tick(); assert.ok(pred(), label); };
-const preview = { network_id: 'net-p', host_id: 'ws-1', candidate_digest: 'digest-selected', state_version: 3,
+const preview = { network_id: 'net-p', host_id: 'ws-1', candidate_digest: 'digest-selected', state_version: 3, requires_confirmation: true,
   candidates: [
     { key: 'domain|one.example.org|tcp|443', rule: { match_type: 'exact_domain' } },
     { key: 'domain|two.example.org|tcp|443', rule: { match_type: 'exact_domain' } },
@@ -124,14 +124,14 @@ const preview = { network_id: 'net-p', host_id: 'ws-1', candidate_digest: 'diges
 let committed = false;
 handlers.push(c => c.method === 'POST' && c.path.endsWith('/bootstrap-allowlist') ? (() => {
   if (c.body.dry_run) return json(200, { ...preview, candidates: c.body.only_keys ? preview.candidates.filter(x => c.body.only_keys.includes(x.key)) : preview.candidates });
-  if (!c.body.confirmation_token) return json(428, { code: 'confirmation_required', preview: { ...preview, confirmation_token: 'confirm-1', confirmation_expires_at: '2099-01-01T00:00:00Z', operation_digest: 'op-1' } });
+  if (!c.body.confirmation_token) return json(428, { code: 'confirmation_required', preview: { ...preview, candidates: preview.candidates.filter(x => c.body.only_keys.includes(x.key)), confirmation_token: 'confirm-1', confirmation_expires_at: '2099-01-01T00:00:00Z', operation_digest: 'op-1' } });
   committed = true; return json(200, { summary: 'one rule created', created_rule_ids: ['r-1'] });
 })() : undefined);
 handlers.push(c => c.method === 'GET' && c.path === '/api/v1/gateways' ? json(200, { agents: [] }) : undefined);
 handlers.push(c => c.method === 'GET' ? json(200, {}) : undefined);
 const control = T.hostBootstrapControl('net-p', { id: 'ws-1', network_id: 'net-p' });
 assert.ok(button(control, 'Bootstrap Allowlist…'));
-const flow = T.bootstrapAllowlist('net-p', 'ws-1');
+const flow = T.bootstrapAllowlist('net-p', 'ws-1', true);
 await waitFor(() => button(document.querySelector('#modal'), 'Create selected allow rules'), 'bootstrap modal');
 assert.match(document.querySelector('#modal').textContent, /denied: 1/);
 const checks = find(document.querySelector('#modal'), e => e.tagName === 'INPUT' && e.getAttribute('type') === 'checkbox');
@@ -139,6 +139,12 @@ assert.equal(checks.length, 2);
 checks[1].checked = false; await checks[1].dispatch('change');
 const pendingCommit = button(document.querySelector('#modal'), 'Create selected allow rules').click();
 await waitFor(() => button(document.querySelector('#modal'), 'Confirm change'), 'confirmation modal');
+assert.match(document.querySelector('#modal').textContent, /host ws-1/);
+assert.match(document.querySelector('#modal').textContent, /1 candidate allow rule/);
+assert.match(document.querySelector('#modal').textContent, /one.example.org/);
+assert.doesNotMatch(document.querySelector('#modal').textContent, /two.example.org/);
+assert.match(document.querySelector('#modal').textContent, /protected/);
+assert.match(document.querySelector('#modal').textContent, /expires/);
 const confirmCheck = find(document.querySelector('#modal'), e => e.tagName === 'INPUT' && e.getAttribute('type') === 'checkbox')[0];
 confirmCheck.checked = true; await confirmCheck.dispatch('change');
 await button(document.querySelector('#modal'), 'Confirm change').click();
