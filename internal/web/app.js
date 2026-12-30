@@ -732,6 +732,7 @@
       ['Protocol', dMono(r.proto)],
       ['Source ports', list(r.src_ports)],
       ['Source port ranges', list(r.src_port_ranges)],
+      (r.dst_cidrs || []).length && ['Destination CIDRs', list(r.dst_cidrs)],
       ['Destination ports', list(r.dst_ports)],
       ['Destination port ranges', list(r.dst_port_ranges)],
       ['Baseline', r.skip_baseline ? 'skipped entirely' : 'recorded, never raises reviews'],
@@ -882,16 +883,54 @@
     }
   }
 
+  // "ip:port", bracketing IPv6 literals ("[2001:db8::1]:443"); bare address
+  // when there is no port.
+  function endpoint(ip, port) {
+    if (blank(ip)) return null;
+    const a = String(ip).trim();
+    if (!(Number(port) > 0)) return a;
+    return (a.includes(':') && !a.startsWith('[') ? `[${a}]` : a) + ':' + Number(port);
+  }
+  const DIRECTION_HINT = 'The IDS alert fired on the server→client response; source and destination were swapped so the remote (service) port is the destination port.';
+  function directionBadge(dir) {
+    if (dir === 'response_normalized') return badge('response normalized', 'b-med', 'Remote port normalized from IDS response alert. ' + DIRECTION_HINT);
+    return badge('direction: ' + dir, 'b-mute', 'Flow direction reported in the evidence');
+  }
+  const RESOLVED_MAX = 24;
+  // Accepts ["a.example", ...] or [{domain|name: "a.example"}, ...]; trimmed, deduped.
+  function resolvedDomains(v) {
+    if (!Array.isArray(v)) return [];
+    const out = [];
+    for (const x of v) {
+      const dn = typeof x === 'string' ? x : x && typeof x === 'object' ? (x.domain || x.name || '') : '';
+      const t = String(dn).trim();
+      if (t && !out.includes(t)) out.push(t);
+    }
+    return out;
+  }
+
   // Why flagged: trigger explanations plus the structured event evidence.
   // Empty sub-sections are omitted.
   function reviewEvidenceCard(it, ev, d) {
+    d = d || {};
     const reasons = (it.trigger_reasons || []).filter(r => REASON_TEXT[r]);
-    const ep = (ip, port) => (blank(ip) ? null : port > 0 ? `${ip}:${port}` : String(ip));
-    const src = ep(ev.src_ip, ev.src_port);
-    const dst = ep(ev.dst_ip, ev.dst_port || it.dst_port);
+    const src = endpoint(ev.src_ip, ev.src_port);
+    const dst = endpoint(ev.dst_ip, ev.dst_port || it.dst_port);
     const name = ev.matched_domain || ev.sni || ev.domain;
+    const dir = blank(ev.direction) ? '' : String(ev.direction);
+    const n = Number(it.occurrence_count) || 0;
+    // Optional on older servers: omitted when absent.
+    const last = [it.last_occurrence_at, d.last_occurrence_at, ev.last_occurrence_at].find(v => parseTs(v)) || null;
+    const resolved = resolvedDomains(d.resolved_domains || it.resolved_domains);
+    const origin = src || dir ? h('div', { class: 'evidence-origin', dataset: { evidence: 'origin' } },
+      src ? [h('span', { class: 'evidence-label' }, 'Origin'), h('span', { class: 'mono evidence-origin-ep', title: 'Internal source endpoint of the flagged flow' }, src)] : null,
+      dir ? directionBadge(dir) : null,
+      dir === 'response_normalized' ? h('div', { class: 'muted small evidence-hint' }, DIRECTION_HINT) : null) : null;
+    const occurrence = h('span', { dataset: { evidence: 'occurrences' } }, plural(n || 1, 'hit', 'hits'),
+      parseTs(it.created_at) ? [' · first raised ', timeEl(it.created_at)] : null,
+      last ? h('span', { dataset: { evidence: 'last-occurrence' } }, ' · last seen ', timeEl(last)) : null);
     const facts = [
-      src && ['Source', h('span', { class: 'mono' }, src)],
+      ['Occurrences', occurrence],
       dst && ['Destination', h('span', { class: 'mono' }, dst)],
       name && name !== it.target && ['Name', h('span', { class: 'mono' }, String(name))],
       !blank(ev.etld_plus_one) && ev.etld_plus_one !== it.target && ['Registrable domain', h('span', { class: 'mono' }, String(ev.etld_plus_one))],
@@ -913,8 +952,14 @@
     const assessments = d.assessments || [];
     const ti = d.enrichment ? parseTIMatches(d.enrichment.ti_matches_json) : [];
     const parts = [
+      origin,
       reasons.length ? h('ul', { class: 'why-list' }, reasons.map(r => h('li', null, reasonBadge(r), ' ', REASON_TEXT[r]))) : null,
       facts.length ? kv(facts) : null,
+      resolved.length ? h('div', { class: 'evidence-sub', dataset: { evidence: 'resolved-domains' } },
+        h('h5', null, `Resolved domains (${resolved.length})`),
+        h('div', { class: 'muted small' }, 'Domains observed resolving to this address. Many unrelated names usually mean a shared CDN / service IP.'),
+        h('div', { class: 'chips domain-chips' }, resolved.slice(0, RESOLVED_MAX).map(dn => h('span', { class: 'tag', title: dn }, dn)),
+          resolved.length > RESOLVED_MAX ? badge(`+${resolved.length - RESOLVED_MAX} more`, 'b-mute', resolved.slice(RESOLVED_MAX).join(', ')) : null)) : null,
       ti.length ? h('div', { class: 'evidence-sub' }, h('h5', null, `Threat intel (${ti.length})`), h('div', { class: 'chips' }, ti.map(m =>
         badge(`${m.kind || 'indicator'}: ${m.indicator}`, 'b-crit', m.feed ? 'feed ' + m.feed : null)))) : null,
       signals.length ? h('div', { class: 'evidence-sub' }, h('h5', null, `External signals (${signals.length})`),
@@ -1587,6 +1632,7 @@
     tabs.forEach(([k, label]) => tabBar.appendChild(h('button', { dataset: { k }, onclick: () => select(k) }, label)));
 
     const body = h('div', { style: { display: 'grid', gap: '18px' } },
+      hostGuidanceCard(host),
       section('Profile', kv([
         ['Active IPs', (host.active_ips || []).length ? h('div', null, host.active_ips.map(tag)) : '—'],
         ['Baselines', fmtNum(host.baseline_count)],
@@ -1607,6 +1653,16 @@
       h('div', null, tabBar, tabBody));
     openDrawer(title, body);
     select('baselines');
+  }
+
+  // At-a-glance host context for the Host Detail drawer, in the Review
+  // drawer's visual language; omitted when neither field is documented.
+  function hostGuidanceCard(host) {
+    const c = ctxObj(host);
+    if (!c.summary && !c.triage_guidance) return null;
+    return h('section', { class: 'context-card host-glance', dataset: { host: 'glance' } }, h('h4', null, 'At a glance'),
+      c.summary ? h('div', { class: 'context-summary' }, c.summary) : null,
+      c.triage_guidance ? h('div', { class: 'context-guidance' }, h('b', null, 'Triage guidance'), h('div', null, c.triage_guidance)) : null);
   }
 
   const backToHost = (netId, hostId) => ({ label: 'Back to host', fn: () => showHost(netId, hostId) });
@@ -2487,12 +2543,12 @@
     const hit = signals.map(s => ({ s, sid: signalSID(s) })).find(x => x.sid > 0 && (x.s.domain === it.target || x.s.indicator === it.target));
     if (hit) {
       const ind = hit.s.indicator || '';
-      return { sid: hit.sid, source: hit.s.source || 'suricata', ip: isIP(ind) ? ind : '' };
+      return { sid: hit.sid, source: hit.s.source || 'suricata', ip: isIP(ind) ? ind : '', signature: hit.s.signature_or_scenario || (evidence && evidence.signature) || '' };
     }
     const m = evidence && /^\s*SID:(\d+)/.exec(evidence.signature || '');
     if (!m) return null;
     const ip = [evidence.indicator, evidence.dst_ip].find(v => v && isIP(v)) || '';
-    return { sid: parseInt(m[1], 10), source: evidence.source || 'suricata', ip };
+    return { sid: parseInt(m[1], 10), source: evidence.source || 'suricata', ip, signature: evidence.signature || '' };
   }
   function signalCard(s) {
     const sc = sevClass(s.severity);
@@ -2506,6 +2562,10 @@
       s.indicator ? h('div', { class: 'mono small muted' }, s.indicator) : null,
       s.raw_summary_json && s.raw_summary_json !== '{}' ? h('details', null, h('summary', { class: 'muted small' }, 'Raw summary'), jsonView(s.raw_summary_json)) : null);
   }
+  const SIG_PREFIX_MIN = 4;
+  // The server ignores a leading "SID:<n> " on signals; mirror it so the
+  // pre-filled prefix and the length check match what will be stored.
+  const stripSIDPrefix = v => String(v || '').replace(/^\s*SID:\d+\s*/i, '').trim();
   // Inline form defaulting to the narrowest safe scope: host + exact domain (or IP).
   function suppressSIDModal(it, host, info) {
     return new Promise(resolve => {
@@ -2526,6 +2586,15 @@
         admin ? ['any', 'Any destination'] : null,
       ].filter(Boolean).map(([v, l]) => h('option', { value: v, selected: v === (isDomain ? 'domain_exact' : 'ip') }, l)));
       const valueIn = h('input', { type: 'text', value: isDomain ? it.target : ipDefault, required: true });
+      // Match: the exact SID, or (Issue #26) a case-insensitive signature
+      // prefix that also covers a rotating-SID family.
+      const sigDefault = stripSIDPrefix(info.signature || '');
+      const matchSel = h('select', null, [['sid', `SID ${info.sid} (exact)`], ['signature_prefix', 'Signature prefix (case-insensitive)']]
+        .map(([v, l]) => h('option', { value: v, selected: v === 'sid' }, l)));
+      const prefixIn = h('input', { type: 'text', value: sigDefault, minlength: SIG_PREFIX_MIN, maxlength: 512,
+        placeholder: 'e.g. ET POLICY Example Family (min 4 chars)' });
+      const prefixField = h('label', { class: 'field' }, h('span', null, 'Signature prefix'), prefixIn,
+        h('span', { class: 'muted small' }, `Literal prefix, at least ${SIG_PREFIX_MIN} characters; a leading "SID:n " is ignored. No regex.`));
       const ttlSel = h('select', null, SUPPRESS_TTLS.map(([v, l]) => h('option', { value: String(v), selected: v === 24 * 3600 }, l)));
       const reasonIn = h('textarea', { maxlength: 1000, required: true, placeholder: 'Why is this alert benign for this scope?' });
       const open = OPEN_STATUSES.includes(it.status);
@@ -2539,8 +2608,14 @@
         else if (tt === 'ip' && (!valueIn.value || valueIn.value === it.target) && ipDefault) valueIn.value = ipDefault;
         else if (tt !== 'ip' && isDomain && (!valueIn.value || valueIn.value === ipDefault)) valueIn.value = it.target;
         const scopeID = scopeSel.value === 'host' ? it.host_id : scopeSel.value === 'role' ? host.role : it.network_id;
-        summary.textContent = `${info.source} SID ${info.sid} · ${scopeSel.value}:${scopeID} · ${tt}${valueIn.value ? ' ' + valueIn.value : ''}`;
+        const byPrefix = matchSel.value === 'signature_prefix';
+        prefixField.hidden = !byPrefix;
+        prefixIn.required = byPrefix;
+        const match = byPrefix ? `prefix "${stripSIDPrefix(prefixIn.value)}"` : `SID ${info.sid}`;
+        summary.textContent = `${info.source} ${match} · ${scopeSel.value}:${scopeID} · ${tt}${valueIn.value ? ' ' + valueIn.value : ''}`;
       };
+      matchSel.addEventListener('change', update);
+      prefixIn.addEventListener('input', update);
       scopeSel.addEventListener('change', update);
       targetSel.addEventListener('change', update);
       valueIn.addEventListener('input', update);
@@ -2549,8 +2624,11 @@
       const form = h('form', { style: { display: 'grid', gap: '12px' }, onsubmit: e => {
         e.preventDefault();
         const scope = scopeSel.value;
+        const byPrefix = matchSel.value === 'signature_prefix';
+        const prefix = stripSIDPrefix(prefixIn.value);
+        if (byPrefix && prefix.length < SIG_PREFIX_MIN) { toast(`Signature prefix must be at least ${SIG_PREFIX_MIN} characters (excluding a leading SID:n).`, true); return; }
         const body = {
-          network_id: it.network_id, source: info.source, match_kind: 'sid', match_value: String(info.sid),
+          network_id: it.network_id, source: info.source, match_kind: byPrefix ? 'signature_prefix' : 'sid', match_value: byPrefix ? prefix : String(info.sid),
           scope_type: scope, scope_id: scope === 'host' ? it.host_id : scope === 'role' ? host.role : it.network_id,
           target_type: targetSel.value, target_value: targetSel.value === 'any' ? '' : valueIn.value.trim(),
           ttl_sec: Number(ttlSel.value), reason: reasonIn.value.trim(),
@@ -2559,6 +2637,7 @@
         done(body);
       } },
       h('div', { class: 'chips' }, badge(info.source, 'b-info'), badge('SID ' + info.sid, 'b-crit'), host && host.protected ? badge('protected host', 'b-high') : null),
+      field('Match', matchSel), prefixField,
       field('Scope', scopeSel), field('Target', targetSel), field('Target value', valueIn), field('Duration', ttlSel), field('Reason', reasonIn),
       h('label', { class: 'check' }, dismissCb, ' Dismiss this review'),
       summary,
@@ -2639,6 +2718,7 @@
   const canTriageAdmin = () => canWrite() && !!(state.me.features && state.me.features.dynamic_triage) && can('policy_admin');
   const csvList = v => String(v || '').split(',').map(x => x.trim()).filter(Boolean);
   const csvInts = v => csvList(v).map(x => parseInt(x, 10)).filter(n => Number.isFinite(n));
+  const cidrList = v => [...new Set(String(v || '').split(/[\s,]+/).map(x => x.trim()).filter(Boolean))];
   const triageNets = () => (state.net ? [state.net] : (state.me && state.me.networks) || state.networks.slice());
   const portsText = (list, ranges) => [...(list || []).map(String), ...(ranges || [])].join(', ') || 'any';
   function activeState(r) {
@@ -2670,6 +2750,8 @@
         { key: 'dst_ports', label: 'Destination ports (comma separated)' },
         { key: 'src_port_ranges', label: 'Source port ranges (e.g. 30300-30599)' },
         { key: 'dst_port_ranges', label: 'Destination port ranges' },
+        { key: 'dst_cidrs', label: 'Destination CIDRs (optional; comma or newline separated)', type: 'textarea', rows: 2, max: 4000,
+          placeholder: 'e.g. 192.0.2.0/24, 2001:db8::/32 — empty matches any destination' },
         { key: 'skip_baseline', label: 'Baseline', type: 'select', options: [['true', 'Skip baseline entirely (P2P / high cardinality)'], ['false', 'Record baseline, never raise reviews']], value: 'true' },
         { key: 'ttl_sec', label: 'Duration', type: 'select', options: EXEMPT_TTLS.map(([s, l]) => [String(s), l]), value: '0' },
         { key: 'reason', label: 'Reason', type: 'textarea', required: true },
@@ -2678,6 +2760,9 @@
       const body = { network_id: v.network_id, scope_type: v.scope_type, scope_id: v.scope_id.trim(), proto: v.proto,
         src_ports: csvInts(v.src_ports), dst_ports: csvInts(v.dst_ports), src_port_ranges: csvList(v.src_port_ranges), dst_port_ranges: csvList(v.dst_port_ranges),
         skip_baseline: v.skip_baseline === 'true', ttl_sec: Number(v.ttl_sec), reason: v.reason.trim() };
+      // Sent only when non-empty so older servers keep accepting the body.
+      const cidrs = cidrList(v.dst_cidrs);
+      if (cidrs.length) body.dst_cidrs = cidrs;
       if (await policyWrite('POST', '/api/v1/exemptions', body, { success: 'Exemption created' })) render({ silent: true });
     };
     const table = dataTable({
@@ -3016,6 +3101,7 @@
       setParams, buildHash, showReview, closeDrawer, hostInventoryControl, deleteHostFlow, confirmDeleteHost, hostBootstrapControl, bootstrapAllowlist, viewGateways,
       recordHosts, ensureHostNames, hostLabel, hostText, hostPrimarySecondary, scopeCell, reviewTable, flowTable, impactList, confirmMerge, confirmProtected,
       viewFlows, viewPolicies, viewSuppressions, viewOverview, suppressSIDModal, egressCard, systemStatsCard, applySidebarCollapsed, toggleSidebar,
+      reviewEvidenceCard, hostGuidanceCard, showHost, endpoint, resolvedDomains, stripSIDPrefix, cidrList,
       showRecordDrawer, showFlowDetail, showBaselineDetail, hostBaselines, hostFlows, exemptionsCard, viewAudit, viewTriageRules, dataTable, fromInteractive,
     });
   }

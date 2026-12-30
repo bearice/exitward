@@ -192,9 +192,12 @@ input:focus, select:focus { border-color: var(--accent); box-shadow: 0 0 0 3px v
 /* ---------- Cards & grids ---------- */
 .grid { display: grid; gap: 16px; }
 .grid > * { min-width: 0; }
-.kpis { grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); margin-bottom: 16px; }
-.cols-2 { grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); }
-.cols-3 { grid-template-columns: minmax(0, 2fr) minmax(300px, 1fr); align-items: start; }
+/* min(…, 100%) keeps auto-fit tracks from forcing horizontal overflow when
+   the main column is narrower than the track minimum (Issue #29). */
+.kpis { grid-template-columns: repeat(auto-fit, minmax(min(180px, 100%), 1fr)); margin-bottom: 16px; }
+.cols-2 { grid-template-columns: repeat(auto-fit, minmax(min(400px, 100%), 1fr)); }
+.cols-3 { grid-template-columns: minmax(0, 2fr) minmax(min(300px, 100%), 1fr); align-items: start; }
+.cols-3 > .grid { align-content: start; }
 .card { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; min-width: 0; }
 .card-head { display: flex; align-items: center; gap: 10px; padding: 14px 16px; border-bottom: 1px solid var(--border); }
 .card-head h3 { margin: 0; font-size: 14px; font-weight: 650; }
@@ -203,7 +206,7 @@ input:focus, select:focus { border-color: var(--accent); box-shadow: 0 0 0 3px v
 .card-body.flush { padding: 0; }
 .kpi { padding: 16px; display: grid; gap: 4px; position: relative; overflow: hidden; }
 .kpi .label { color: var(--muted); font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: .05em; }
-.kpi .value { font-size: 28px; font-weight: 700; font-variant-numeric: tabular-nums; line-height: 1.15; }
+.kpi .value { font-size: clamp(22px, 2.4vw, 28px); overflow-wrap: anywhere; font-weight: 700; font-variant-numeric: tabular-nums; line-height: 1.15; }
 .kpi .sub { color: var(--text-2); font-size: 12px; }
 .kpi::before { content: ""; position: absolute; left: 0; top: 0; bottom: 0; width: 3px; background: var(--kpi, var(--accent)); }
 .kpi.crit { --kpi: var(--crit); } .kpi.high { --kpi: var(--high); } .kpi.med { --kpi: var(--med); } .kpi.ok { --kpi: var(--ok); }
@@ -351,7 +354,9 @@ kbd { font: 11px var(--mono); border: 1px solid var(--border-2); border-bottom-w
   .sidebar-toggle { display: none; }
   .topbar { padding: 10px 14px; flex-wrap: wrap; }
   .view { padding: 14px; }
-  .cols-2, .cols-3 { grid-template-columns: 1fr; }
+  .cols-2, .cols-3 { grid-template-columns: minmax(0, 1fr); }
+  .kpis { gap: 10px; }
+  .kpi { padding: 12px; }
   #lastUpdated { display: none; }
   .kv { grid-template-columns: 120px 1fr; }
 }
@@ -478,7 +483,22 @@ td.sel-cell input, th input[type=checkbox] { accent-color: var(--accent); cursor
 
 /* ---------------------------------------------------------------- System stats (Issue #27) */
 .sys-stats .kv { grid-template-columns: 96px 1fr; gap: 6px 12px; }
-.sys-counts { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; margin-top: 12px; }
+.sys-counts { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(72px, 100%), 1fr)); gap: 8px; margin-top: 12px; }
 .sys-counts > div { border: 1px solid var(--border); border-radius: 8px; padding: 6px 8px; min-width: 0; }
 .sys-counts b { display: block; font-size: 15px; font-weight: 650; }
 .sys-counts span { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
+
+/* ---------------------------------------------------------------- Issue #29 polish */
+/* Overview: stack the side column under the main one on mid-width screens
+   with the full sidebar; the collapsed rail leaves room for two columns. */
+@media (min-width: 901px) and (max-width: 1180px) {
+  .shell:not(.sidebar-collapsed) .cols-3 { grid-template-columns: minmax(0, 1fr); }
+}
+.evidence-origin { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; min-width: 0;
+  padding: 8px 10px; border-radius: 8px; background: var(--bg-2); border: 1px solid var(--border); }
+.evidence-label { font-size: 11px; font-weight: 650; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); }
+.evidence-origin-ep { font-size: 14px; font-weight: 600; overflow-wrap: anywhere; }
+.evidence-hint { flex-basis: 100%; }
+.domain-chips { gap: 4px; }
+.domain-chips .tag { margin: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.host-glance { border-left-color: var(--med); }
