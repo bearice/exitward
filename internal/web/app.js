@@ -282,11 +282,11 @@
   // through h()/text nodes only.
   function hostPrimarySecondary(netId, hostId, { href, extra } = {}) {
     const label = hostLabel(netId, hostId) || '—';
-    const primary = h('div', { class: 'primary', title: hostId || null },
+    const primary = h('div', { class: 'primary trunc', title: hostId || null },
       href ? h('a', { href, onclick: e => e.stopPropagation() }, label) : label);
     return h('div', { class: 'host-cell' }, primary,
-      hostId && label !== hostId ? h('div', { class: 'secondary mono host-id' }, hostId) : null,
-      extra ? h('div', { class: 'secondary' }, extra) : null);
+      hostId && label !== hostId ? h('div', { class: 'secondary mono host-id trunc', title: hostId }, hostId) : null,
+      extra ? h('div', { class: 'secondary trunc', title: String(extra) }, extra) : null);
   }
   // Scope cell for policies / suppressions / exemptions.
   function scopeCell(r) {
@@ -294,10 +294,10 @@
     if (r.scope_type === 'host' && id) {
       const label = hostLabel(r.network_id, id);
       return h('div', null, h('div', null, r.scope_type),
-        h('div', { class: 'secondary', title: id }, label + ' @ ' + r.network_id),
-        label !== id ? h('div', { class: 'secondary mono host-id' }, id) : null);
+        h('div', { class: 'secondary trunc', title: id }, label + ' @ ' + r.network_id),
+        label !== id ? h('div', { class: 'secondary mono host-id trunc', title: id }, id) : null);
     }
-    return h('div', null, h('div', null, r.scope_type), h('div', { class: 'secondary' }, (id || '—') + ' @ ' + r.network_id));
+    return h('div', null, h('div', null, r.scope_type), h('div', { class: 'secondary trunc', title: (id || '—') + ' @ ' + r.network_id }, (id || '—') + ' @ ' + r.network_id));
   }
   const scopeText = r => r.scope_type === 'host' && r.scope_id ? hostText(r.network_id, r.scope_id) : (r.scope_id || '');
 
@@ -472,7 +472,8 @@
         return (va > vb ? 1 : va < vb ? -1 : 0) * dir;
       });
     }
-    const wrap = h('div', { class: 'table-wrap' });
+    // Focusable scroll region: keyboard users can scroll a table wider than its card.
+    const wrap = h('div', { class: 'table-wrap', tabindex: '0', role: 'region', 'aria-label': (id ? id + ' ' : '') + 'table' });
     const draw = () => {
       const thead = h('thead', null, h('tr', null, columns.map(c => {
         const active = sort.key === c.key;
@@ -802,6 +803,55 @@
     });
   }
 
+  // Review Detail drawer (Issue #24): what happened (header), how to resolve
+  // it (triage bar), why it was flagged (evidence) and whose traffic it is
+  // (host context) sit above the fold; enrichment / metadata / raw JSON live
+  // in closed <details>. Everything renders through h()/text nodes.
+  const REASON_TEXT = {
+    raw_ip: 'Connection to a bare IP address (no DNS / SNI name).',
+    no_sni: 'TLS / QUIC without SNI: the destination name is hidden.',
+    ids_alert: 'An IDS signature fired for this traffic.',
+    ti_hit: 'The destination matches a threat-intel indicator.',
+    newly_registered_domain: 'The domain was registered recently.',
+    first_seen: 'First time this host contacted this destination.',
+    beacon_suspected: 'Periodic, beacon-like connection timing (or a long-lived tunnel).',
+    long_tunnel: 'Unusually long-lived connection.',
+    policy_denied: 'Traffic matches a deny rule (would be blocked when enforced).',
+    cardinality_overflow: 'Too many distinct destinations to baseline individually.',
+  };
+  const plural = (n, one, many) => `${fmtNum(n)} ${n === 1 ? one : many}`;
+  const evObj = v => (v && typeof v === 'object' && !Array.isArray(v) ? v : {});
+  const nz = v => !blank(v) && v !== 0;
+
+  // Headline verdict chips from fresh enrichment: TI hits, NRD age, org / ASN.
+  function enrichmentHeadline(e) {
+    if (!e || e.status !== 'fresh') return [];
+    const out = parseTIMatches(e.ti_matches_json).map(m =>
+      badge(`TI: ${m.indicator}`, 'b-crit', `${m.kind || 'indicator'}${m.feed ? ' · feed ' + m.feed : ''}`));
+    if (e.domain_age_days != null && e.domain_age_days < 30) out.push(badge(`NRD · ${e.domain_age_days}d old`, 'b-high', 'Newly registered domain (RDAP registration date)'));
+    const org = e.org || e.asn;
+    if (org) out.push(h('span', { class: 'badge b-info enrich-chip', title: [e.org && 'Organization: ' + e.org, e.asn && 'ASN: ' + e.asn].filter(Boolean).join(' · ') }, org));
+    return out;
+  }
+
+  function reviewHeader(it, enrichment) {
+    const lv = riskLevel(it.risk_score);
+    const label = hostLabel(it.network_id, it.host_id) || '—';
+    const dest = it.target + (it.dst_port > 0 ? ':' + it.dst_port : '');
+    const proto = it.l4_proto ? (it.dst_port > 0 ? `${it.l4_proto}/${it.dst_port}` : it.l4_proto) : '';
+    const n = Number(it.occurrence_count) || 0;
+    const when = n > 1 ? 'updated ' + fmtRel(it.updated_at) : fmtRel(it.created_at || it.updated_at);
+    return h('div', { class: 'review-head' },
+      h('h2', { class: 'review-title', title: label !== it.host_id ? it.host_id : null }, `${label} → ${dest}`),
+      h('div', { class: 'chips review-pills' },
+        badge(`${lv.label} · ${it.risk_score}`, 'b-' + lv.cls), statusBadge(it.status),
+        proto || it.target_type === 'raw_ip' ? badge(it.target_type === 'raw_ip' ? ['raw_ip', proto].filter(Boolean).join(' · ') : proto, 'b-mute') : null,
+        (it.trigger_reasons || []).map(reasonBadge),
+        enrichmentHeadline(enrichment),
+        h('span', { class: 'muted small review-when', title: `First raised ${fmtAbs(it.created_at)} · last updated ${fmtAbs(it.updated_at)}` },
+          `${plural(n || 1, 'hit', 'hits')} · ${when}`)));
+  }
+
   async function showReview(id) {
     setParams({ review: id });
     if (state.drawerController) state.drawerController.abort();
@@ -811,59 +861,17 @@
       const d = await api('/api/v1/reviews/' + encodeURIComponent(id), null, ctrl.signal);
       const it = d.item;
       if (d.host) recordHosts([d.host]);
-      const lv = riskLevel(it.risk_score);
-      const title = h('div', null,
-        h('h2', null, it.target),
-        h('div', { class: 'chips' },
-          badge(`${lv.label} · ${it.risk_score}`, 'b-' + lv.cls), statusBadge(it.status),
-          badge(it.target_type, 'b-mute'), badge(`${it.l4_proto}/${it.dst_port}`, 'b-mute')));
-
       const evidence = tryParse(it.evidence_json);
-      const body = h('div', { style: { display: 'grid', gap: '18px' } },
+      const title = reviewHeader(it, d.enrichment);
+      const body = h('div', { class: 'review-drawer', style: { display: 'grid', gap: '16px' } },
         reviewActions(it, d.host, d.external_signals || [], evidence),
-        it.resolution ? section('Resolution', kv([['Outcome', actionBadge(it.resolution)], ['Note', it.resolution_note || '—']])) : null,
+        it.resolution ? section('Resolution', kv([
+          ['Outcome', actionBadge(it.resolution)], ['Note', it.resolution_note || '—'],
+          it.resolved_at && ['Resolved', `${fmtAbs(it.resolved_at)} by ${it.resolved_by || '—'}`]])) : null,
+        reviewEvidenceCard(it, evObj(evidence), d),
+        reviewContextCard(it, d.host, ctrl, () => { if (!ctrl.signal.aborted) showReview(id); }),
         enrichmentSection(d.enrichment, it),
-        h('div', { class: 'links' },
-          h('a', { class: 'btn btn-sm', href: buildHash('flows', { target: it.target, host: it.host_id, net: it.network_id }) }, 'Flows to target'),
-          h('a', { class: 'btn btn-sm', href: buildHash('hosts', { host: it.network_id + '/' + it.host_id }) }, 'Host details'),
-          h('a', { class: 'btn btn-sm', href: buildHash('reviews', { host_id: it.host_id, status: 'all' }) }, 'All reviews for host')),
-        section('Trigger reasons', h('div', { class: 'chips' }, (it.trigger_reasons || []).map(reasonBadge))),
-        section('Summary', kv([
-          ['Risk score', riskMeter(it.risk_score)],
-          ['Host', hostPrimarySecondary(it.network_id, it.host_id, { extra: '@ ' + it.network_id })],
-          ['Destination', h('span', { class: 'mono' }, `${it.target} · ${it.l4_proto}/${it.dst_port}`)],
-          ['Occurrences', fmtNum(it.occurrence_count)],
-          ['First raised', h('span', null, fmtAbs(it.created_at), ' ', h('span', { class: 'muted' }, '(' + fmtRel(it.created_at) + ')'))],
-          ['Last updated', h('span', null, fmtAbs(it.updated_at), ' ', h('span', { class: 'muted' }, '(' + fmtRel(it.updated_at) + ')'))],
-          it.resolved_at && ['Resolved', `${fmtAbs(it.resolved_at)} by ${it.resolved_by || '—'}`],
-          ['Version', String(it.version)],
-          ['Review ID', copyable(it.id)],
-          ['Evidence digest', copyable(it.evidence_digest, (it.evidence_digest || '').slice(0, 16) + '…')],
-        ])),
-        d.host && section('Host profile', kv([
-          ['Display name', d.host.display_name || '—'],
-          ['Role / mode', h('span', { class: 'chips' }, badge(d.host.role || '—', 'b-info'), badge(d.host.mode || '—', 'b-mute'), d.host.protected ? badge('protected', 'b-high') : null)],
-          ['Agent autonomy', d.host.agent_autonomy || '—'],
-          d.host.notes && ['Notes', d.host.notes],
-        ])),
-        d.host && hostContextSection(it.network_id, d.host, ctrl, () => { if (!ctrl.signal.aborted) showReview(id); }),
-        section(`Assessments (${(d.assessments || []).length})`,
-          (d.assessments || []).length ? h('div', { style: { display: 'grid', gap: '10px' } }, d.assessments.map(a => h('div', { class: 'assessment' },
-            h('div', { class: 'row' },
-              actionBadge(a.recommended_action),
-              badge('risk ' + a.risk_score, 'b-' + riskLevel(a.risk_score).cls),
-              badge(Math.round((a.confidence || 0) * 100) + '% confidence', 'b-mute'),
-              h('span', { class: 'muted small', style: { marginLeft: 'auto' } }, `${a.actor_type}:${a.actor_id} · ${fmtRel(a.created_at)}`)),
-            h('div', { class: 'muted small' }, [a.provider, a.model_name, a.prompt_version && 'prompt ' + a.prompt_version].filter(Boolean).join(' · ')),
-            a.reasoning ? h('p', null, a.reasoning) : null,
-            a.evidence_digest && a.evidence_digest !== it.evidence_digest ? badge('stale: evidence changed since assessment', 'b-med') : null,
-          ))) : h('div', { class: 'muted' }, 'No assessments yet. LLM / human triage notes are recommendation-only and never change live policy.')),
-        section(`External signals (${(d.external_signals || []).length})`,
-          d.external_signals_match && d.external_signals_match !== 'none'
-            ? h('div', { class: 'muted small', style: { marginBottom: '8px' } }, `Correlated by ${d.external_signals_match === 'target' ? 'review target' : 'protocol/port'} within the review window.`) : null,
-          (d.external_signals || []).length ? h('div', { style: { display: 'grid', gap: '10px' } }, d.external_signals.map(signalCard))
-            : h('div', { class: 'muted' }, 'No IDS / TI signals correlated with this review (host-wide signals are on the host Signals tab).')),
-        section('Evidence', evidence || it.evidence_json ? jsonView(it.evidence_json) : h('div', { class: 'muted' }, 'No evidence payload.')),
+        reviewMetadataDetails(it, d.host),
       );
       if (ctrl.signal.aborted) return;
       openDrawer(title, body);
@@ -874,48 +882,145 @@
     }
   }
 
+  // Why flagged: trigger explanations plus the structured event evidence.
+  // Empty sub-sections are omitted.
+  function reviewEvidenceCard(it, ev, d) {
+    const reasons = (it.trigger_reasons || []).filter(r => REASON_TEXT[r]);
+    const ep = (ip, port) => (blank(ip) ? null : port > 0 ? `${ip}:${port}` : String(ip));
+    const src = ep(ev.src_ip, ev.src_port);
+    const dst = ep(ev.dst_ip, ev.dst_port || it.dst_port);
+    const name = ev.matched_domain || ev.sni || ev.domain;
+    const facts = [
+      src && ['Source', h('span', { class: 'mono' }, src)],
+      dst && ['Destination', h('span', { class: 'mono' }, dst)],
+      name && name !== it.target && ['Name', h('span', { class: 'mono' }, String(name))],
+      !blank(ev.etld_plus_one) && ev.etld_plus_one !== it.target && ['Registrable domain', h('span', { class: 'mono' }, String(ev.etld_plus_one))],
+      !blank(ev.app_proto) && ['App protocol', String(ev.app_proto)],
+      (nz(ev.bytes_out) || nz(ev.bytes_in)) && ['Bytes out / in', `${fmtBytes(ev.bytes_out)} / ${fmtBytes(ev.bytes_in)}`],
+      nz(ev.duration_sec) && ['Duration', fmtDur(ev.duration_sec) + (ev.long_tunnel ? ' (long tunnel)' : '')],
+      !blank(ev.signal) && ['Seen via', String(ev.signal)],
+      !blank(ev.matched_rule_id) && ['Matched rule', h('span', { class: 'mono' }, String(ev.matched_rule_id) + (ev.matched_scope ? ' · ' + ev.matched_scope : ''))],
+      (ev.would_block || !blank(ev.policy_verdict)) && ['Policy verdict', h('span', { class: 'chips' },
+        !blank(ev.policy_verdict) ? actionBadge(String(ev.policy_verdict)) : null, ev.would_block ? badge('would block', 'b-high') : null,
+        !blank(ev.host_mode) ? badge(String(ev.host_mode), 'b-mute') : null)],
+      !blank(ev.signature) && ['Signature', h('span', null, String(ev.signature), ev.source ? h('span', { class: 'muted small' }, ' · ' + ev.source) : null)],
+      !blank(ev.category) && ['Category', String(ev.category)],
+      !blank(ev.indicator) && ev.indicator !== it.target && ['Indicator', h('span', { class: 'mono' }, String(ev.indicator))],
+      nz(ev.beacon_score) && ['Beacon', `score ${ev.beacon_score}` + (nz(ev.samples) ? ` · ${ev.samples} samples` : '')
+        + (nz(ev.mean_interval_sec) ? ` · every ~${ev.mean_interval_sec}s` : '') + (ev.cv != null ? ` · cv ${ev.cv}` : '')],
+    ].filter(Boolean);
+    const signals = d.external_signals || [];
+    const assessments = d.assessments || [];
+    const ti = d.enrichment ? parseTIMatches(d.enrichment.ti_matches_json) : [];
+    const parts = [
+      reasons.length ? h('ul', { class: 'why-list' }, reasons.map(r => h('li', null, reasonBadge(r), ' ', REASON_TEXT[r]))) : null,
+      facts.length ? kv(facts) : null,
+      ti.length ? h('div', { class: 'evidence-sub' }, h('h5', null, `Threat intel (${ti.length})`), h('div', { class: 'chips' }, ti.map(m =>
+        badge(`${m.kind || 'indicator'}: ${m.indicator}`, 'b-crit', m.feed ? 'feed ' + m.feed : null)))) : null,
+      signals.length ? h('div', { class: 'evidence-sub' }, h('h5', null, `External signals (${signals.length})`),
+        d.external_signals_match && d.external_signals_match !== 'none'
+          ? h('div', { class: 'muted small' }, `Correlated by ${d.external_signals_match === 'target' ? 'review target' : 'protocol/port'} within the review window.`) : null,
+        h('div', { style: { display: 'grid', gap: '10px' } }, signals.map(signalCard))) : null,
+      assessments.length ? h('div', { class: 'evidence-sub' }, h('h5', null, `Assessments (${assessments.length})`),
+        h('div', { style: { display: 'grid', gap: '10px' } }, assessments.map(a => h('div', { class: 'assessment' },
+          h('div', { class: 'row' },
+            actionBadge(a.recommended_action),
+            badge('risk ' + a.risk_score, 'b-' + riskLevel(a.risk_score).cls),
+            badge(Math.round((a.confidence || 0) * 100) + '% confidence', 'b-mute'),
+            h('span', { class: 'muted small', style: { marginLeft: 'auto' } }, `${a.actor_type}:${a.actor_id} · ${fmtRel(a.created_at)}`)),
+          h('div', { class: 'muted small' }, [a.provider, a.model_name, a.prompt_version && 'prompt ' + a.prompt_version].filter(Boolean).join(' · ')),
+          a.reasoning ? h('p', null, a.reasoning) : null,
+          a.evidence_digest && a.evidence_digest !== it.evidence_digest ? badge('stale: evidence changed since assessment', 'b-med') : null)))) : null,
+    ].filter(Boolean);
+    return h('section', { class: 'evidence-card' }, h('h4', null, 'Why flagged'),
+      parts.length ? parts : h('div', { class: 'muted' }, 'No structured evidence fields; see Metadata & raw evidence below.'));
+  }
+
+  // Compact host card: who is talking, and whether this is expected for it.
+  function reviewContextCard(it, host, ctrl, onSaved) {
+    const label = hostLabel(it.network_id, it.host_id) || '—';
+    const c = ctxObj(host);
+    return h('section', { class: 'context-card' }, h('h4', null, 'Host context'),
+      h('div', { class: 'context-host' },
+        h('a', { class: 'context-name', href: hostHref(it.network_id, it.host_id), title: it.host_id }, label),
+        label !== it.host_id ? h('span', { class: 'mono muted small' }, it.host_id) : null,
+        h('span', { class: 'chips' },
+          host ? badge(host.role || 'unknown', 'b-info') : null, host ? badge(host.mode || '—', 'b-mute') : null,
+          host && host.protected ? badge('protected', 'b-high') : null, badge(it.network_id, 'b-mute'))),
+      c.summary ? h('div', { class: 'context-summary' }, c.summary) : null,
+      c.triage_guidance ? h('div', { class: 'context-guidance' }, h('b', null, 'Triage guidance'), h('div', null, c.triage_guidance)) : null,
+      !host ? h('div', { class: 'muted small' }, 'Host record unavailable.')
+        : ctxEmpty(c) ? h('div', { class: 'muted small' }, 'No structured context documented yet.') : null,
+      host ? h('details', { class: 'drawer-details nested' }, h('summary', null, 'Full host context'),
+        h('div', { class: 'details-body' },
+          host.notes ? kv([['Notes', host.notes]]) : null,
+          hostContextSection(it.network_id, host, ctrl, onSaved))) : null);
+  }
+
+  function reviewMetadataDetails(it, host) {
+    return h('details', { class: 'drawer-details', dataset: { details: 'metadata' } },
+      h('summary', null, 'Metadata & raw evidence'),
+      h('div', { class: 'details-body' },
+        kv([
+          ['Network ID', dMono(it.network_id)],
+          ['Host ID', dMono(it.host_id)],
+          ['Target', h('span', { class: 'mono' }, `${it.target} · ${it.target_type} · ${it.l4_proto}/${it.dst_port}`)],
+          ['Risk score', riskMeter(it.risk_score)],
+          ['First raised', dTime(it.created_at)],
+          ['Last updated', dTime(it.updated_at)],
+          it.resolved_at && ['Resolved', `${fmtAbs(it.resolved_at)} by ${it.resolved_by || '—'}`],
+          ['Version', String(it.version)],
+          ['Review ID', copyable(it.id)],
+          ['Evidence digest', it.evidence_digest ? copyable(it.evidence_digest, it.evidence_digest.slice(0, 16) + '…') : '—'],
+          ['Agent autonomy', (host && host.agent_autonomy) || '—'],
+        ]),
+        h('div', { class: 'section' }, h('h4', null, 'Raw evidence'),
+          it.evidence_json ? jsonView(it.evidence_json) : h('div', { class: 'muted' }, 'No evidence payload.'))));
+  }
+
   function parseTIMatches(raw) {
     const v = tryParse(raw);
     return Array.isArray(v) ? v.filter(m => m && typeof m.indicator === 'string') : [];
   }
 
+  // Enrichment / RDAP technical details (closed by default; omitted when no
+  // enrichment row exists — the headline chips carry the verdict).
   function enrichmentSection(e, it) {
-    if (!e) {
-      const msg = it.target_type === 'domain' ? 'No RDAP enrichment cached for this domain.'
-        : it.target_type === 'raw_ip' ? 'No RDAP / ASN enrichment cached for this address.' : 'Not enriched.';
-      return section('Enrichment', h('div', { class: 'muted' }, msg));
-    }
+    if (!e) return null;
     const ti = parseTIMatches(e.ti_matches_json);
     const isDomain = e.target_type === 'domain';
-    const chips = [];
-    if (e.asn) chips.push(badge(e.asn, 'b-info', 'Origin ASN'));
-    if (e.org) chips.push(badge(e.org, 'b-mute', 'Registered organization'));
-    if (e.domain_age_days != null) chips.push(badge(`${e.domain_age_days}d old`, e.domain_age_days < 30 ? 'b-high' : 'b-mute', 'Domain age (RDAP registration)'));
-    ti.forEach(m => chips.push(badge(`TI: ${m.indicator}`, 'b-crit', `${m.kind || 'indicator'}${m.feed ? ' · feed ' + m.feed : ''}`)));
-    return section('Enrichment', h('div', { style: { display: 'grid', gap: '10px' } },
-      chips.length ? h('div', { class: 'chips' }, chips) : null,
-      kv([
-        ['Status', badge(e.status, e.status === 'fresh' ? 'b-ok' : e.status === 'unavailable' ? 'b-med' : 'b-mute')],
-        [isDomain ? 'Registrable domain' : 'Address', h('span', { class: 'mono' }, e.target)],
-        e.asn && ['ASN', h('span', { class: 'mono' }, e.asn)],
-        e.org && ['Organization', e.org],
-        e.registered_at && ['Registered', `${fmtAbs(e.registered_at)}${e.domain_age_days != null ? ` (${e.domain_age_days} days)` : ''}`],
+    const st = badge(e.status, e.status === 'fresh' ? 'b-ok' : e.status === 'unavailable' || e.status === 'failed' ? 'b-med' : 'b-mute');
+    return h('details', { class: 'drawer-details', dataset: { details: 'enrichment' } },
+      h('summary', null, 'Enrichment / RDAP ', st),
+      h('div', { class: 'details-body' }, kv([
+        ['Status', badge(e.status, st.className.replace(/^badge /, ''))],
+        [isDomain ? 'Registrable domain' : 'Address', h('span', { class: 'mono' }, e.target || it.target)],
+        ['Organization', dText(e.org)],
+        ['ASN', dMono(e.asn)],
+        isDomain && ['Domain created', e.registered_at ? `${fmtAbs(e.registered_at)}${e.domain_age_days != null ? ` (${e.domain_age_days} days old)` : ''}` : '—'],
         e.registrar && ['Registrar', e.registrar],
-        ti.length && ['Threat intel', h('div', { class: 'chips' }, ti.map(m =>
-          h('span', { class: 'tag', title: m.feed ? 'feed ' + m.feed : '' }, `${m.kind || 'indicator'}: ${m.indicator}`)))],
-        e.rdap_server && ['RDAP server', h('span', { class: 'mono small' }, e.rdap_server)],
+        ['RDAP server', e.rdap_server ? h('span', { class: 'mono small' }, e.rdap_server) : '—'],
         e.last_error && ['Last error', h('span', { class: 'muted' }, e.last_error)],
         ['Fetched', fmtAbs(e.fetched_at)],
         ['Expires', fmtAbs(e.expires_at)],
+        ['TI matches', ti.length ? h('div', { class: 'chips' }, ti.map(m =>
+          h('span', { class: 'tag', title: m.feed ? 'feed ' + m.feed : '' }, `${m.kind || 'indicator'}: ${m.indicator}`))) : 'none'],
       ])));
   }
 
   // Review-scoped writes. Every action is bound to the evidence digest the
-  // operator is looking at (compare-and-set on the server).
+  // operator is looking at (compare-and-set on the server). Primary
+  // decisions are grouped on the left; navigation / utility actions are a
+  // quieter group on the right.
   function reviewActions(it, host, signals, evidence) {
     const open = OPEN_STATUSES.includes(it.status);
-    if (!state.me) return null;
-    const bar = h('div', { class: 'action-bar' });
+    const primary = h('div', { class: 'triage-primary' });
+    const secondary = h('div', { class: 'triage-secondary' },
+      h('a', { class: 'btn btn-sm btn-ghost', href: buildHash('flows', { target: it.target, host: it.host_id, net: it.network_id }), title: 'Flows to this target' }, 'Flows'),
+      h('a', { class: 'btn btn-sm btn-ghost', href: buildHash('hosts', { host: it.network_id + '/' + it.host_id }), title: 'Host details' }, 'Host'),
+      h('a', { class: 'btn btn-sm btn-ghost', href: buildHash('reviews', { host_id: it.host_id, status: 'all' }), title: 'All reviews for this host' }, 'All reviews'));
+    const bar = h('div', { class: 'triage-bar' }, primary, secondary);
+    if (!state.me) return bar;
     const base = () => ({ expected_version: it.version, expected_evidence_digest: it.evidence_digest });
     const resolve = async (action, extra, label) => {
       const res = await policyWrite('POST', `/api/v1/reviews/${encodeURIComponent(it.id)}/resolve`, { action, ...base(), ...extra }, { success: label });
@@ -924,28 +1029,28 @@
     const overflow = (it.trigger_reasons || []).includes('cardinality_overflow');
     if (open && canWrite()) {
       if (can('policy_admin') && !overflow) {
-        bar.appendChild(h('button', { class: 'btn btn-sm btn-ok', onclick: async () => {
+        primary.appendChild(h('button', { class: 'btn btn-ok', onclick: async () => {
           const v = await promptModal({ title: 'Approve (permanent host allow)', submit: 'Approve', fields: [{ key: 'note', label: 'Reason', type: 'textarea' }], note: DESIRED_NOTE });
           if (v) resolve('approve', { note: v.note, reason: v.note }, 'Approved');
         } }, 'Approve'));
       }
       if ((can('grant_temp') || can('policy_admin')) && it.target_type === 'domain' && !overflow && !(host && host.protected)) {
-        bar.appendChild(h('button', { class: 'btn btn-sm', onclick: async () => {
+        primary.appendChild(h('button', { class: 'btn', onclick: async () => {
           const v = await promptModal({ title: 'Grant temporary allow', submit: 'Grant', fields: [
             { key: 'ttl', label: 'Duration', type: 'select', options: TEMP_TTLS.map(([s, l]) => [String(s), l]), value: '3600' },
             { key: 'note', label: 'Reason', type: 'textarea' }],
           note: `Exact domain ${it.target} · ${it.l4_proto}/${it.dst_port} on ${hostText(it.network_id, it.host_id)}. Cannot shadow deny rules. ${DESIRED_NOTE}.` });
           if (v) resolve('approve_temp', { ttl_sec: Number(v.ttl), note: v.note, reason: v.note }, 'Temporary grant');
-        } }, 'Grant Temp'));
+        } }, 'Temp Allow'));
       }
       if (can('policy_admin') && !overflow) {
-        bar.appendChild(h('button', { class: 'btn btn-sm btn-danger', onclick: async () => {
+        primary.appendChild(h('button', { class: 'btn btn-danger', onclick: async () => {
           const v = await promptModal({ title: 'Deny (permanent host deny)', submit: 'Deny', fields: [{ key: 'note', label: 'Reason', type: 'textarea' }], note: DESIRED_NOTE });
           if (v) resolve('deny', { note: v.note, reason: v.note }, 'Denied');
         } }, 'Deny'));
       }
       if (can('grant_temp') || can('policy_admin')) {
-        bar.appendChild(h('button', { class: 'btn btn-sm', onclick: async () => {
+        primary.appendChild(h('button', { class: 'btn', onclick: async () => {
           const v = await promptModal({ title: 'Dismiss review', submit: 'Dismiss', fields: [{ key: 'note', label: 'Reason', type: 'textarea' }] });
           if (v) resolve('dismiss', { note: v.note, reason: v.note }, 'Dismissed');
         } }, 'Dismiss'));
@@ -953,7 +1058,7 @@
     }
     const sidInfo = (it.trigger_reasons || []).includes('ids_alert') ? reviewSID(it, signals, evidence) : null;
     if (sidInfo && canSuppress()) {
-      bar.appendChild(h('button', { class: 'btn btn-sm', title: `Silence future ${sidInfo.source} SID ${sidInfo.sid} alerts (egress policy unchanged)`, onclick: async () => {
+      primary.appendChild(h('button', { class: 'btn', title: `Silence future ${sidInfo.source} SID ${sidInfo.sid} alerts (egress policy unchanged)`, onclick: async () => {
         const body = await suppressSIDModal(it, host, sidInfo);
         if (!body) return;
         const res = await policyWrite('POST', '/api/v1/suppressions', body, { success: 'Suppressed' });
@@ -961,15 +1066,7 @@
       } }, 'Suppress SID'));
     }
     if (can('triage')) {
-      if (state.me.features && state.me.features.enrichment && (it.target_type === 'domain' || it.target_type === 'raw_ip')) {
-        bar.appendChild(h('button', { class: 'btn btn-sm', onclick: async () => {
-          try {
-            const r = await apiWrite('POST', `/api/v1/reviews/${encodeURIComponent(it.id)}/triage`, { action: 'enrich', expected_evidence_digest: it.evidence_digest });
-            toast(r.queued ? 'Enrichment queued' : 'Enrichment not queued (rate limited or queue full)');
-          } catch (err) { if (err instanceof AuthError) return logout(err.message); toast(err.message, true); }
-        } }, 'Trigger Enrichment'));
-      }
-      bar.appendChild(h('button', { class: 'btn btn-sm', onclick: async () => {
+      secondary.appendChild(h('button', { class: 'btn btn-sm btn-ghost', title: 'Add a triage note (recommendation only)', onclick: async () => {
         const v = await promptModal({ title: 'Add triage note (recommendation only)', submit: 'Save note', fields: [
           { key: 'recommended_action', label: 'Recommendation', type: 'select', options: ['approve', 'approve_temp', 'deny', 'block', 'escalate'].map(a => [a, a]), value: 'escalate' },
           { key: 'risk_score', label: 'Risk score (0–100)', type: 'number', min: 0, max: 100, value: it.risk_score },
@@ -982,10 +1079,18 @@
           toast('Triage note saved');
           showReview(it.id);
         } catch (err) { if (err instanceof AuthError) return logout(err.message); toast(err.message, true); }
-      } }, 'Add Triage Note'));
+      } }, 'Add Note'));
+      if (state.me.features && state.me.features.enrichment && (it.target_type === 'domain' || it.target_type === 'raw_ip')) {
+        secondary.appendChild(h('button', { class: 'btn btn-sm btn-ghost', title: 'Queue a fresh RDAP / ASN / TI enrichment', onclick: async () => {
+          try {
+            const r = await apiWrite('POST', `/api/v1/reviews/${encodeURIComponent(it.id)}/triage`, { action: 'enrich', expected_evidence_digest: it.evidence_digest });
+            toast(r.queued ? 'Enrichment queued' : 'Enrichment not queued (rate limited or queue full)');
+          } catch (err) { if (err instanceof AuthError) return logout(err.message); toast(err.message, true); }
+        } }, 'Re-enrich'));
+      }
     }
-    if (!bar.childNodes.length) return null;
-    return section('Actions', bar, h('div', { class: 'muted small', style: { marginTop: '8px' } }, DESIRED_NOTE));
+    if (primary.childNodes.length) bar.appendChild(h('div', { class: 'triage-note muted small' }, DESIRED_NOTE));
+    return bar;
   }
 
   function hostModeControl(netId, host) {
@@ -1589,7 +1694,7 @@
       { key: 'started', label: 'Started', sort: r => r.started_at, render: r => timeEl(r.started_at) },
       !compact && { key: 'host', label: 'Host', sort: r => hostLabel(r.network_id, r.host_id), render: r => r.host_id
         ? hostPrimarySecondary(r.network_id, r.host_id, { href: buildHash('hosts', { host: r.network_id + '/' + r.host_id }), extra: r.network_id })
-        : h('div', null, h('div', { class: 'primary' }, '—'), h('div', { class: 'secondary' }, r.network_id)) },
+        : h('div', null, h('div', { class: 'primary' }, '—'), h('div', { class: 'secondary trunc', title: r.network_id }, r.network_id)) },
       { key: 'dest', label: 'Destination', sort: r => r.matched_domain || r.sni || r.http_host || r.dst_ip, render: r => {
         const name = r.matched_domain || r.sni || r.http_host;
         return h('div', null,
@@ -2138,7 +2243,7 @@
         onRow: x => showHost(x.network_id, x.id, x),
         selected: x => state.params.host === x.network_id + '/' + x.id,
         columns: [
-          { key: 'host', label: 'Host', sort: x => x.display_name || x.id, render: x => h('div', null, h('div', { class: 'primary' }, x.display_name || x.id), h('div', { class: 'secondary mono' }, x.id)) },
+          { key: 'host', label: 'Host', sort: x => x.display_name || x.id, render: x => h('div', null, h('div', { class: 'primary trunc', title: x.display_name || x.id }, x.display_name || x.id), h('div', { class: 'secondary mono trunc', title: x.id }, x.id)) },
           { key: 'net', label: 'Network', sort: x => x.network_id, render: x => badge(x.network_id, 'b-info') },
           { key: 'role', label: 'Role / mode', sort: x => x.role, render: x => h('span', { class: 'chips' }, badge(x.role || '—', 'b-mute'), badge(x.mode || '—', x.mode === 'enforce' ? 'b-high' : x.mode === 'warn' ? 'b-med' : 'b-mute'), x.protected ? badge('protected', 'b-high') : null) },
           { key: 'ips', label: 'Active IPs', render: x => (x.active_ips || []).length ? h('div', null, x.active_ips.slice(0, 3).map(tag), x.active_ips.length > 3 ? h('span', { class: 'muted small' }, `+${x.active_ips.length - 3}`) : null) : h('span', { class: 'muted' }, '—') },
@@ -2554,7 +2659,7 @@
     const row = (label, effVal, defVal, overridden) => h('tr', null, h('td', null, label), h('td', { class: 'mono' }, effVal),
       h('td', { class: 'mono muted' }, defVal), h('td', null, overridden ? badge('db override', 'b-info') : badge('yaml', 'b-mute')));
     const eb = eff.beacon || {}, db = def.beacon || {};
-    const table = h('div', { class: 'table-wrap' }, h('table', null,
+    const table = h('div', { class: 'table-wrap', tabindex: '0', role: 'region', 'aria-label': 'triage settings table' }, h('table', null,
       h('thead', null, h('tr', null, h('th', null, 'Setting'), h('th', null, 'Effective'), h('th', null, 'YAML default'), h('th', null, 'Source'))),
       h('tbody', null,
         row('raw_ip_low_risk_ports', portRules(eff.raw_ip_low_risk_ports), portRules(def.raw_ip_low_risk_ports), ov.raw_ip_low_risk_ports !== undefined),
