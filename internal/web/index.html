@@ -28,7 +28,12 @@
   <!-- Shell -->
   <div id="shell" class="shell" hidden>
     <aside class="sidebar">
-      <div class="brand"><span class="logo"></span><span class="brand-name">Exitward</span><span class="phase" title="Desired policy (enforcement activates in Phase 3)">Phase 2</span></div>
+      <div class="brand">
+        <span class="logo"></span>
+        <span class="brand-name">Exitward</span>
+        <span id="appVersion" class="phase" title="Exitward server version"></span>
+        <button id="sidebarToggle" class="icon-btn sidebar-toggle" type="button" title="Collapse sidebar ([)" aria-label="Collapse sidebar" aria-expanded="true">«</button>
+      </div>
       <nav id="nav">
         <a href="#/overview" data-route="overview" title="Overview"><i class="ico ico-grid"></i><span class="nav-label">Overview</span></a>
         <a href="#/reviews" data-route="reviews" title="Review Inbox"><i class="ico ico-inbox"></i><span class="nav-label">Review Inbox</span><span id="navPending" class="count" hidden></span></a>
@@ -43,7 +48,6 @@
       </nav>
       <div class="sidebar-foot">
         <div id="serverInfo" class="muted small"></div>
-        <button id="sidebarToggle" class="icon-btn sidebar-toggle" type="button" title="Collapse sidebar ([)" aria-label="Collapse sidebar" aria-expanded="true">«</button>
       </div>
     </aside>
 

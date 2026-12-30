@@ -33,9 +33,10 @@ import (
 	"github.com/bearice/exitward/internal/protocol"
 	"github.com/bearice/exitward/internal/proxy"
 	"github.com/bearice/exitward/internal/spool"
+	"github.com/bearice/exitward/internal/version"
 )
 
-const agentVersion = "0.9.0"
+const agentVersion = version.Version
 
 var errPermanentReject = errors.New("permanent server rejection")
 

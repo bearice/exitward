@@ -2878,6 +2878,8 @@
     try {
       const res = await fetch('/api/v1/health');
       const d = await res.json();
+      const ver = $('#appVersion');
+      if (ver) { ver.textContent = d.version ? 'v' + d.version : ''; ver.hidden = !d.version; }
       $('#serverInfo').replaceChildren(h('span', { class: 'status-dot', style: { '--c': d.status === 'ok' ? 'var(--ok)' : 'var(--crit)', display: 'inline-block', width: '7px', height: '7px', marginRight: '8px' } }), `Server ${d.status} · ${d.driver}`);
     } catch {
       $('#serverInfo').textContent = 'Server unreachable';

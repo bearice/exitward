@@ -123,13 +123,14 @@ input:focus, select:focus { border-color: var(--accent); box-shadow: 0 0 0 3px v
   position: sticky; top: 0; height: 100vh; display: flex; flex-direction: column;
   background: var(--panel); border-right: 1px solid var(--border); padding: 16px 12px;
 }
-.brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 16px; padding: 4px 8px 18px; }
+.brand { display: flex; align-items: center; gap: 8px; font-weight: 700; font-size: 16px; padding: 4px 6px 16px; }
+.brand .sidebar-toggle { margin-left: auto; width: 26px; height: 26px; font-size: 14px; }
 .brand-lg { font-size: 22px; padding: 0; }
 .logo {
   width: 26px; height: 26px; border-radius: 7px; flex: none;
   background: var(--accent) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath d='M9 16h11m-4-5 5 5-5 5' stroke='white' stroke-width='3' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") center/100% no-repeat;
 }
-.phase { font-size: 10px; font-weight: 600; color: var(--muted); border: 1px solid var(--border); border-radius: 999px; padding: 1px 7px; margin-left: auto; }
+.phase { font-size: 10px; font-weight: 600; color: var(--muted); border: 1px solid var(--border); border-radius: 999px; padding: 1px 7px; white-space: nowrap; }
 #nav { display: grid; gap: 2px; }
 #nav a {
   display: flex; align-items: center; gap: 10px; padding: 8px 10px; border-radius: 8px;
@@ -150,7 +151,8 @@ input:focus, select:focus { border-color: var(--accent); box-shadow: 0 0 0 3px v
   .shell { transition: grid-template-columns .18s ease; }
   .shell.sidebar-collapsed { grid-template-columns: 56px minmax(0, 1fr); }
   .shell.sidebar-collapsed .sidebar { padding: 16px 8px; overflow: hidden; }
-  .shell.sidebar-collapsed .brand { justify-content: center; padding: 4px 0 18px; }
+  .shell.sidebar-collapsed .brand { justify-content: center; padding: 4px 0 16px; }
+  .shell.sidebar-collapsed .brand .logo,
   .shell.sidebar-collapsed .brand-name,
   .shell.sidebar-collapsed .phase,
   .shell.sidebar-collapsed .nav-label,

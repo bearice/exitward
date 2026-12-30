@@ -16,6 +16,7 @@ import (
 	"github.com/bearice/exitward/internal/policy"
 	"github.com/bearice/exitward/internal/protocol"
 	"github.com/bearice/exitward/internal/store"
+	"github.com/bearice/exitward/internal/version"
 	"github.com/bearice/exitward/internal/web"
 )
 
@@ -76,8 +77,9 @@ func (s *Server) Handler() http.Handler {
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
-		"status": "ok",
-		"driver": s.store.Driver(),
+		"status":  "ok",
+		"driver":  s.store.Driver(),
+		"version": version.Version,
 	})
 }
 
