@@ -209,10 +209,10 @@ func (s *Server) phase2Tools(p *authz.Principal) []map[string]any {
 				"protected":      map[string]any{"type": "boolean"},
 				"agent_autonomy": map[string]any{"type": "string", "enum": []string{"none", "suggest_only", "auto_low_risk"}},
 			}), []string{"network_id", "host_id"}))
-		tools = append(tools, toolDef("merge_host", "Merge an auto-created unknown-* or mac-* host (bindings, baselines, reviews, flows, DNS, signals, host-scoped rules) into another host in the same network, then delete it. Audited; protected source hosts are refused.",
+		tools = append(tools, toolDef("merge_host", "Merge an auto-created unknown-*, mac-* or Kubernetes workload k8s-* host (bindings, baselines, reviews, flows, DNS, signals, host-scoped rules) into another host in the same network, then delete it. Audited; protected source hosts are refused.",
 			withWriteProps(map[string]any{
 				"network_id":     map[string]any{"type": "string"},
-				"source_host_id": map[string]any{"type": "string", "description": "unknown-* or mac-* host to fold away"},
+				"source_host_id": map[string]any{"type": "string", "description": "unknown-*, mac-* or k8s-* host to fold away"},
 				"target_host_id": map[string]any{"type": "string"},
 			}), []string{"network_id", "source_host_id", "target_host_id"}))
 		updateProps := profileProps()
@@ -221,7 +221,7 @@ func (s *Server) phase2Tools(p *authz.Principal) []map[string]any {
 			withWriteProps(updateProps), []string{"network_id", "host_id"}))
 		createProps := createHostProps()
 		createProps["network_id"] = map[string]any{"type": "string"}
-		tools = append(tools, toolDef("create_host", "Create an operator-managed host with optional static ips, MAC ownership (macs) and CIDR-mapped prefixes (cidrs, e.g. a pod network: every address inside is attributed to this host, longest prefix wins). Rejects duplicate ids, reserved unknown-*/mac-* ids, and IPs/MACs/CIDRs owned by (or CIDRs overlapping those of) another host. Creating a protected host requires two-step confirmation.",
+		tools = append(tools, toolDef("create_host", "Create an operator-managed host with optional static ips, MAC ownership (macs) and CIDR-mapped prefixes (cidrs, e.g. a pod network: every address inside is attributed to this host, longest prefix wins). Rejects duplicate ids, reserved unknown-*/mac-* ids, Kubernetes-adapter workload ids (k8s-<slug>-<12 hex>), and IPs/MACs/CIDRs owned by (or CIDRs overlapping those of) another host. Creating a protected host requires two-step confirmation.",
 			withWriteProps(createProps), []string{"network_id", "host_id"}))
 		bindProps := bindingsProps()
 		bindProps["network_id"] = map[string]any{"type": "string"}

@@ -34,6 +34,7 @@ type ServerConfig struct {
 	Enrichment     EnrichmentConfig    `yaml:"enrichment"`
 	Export         ExportConfig        `yaml:"export"`
 	CrowdSecLAPI   CrowdSecLAPIConfig  `yaml:"crowdsec_lapi"`
+	Kubernetes     KubernetesConfig    `yaml:"kubernetes"`
 }
 
 // CrowdSecLAPIConfig enables the read-only CrowdSec LAPI decision poller.
@@ -714,6 +715,7 @@ func (c *ServerConfig) ApplyDefaults() {
 		c.Export.CrowdSec.MaxBytes = 64 << 20
 	}
 	c.CrowdSecLAPI = c.CrowdSecLAPI.WithDefaults()
+	c.Kubernetes = c.Kubernetes.WithDefaults()
 }
 
 // WithDefaults returns a copy with zero values replaced by policy defaults.
@@ -894,6 +896,9 @@ func (c *ServerConfig) Validate() error {
 		if strings.TrimSpace(lapi.APIKey) == "" && strings.TrimSpace(lapi.APIKeyEnv) == "" {
 			return errors.New("crowdsec_lapi requires api_key or api_key_env")
 		}
+	}
+	if err := c.Kubernetes.Validate(knownNets); err != nil {
+		return err
 	}
 	if c.Enrichment.RDAPBaseURL != "" && !strings.HasPrefix(c.Enrichment.RDAPBaseURL, "https://") {
 		return errors.New("enrichment.rdap_base_url must use https://")
@@ -1082,6 +1087,9 @@ func (c *ServerConfig) validateStaticHosts(knownNets map[string]struct{}) error 
 		}
 		if strings.HasPrefix(id, UnknownHostPrefix) || strings.HasPrefix(id, MACHostPrefix) {
 			return fmt.Errorf("static_hosts[%d] id %q uses a reserved prefix (%s / %s)", i, id, UnknownHostPrefix, MACHostPrefix)
+		}
+		if IsK8sWorkloadHostID(id) {
+			return fmt.Errorf("static_hosts[%d] id %q has the reserved Kubernetes workload host id form (k8s-<slug>-<12 hex>)", i, id)
 		}
 		if len(knownNets) > 0 {
 			if _, ok := knownNets[sh.NetworkID]; !ok {

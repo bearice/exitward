@@ -309,3 +309,30 @@ crowdsec_lapi:
   timeout_sec: 30
   max_response_bytes: 67108864 # 64 MiB cap on one stream response
   resync_interval_sec: 3600    # periodic startup=true full reconciliation (any failed poll also forces one)
+
+# Optional read-only Kubernetes / K3s Pod workload identity adapter (disabled
+# by default; docs/ARCHITECTURE.md §5.6). LISTs + WATCHes Pods and binds each
+# Pod IP inside pod_cidrs to a stable k8s-<namespace>-<workload>-<digest> host (role
+# container), overriding the cidr_map fallback above (keep a cidr_map host such
+# as k8s-pods covering pod_cidrs so unwatched / short-lived Pod IPs never create
+# unknown-* hosts). hostNetwork Pods, Succeeded/Failed Pods, excluded
+# namespaces and IPs outside pod_cidrs are never bound; static / operator
+# bindings are never displaced. Nothing is written to the cluster or to policy.
+# RBAC: a read-only ServiceAccount with pods get,list,watch (+ optionally
+# replicasets list for exact ReplicaSet -> Deployment resolution).
+kubernetes:
+  enabled: false
+  network_id: "corp-lan"
+  cluster_name: "default"
+  api_url: "https://192.0.2.13:6443"   # https:// required (http:// only for loopback)
+  token_env: "EXITWARD_K8S_TOKEN"      # exactly one of token_env | token_file | token
+  # token_file: "/var/run/secrets/kubernetes.io/serviceaccount/token"  # re-read per request
+  ca_file: "/etc/exitward/k8s-ca.crt"  # PEM CA of the API server (else system roots)
+  pod_cidrs:                           # hard allowlist: only these Pod IPs are ever bound
+    - "198.51.100.0/24"
+    - "2001:db8:42::/64"
+  namespace_aggregation: []            # e.g. ["ci"]: all Pods -> one k8s-ci-<digest> host ("ci/*")
+  exclude_namespaces: []               # e.g. ["kube-system"]: left to cidr_map
+  resync_interval_sec: 300             # full LIST reconciliation (min 30)
+  timeout_sec: 30                      # LIST request timeout
+  max_response_bytes: 67108864         # 64 MiB cap on a LIST body / one watch event
