@@ -195,6 +195,13 @@ func main() {
 		wg.Add(1)
 		go func() { defer wg.Done(); policySyncer.Run(ctx, logger) }()
 	}
+	var nftClient *agent.NFTClient
+	if cfg.Enforcement.Enabled && policySyncer != nil {
+		nftClient = agent.NewNFTClient(cfg.Enforcement)
+		interval := time.Duration(cfg.PolicySync.SyncIntervalSec) * time.Second
+		wg.Add(1)
+		go func() { defer wg.Done(); nftClient.Run(ctx, policySyncer, interval, logger) }()
+	}
 	if cfg.AlertControl.SyncFromServer {
 		syncer := agent.NewAlertSyncer(httpClient, cfg.ServerURL, token, alertCtl)
 		wg.Add(1)
@@ -336,6 +343,10 @@ func main() {
 						health.PolicyValidUntil = &until
 					}
 				}
+			}
+			if nftClient != nil {
+				health.AdapterStatuses = append(health.AdapterStatuses, nftClient.Adapter())
+				health.InstalledRevision, health.AckedRevision = nftClient.Revisions()
 			}
 			if n := fc.unencodableTotal(); n > 0 {
 				health.AdapterStatuses = append(health.AdapterStatuses, protocol.Adapter{Name: "agent_collector", Status: "degraded",

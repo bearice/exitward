@@ -54,7 +54,11 @@ type AgentHealth struct {
 	PolicyBundleSHA256 string     `json:"policy_bundle_sha256,omitempty"`
 	PolicyValidUntil   *time.Time `json:"policy_valid_until,omitempty"`
 	PolicyStatus       string     `json:"policy_status,omitempty"`
-	ReportedAt         time.Time  `json:"reported_at"`
+	// Phase 3B enforcement: revision the nft helper reports as applied, and the
+	// revision whose two-phase commit the helper last acknowledged.
+	InstalledRevision int64     `json:"installed_revision,omitempty"`
+	AckedRevision     int64     `json:"acked_revision,omitempty"`
+	ReportedAt        time.Time `json:"reported_at"`
 }
 
 type Adapter struct {

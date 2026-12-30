@@ -475,3 +475,122 @@ The correlator evaluates active policy in dry-run mode once per ingest batch:
 explicit denies raise `policy_denied` reviews in every host mode, while warn
 and enforce-whitelist hosts raise `unapproved_egress` for destinations that a
 strict allowlist would block. This evaluation never blocks traffic.
+
+## Phase 3B: `exitward-nft-helper` L3/L4 enforcement and two-phase staging
+
+`cmd/exitward-nft-helper` (package `internal/nfthelper`) is the privileged
+enforcer. Its only dependencies are the Go standard library, `yaml.v3` for its
+config and the shared `internal/protocol` verifier. It owns only
+`table inet exitward`. Every rendered script is one atomic `nft -f -`
+transaction:
+
+```nft
+table inet exitward
+delete table inet exitward
+table inet exitward { ... }
+```
+
+The helper never emits `flush ruleset` and never names any other table. `nft`
+is executed directly (`exec.CommandContext(ctx, nft_path, "-f", "-")`, with
+`-c` for checks), never through a shell, with an empty environment.
+
+**Control socket.** It serves HTTP over a Unix socket with stdlib `net/http`
+and a 16 MiB body cap. Peers are authenticated at `accept()` with
+`SO_PEERCRED`. Every configured `allowed_uid` / `allowed_gid` constraint must
+match; otherwise the connection is closed before any request byte is read.
+Non-Linux builds reject every peer. A `socket_mode` that grants world access
+is refused.
+
+| Endpoint | Behaviour |
+|---|---|
+| `GET /v1/status` | `applied_revision`, `applied_state_version`, `ruleset_sha256`, `bundle_sha256`, `mode` (`bootstrap` / `active` / `dry_run`), `last_error` |
+| `POST /v1/stage` | Body is the raw signed `AgentPolicyEnvelope`. The helper verifies it with its own pinned key. This covers the signature, canonical JSON, the content and mandatory-deny projections, expiry and clock skew. It also checks `network_id` and runs rollback and equivocation checks against its own high-water mark. It then renders the ruleset and runs `nft -c -f -` (skipped in `dry_run`). It returns `stage_id` and `ruleset_sha256`. Nothing is applied. |
+| `POST /v1/commit` | Accepts `{stage_id, ruleset_sha256}`. Both must exactly match the single live stage, which is valid for 60 s. The helper re-verifies the stage, persists the signed envelope to `hwm_path` (0600, atomic, fsynced), then applies the exact staged bytes. |
+
+**Rendering** is deterministic: inputs are sorted and deduplicated, so equal
+`(config, bundle, now)` gives byte-identical output and the same
+`ruleset_sha256`. Every IP and CIDR is parsed with `net/netip`; zones and
+IPv4-mapped forms are rejected. Ports must be in `0..65535`. Protocols must be
+in `{any, tcp, udp, icmp, icmpv6}`. Interfaces must match
+`^[A-Za-z0-9_.:-]{1,15}$`. Host IDs and roles are regex-checked and never
+appear in the script. Any violation rejects the whole bundle.
+
+Hosts in `enforce_whitelist` mode populate `enforced_v4/v6`. `ip_cidr`
+mandatory denies populate `deny_*`. `allow` rules populate `allow_*` and
+`override_allow` rules populate `override_*`. Each tuple kind has three
+precision levels: `src . dst`, `src . dst . l4proto`, and
+`src . dst . l4proto . dport`. All are interval sets. Allow and override sets
+add the `timeout` flag. A temporary grant becomes an element with
+`timeout <ceil(expires_at-now)>s`, so it lapses in the kernel even if both
+daemons die. Already-expired grants are skipped. Denies carry no timeout and
+persist until the next signed bundle. Domain rules are not rendered; the
+transparent proxy enforces them.
+
+The forward chain runs at `hook forward priority filter - 5; policy accept`,
+in this order:
+
+1. Reply-direction and `related` packets are accepted. There is no blanket
+   `established` bypass: original-direction packets of an existing flow are
+   re-evaluated on every packet, so a revoked allow or a new deny cuts flows
+   immediately.
+2. Unknown addresses inside `strict_bootstrap_cidrs` (not bound to any host)
+   may reach only local destinations and gateway DNS.
+3. Enforced hosts: UDP 443 (QUIC) is rejected, TCP/UDP 853 (DoT/DoQ) is
+   rejected, and TCP/UDP 53 to anything other than `gateway_ips` is rejected.
+4. `override_allow` tuples are accepted.
+5. Mandatory denies are dropped.
+6. Enforced hosts: gateway DNS, local east-west traffic not leaving a
+   `wan_interfaces` link, and explicit allows are accepted. Everything else is
+   rejected (TCP reset or ICMPX admin-prohibited).
+
+Observe and warn hosts are untouched. With
+`enforce_mandatory_denies_all_modes: true`, mandatory denies apply to every
+bound host, but the whitelist default-deny still applies only to enforced
+hosts.
+
+**Proxy (optional, off by default).** A `prerouting` (mangle) chain intercepts
+enforced TCP 443 (and TCP 80 with `enable_http80`) with TPROXY to
+`127.0.0.1` / `[::1]:tproxy_port`. It first returns for local, gateway,
+override, deny and explicit-allow destinations, so denied flows reach the
+forward drop and are never intercepted. Marks are always written as
+`meta mark set meta mark & ~mask | value`. Config validation requires
+`mask != 0`, `value != 0` and `(value & ~mask) == 0`. An `input` rule drops
+unmarked direct connections to the proxy port. An `output` chain restricts
+`meta skuid <proxy_uid>` to gateway DNS and rejects destinations in
+`proxy_deny_*`. That set is the union of the mandatory-deny destinations and
+`local_cidrs`. This deliberately over-blocks for role- and host-scoped denies;
+the proxy still re-evaluates each dial precisely. The operator provisions
+policy routing for the mark (`ip rule fwmark value/mask lookup <t>` plus a
+`local` default route in that table). Operators must also keep flows from
+enforced sources out of any `nf_flowtable` `flow add` rule in other tables,
+because flowtable hits bypass the forward hook. For example, guard
+the `flow add` rule with `ip saddr != @<enforced set>`.
+
+**Cold start and expiry.** Before the socket opens, the helper verifies the
+signed envelope in `hwm_path` at its own `issued_at`. If that bundle is still
+valid, the helper re-renders and re-applies it. Otherwise it loads the strict
+bootstrap guard: sources in `strict_bootstrap_cidrs` may reach only
+`local_cidrs` and gateway DNS, and everything else is dropped. If strict CIDRs
+are configured and this load fails, the process exits non-zero. A ticker
+reverts to the bootstrap guard once the applied bundle's `valid_until`
+passes. A corrupt or unverifiable `hwm_path` keeps the bootstrap guard and
+refuses all stages until manual reset (stop the helper, delete `hwm_path`,
+restart). `dry_run` renders, verifies and records digests and the high-water
+mark without invoking `nft`.
+
+**Agent side.** The optional `enforcement` block (`enabled: false`,
+`helper_socket`, `timeout_sec`) requires `policy_sync`. Once per sync interval
+the agent compares the helper's `bundle_sha256` with the exact signed envelope
+it last verified. If they differ, or the helper is in `bootstrap` mode, the
+agent relays the envelope byte-for-byte via stage then commit. It reports
+adapter `nft_helper` (`ok` / `degraded` / `error`), `installed_revision` (the
+helper's applied revision) and `acked_revision` (the last acknowledged
+commit) in `AgentHealth`. A compromised agent cannot roll the helper back: the
+helper's own high-water mark rejects it.
+
+**Residual notes.** The kernel `pipapo` backend accepted overlapping
+multi-field intervals in our validation. On kernels that reject a given
+overlap, `nft -c` fails at stage time and the previous ruleset stays in
+place, which fails safe. The architecture text above originally listed
+`apply` / `reconcile` verbs; Phase 3B implements them as `stage` / `commit` /
+`status`.
