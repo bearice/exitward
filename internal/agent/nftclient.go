@@ -33,7 +33,13 @@ type NFTClient struct {
 	lastError string
 	installed int64
 	acked     int64
+
+	evictor *FlowEvictor
 }
+
+// SetEvictor enables Phase 3D active eviction after every applied
+// generation (nil disables it).
+func (c *NFTClient) SetEvictor(e *FlowEvictor) { c.evictor = e }
 
 func NewNFTClient(cfg config.EnforcementConfig) *NFTClient {
 	socket := cfg.HelperSocket
@@ -165,6 +171,9 @@ func (c *NFTClient) Reconcile(ctx context.Context, src EnvelopeSource) error {
 		}
 	}
 	c.recordApplied(st)
+	if c.evictor != nil && st.BundleSHA256 == env.SHA256 && st.Mode == "active" {
+		c.evictor.Apply(ctx, env)
+	}
 	return nil
 }
 

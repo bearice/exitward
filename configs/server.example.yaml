@@ -289,6 +289,12 @@ export:
     path: "/var/lib/exitward/crowdsec/exitward.jsonl"
     max_bytes: 67108864
     reasons: ["raw_ip", "beacon_suspected", "no_sni", "sni_is_ip"]
+  # The Phase 3D Suricata dataset and DNS RPZ exporters run on the gateway
+  # (exitward-agent `export.suricata_dataset` / `export.dns_rpz`), next to the
+  # Suricata sensor and resolver, from the verified signed policy bundle.
+  # Server-side, Phase 3D correlates flow_summary records of different flow
+  # sources (conntrack, Suricata EVE, proxies) by 5-tuple within +/-30 s: no
+  # configuration and no migration are needed.
 
 # Optional read-only CrowdSec LAPI decision sync. Polls the bouncer decision
 # stream (GET /v1/decisions/stream: startup=true full sync, then incremental

@@ -29,6 +29,7 @@ const (
 // every accepted or denied proxy connection (ARCHITECTURE.md §4.2).
 type ConnectionRecord struct {
 	ProxyConnectionID string
+	AppProto          string // "tls" (TLS-SNI proxy) or "http" (HTTP/1.x origin-form proxy)
 	StartedAt         time.Time
 	EndedAt           time.Time
 	ClientSrc         netip.AddrPort
@@ -46,6 +47,14 @@ type ConnectionRecord struct {
 	BytesOut          int64 // client -> upstream, including the replayed ClientHello
 	BytesIn           int64 // upstream -> client
 	DurationSec       float64
+	// HTTPHosts lists every distinct canonical Host authorized on an
+	// HTTP/1.x keep-alive connection, in order (HTTP proxy only).
+	HTTPHosts []string
+	// Requests counts HTTP/1.x requests read on the connection.
+	Requests int
+	// EvictReason is set when an established connection was closed because
+	// a newer policy generation (or an expired grant) no longer allows it.
+	EvictReason string
 }
 
 // Sink receives connection records. It must not block for long.
@@ -84,8 +93,17 @@ func addrPortOf(a net.Addr) (netip.AddrPort, error) {
 	return netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port()), nil
 }
 
+// Proxy protocols served by a Server.
+const (
+	ProtocolTLS  = "tls"
+	ProtocolHTTP = "http"
+)
+
 // Options configures a Server.
 type Options struct {
+	// Protocol selects the TLS-SNI proxy (default) or the opt-in HTTP/1.x
+	// origin-form proxy. Both share the same pre-dial authorization.
+	Protocol         string
 	PublicKey        ed25519.PublicKey
 	MaxClockSkew     time.Duration
 	DNSMode          string
@@ -122,6 +140,105 @@ type Server struct {
 
 	accepted atomic.Int64
 	denied   atomic.Int64
+	evicted  atomic.Int64
+
+	liveMu  sync.Mutex
+	liveSeq uint64
+	live    map[uint64]*liveConn
+}
+
+// liveConn is an established, authorized proxy connection that policy
+// eviction may close.
+type liveConn struct {
+	src    netip.Addr
+	mu     sync.Mutex
+	names  []string
+	egress netip.AddrPort
+	reason atomic.Pointer[string]
+	kill   context.CancelFunc
+}
+
+func (l *liveConn) set(names []string, egress netip.AddrPort) {
+	l.mu.Lock()
+	l.names, l.egress = append([]string(nil), names...), egress
+	l.mu.Unlock()
+}
+
+func (l *liveConn) evictReason() string {
+	if r := l.reason.Load(); r != nil {
+		return *r
+	}
+	return ""
+}
+
+func (s *Server) track(src netip.Addr, kill context.CancelFunc) (*liveConn, func()) {
+	l := &liveConn{src: src.Unmap(), kill: kill}
+	s.liveMu.Lock()
+	if s.live == nil {
+		s.live = map[uint64]*liveConn{}
+	}
+	s.liveSeq++
+	id := s.liveSeq
+	s.live[id] = l
+	s.liveMu.Unlock()
+	return l, func() {
+		s.liveMu.Lock()
+		delete(s.live, id)
+		s.liveMu.Unlock()
+	}
+}
+
+// LiveConns is the number of established connections currently tracked.
+func (s *Server) LiveConns() int {
+	s.liveMu.Lock()
+	defer s.liveMu.Unlock()
+	return len(s.live)
+}
+
+// Evicted is the cumulative number of connections closed by EvictDisallowed.
+func (s *Server) Evicted() int64 { return s.evicted.Load() }
+
+// EvictDisallowed re-evaluates every established connection against the
+// active generation at now and closes those it no longer allows (a revoked
+// allow, an expired temporary grant, a new deny, or a host that moved into
+// enforce_whitelist). It never blocks on I/O: closing cancels the
+// connection's context. A missing or expired policy is not new information
+// and evicts nothing. It returns the number of connections closed.
+func (s *Server) EvictDisallowed(now time.Time) int {
+	pol := s.active.Load()
+	if pol == nil || !now.Before(pol.ValidUntil) {
+		return 0
+	}
+	s.liveMu.Lock()
+	conns := make([]*liveConn, 0, len(s.live))
+	for _, l := range s.live {
+		conns = append(conns, l)
+	}
+	s.liveMu.Unlock()
+	n := 0
+	for _, l := range conns {
+		l.mu.Lock()
+		names, egress := l.names, l.egress
+		l.mu.Unlock()
+		if len(names) == 0 || !egress.IsValid() {
+			continue // not yet authorized
+		}
+		reason := ""
+		if host, ok := pol.ResolveHost(l.src); !ok {
+			reason = ReasonUnknownSource
+		} else if dec := pol.Evaluate(host, names, egress, s.opts.ExtraProhibited, now); dec.Verdict != VerdictAllow {
+			reason = dec.Reason
+		}
+		if reason == "" {
+			continue
+		}
+		if l.reason.CompareAndSwap(nil, &reason) {
+			n++
+			s.evicted.Add(1)
+			l.kill()
+		}
+	}
+	return n
 }
 
 // NewServer validates options and returns an idle server.
@@ -166,6 +283,13 @@ func NewServer(opts Options) (*Server, error) {
 	}
 	if opts.Now == nil {
 		opts.Now = func() time.Time { return time.Now().UTC() }
+	}
+	switch opts.Protocol {
+	case "":
+		opts.Protocol = ProtocolTLS
+	case ProtocolTLS, ProtocolHTTP:
+	default:
+		return nil, fmt.Errorf("proxy: unknown protocol %q", opts.Protocol)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Server{opts: opts, sem: make(chan struct{}, opts.MaxConns), ctx: ctx, cancel: cancel}, nil
@@ -317,6 +441,10 @@ func (s *Server) serve(ln net.Listener) error {
 		go func() {
 			defer s.wg.Done()
 			defer func() { <-s.sem }()
+			if s.opts.Protocol == ProtocolHTTP {
+				s.handleHTTP(c)
+				return
+			}
 			s.handle(c)
 		}()
 	}
@@ -326,14 +454,18 @@ func (s *Server) serve(ln net.Listener) error {
 func (s *Server) Healthy() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	name := "tls proxy"
+	if s.opts.Protocol == ProtocolHTTP {
+		name = "http proxy"
+	}
 	if s.closed {
-		return errors.New("tls proxy stopped")
+		return errors.New(name + " stopped")
 	}
 	if s.serving == 0 {
 		if s.lastErr != "" {
-			return errors.New("tls proxy not serving: " + s.lastErr)
+			return errors.New(name + " not serving: " + s.lastErr)
 		}
-		return errors.New("tls proxy not serving")
+		return errors.New(name + " not serving")
 	}
 	return nil
 }
@@ -385,7 +517,7 @@ func (s *Server) emit(rec *ConnectionRecord) {
 }
 
 func (s *Server) baseRecord(c net.Conn) *ConnectionRecord {
-	rec := &ConnectionRecord{ProxyConnectionID: newConnID(), StartedAt: s.opts.Now(), DialOutcome: DialNotAttempted}
+	rec := &ConnectionRecord{ProxyConnectionID: newConnID(), AppProto: s.opts.Protocol, StartedAt: s.opts.Now(), DialOutcome: DialNotAttempted}
 	if src, err := addrPortOf(c.RemoteAddr()); err == nil {
 		rec.ClientSrc = src
 	}
@@ -426,86 +558,14 @@ func (s *Server) handle(c net.Conn) {
 	}
 	rec.ValidatedSNI, rec.ECH = ch.SNI, ch.ECH
 
-	pol := s.active.Load()
-	if pol == nil {
-		denyWith(ReasonPolicyUnavailable, "")
-		return
-	}
-	rec.PolicyRevision, rec.BundleSHA256 = pol.Revision, pol.BundleSHA256
-	now := s.opts.Now()
-	if !now.Before(pol.ValidUntil) {
-		denyWith(ReasonPolicyExpired, "")
-		return
-	}
-	host, ok := pol.ResolveHost(rec.ClientSrc.Addr())
-	if !ok {
-		denyWith(ReasonUnknownSource, "")
-		return
-	}
-	rec.HostID = host.ID
-	if ch.ECH && s.opts.ECHPolicy == ECHReject {
-		denyWith(ReasonECHRejected, "")
-		return
-	}
-	// Step 1 (domain half) before any DNS traffic for a denied name.
-	if d, hit := pol.CheckDomainDenies(host, []string{ch.SNI}, int(dst.Port()), now); hit {
-		denyWith(d.Reason, d.MatchedRuleID)
-		return
-	}
-
-	if !pol.MayAllow(host, ch.SNI, int(dst.Port()), now) {
-		denyWith(ReasonDefaultDeny, "")
-		return
-	}
-
 	ctx, cancel := context.WithCancel(s.ctx)
 	defer cancel()
-	var pinned netip.Addr
-	var res *Resolution
-	switch s.opts.DNSMode {
-	case DNSModeRedialValidated:
-		pinned, res, err = SelectRedialTarget(ctx, s.opts.Resolver, ch.SNI, dst.Addr())
-		if err != nil {
-			denyWith(ReasonDNSValidationFailed, "")
-			return
-		}
-	default:
-		res, err = ValidateOriginalDst(ctx, s.opts.Resolver, ch.SNI, dst.Addr())
-		if errors.Is(err, ErrDNSDstMismatch) {
-			denyWith(ReasonDstNotInDNS, "")
-			return
-		}
-		if err != nil {
-			denyWith(ReasonDNSValidationFailed, "")
-			return
-		}
-		pinned = dst.Addr()
-	}
-	egress := netip.AddrPortFrom(pinned, dst.Port())
-	names := append([]string{ch.SNI}, res.Chain...)
-
-	// Re-check the active generation immediately before dialing: a swap
-	// during DNS validation must not let a stale snapshot authorize a dial.
-	if cur := s.active.Load(); cur != pol {
-		pol = cur
-		if pol == nil || !s.opts.Now().Before(pol.ValidUntil) {
-			denyWith(ReasonPolicyExpired, "")
-			return
-		}
-		rec.PolicyRevision, rec.BundleSHA256 = pol.Revision, pol.BundleSHA256
-		if host, ok = pol.ResolveHost(rec.ClientSrc.Addr()); !ok {
-			denyWith(ReasonUnknownSource, "")
-			return
-		}
-		rec.HostID = host.ID
-	}
-	dec := pol.Evaluate(host, names, egress, s.opts.ExtraProhibited, s.opts.Now())
-	rec.MatchedRuleID = dec.MatchedRuleID
-	if dec.Verdict != VerdictAllow {
-		denyWith(dec.Reason, dec.MatchedRuleID)
+	auth, reason, ruleID := s.authorize(ctx, rec, ch.SNI, dst, ch.ECH)
+	if reason != "" {
+		denyWith(reason, ruleID)
 		return
 	}
-
+	egress := auth.egress
 	rec.ProxyEgressDst = egress
 	dctx, dcancel := context.WithTimeout(ctx, s.opts.DialTimeout)
 	up, err := s.opts.Dial(dctx, "tcp", egress.String())
@@ -524,9 +584,98 @@ func (s *Server) handle(c net.Conn) {
 	}
 	rec.DialOutcome = DialOK
 	rec.Verdict = VerdictAllow
+	lc, untrack := s.track(rec.ClientSrc.Addr(), cancel)
+	lc.set(auth.names, egress)
 	out, in := s.splice(ctx, c, up, ch.Raw)
+	untrack()
 	rec.BytesOut, rec.BytesIn = out, in
+	rec.EvictReason = lc.evictReason()
 	s.emit(rec)
+}
+
+// authResult is the outcome of a successful pre-dial authorization.
+type authResult struct {
+	pol    *Policy
+	names  []string // validated name followed by every CNAME walked
+	egress netip.AddrPort
+	dec    Decision
+}
+
+// authorize runs the pre-dial pipeline shared by the TLS-SNI and HTTP/1.x
+// proxies for one validated hostname towards the original destination dst:
+// active, unexpired generation; exactly one source host; (TLS only) ECH
+// policy; domain mandatory denies before any DNS; whitelist pre-check;
+// DNS validation (validate_original_dst or redial_validated); generation
+// re-check; then the full precedence of Policy.Evaluate on the pinned IP.
+// It fills rec's policy/host linkage and returns a non-empty deny reason
+// (and matched rule) when the connection must not be dialled.
+func (s *Server) authorize(ctx context.Context, rec *ConnectionRecord, name string, dst netip.AddrPort, ech bool) (authResult, string, string) {
+	pol := s.active.Load()
+	if pol == nil {
+		return authResult{}, ReasonPolicyUnavailable, ""
+	}
+	rec.PolicyRevision, rec.BundleSHA256 = pol.Revision, pol.BundleSHA256
+	now := s.opts.Now()
+	if !now.Before(pol.ValidUntil) {
+		return authResult{}, ReasonPolicyExpired, ""
+	}
+	host, ok := pol.ResolveHost(rec.ClientSrc.Addr())
+	if !ok {
+		return authResult{}, ReasonUnknownSource, ""
+	}
+	rec.HostID = host.ID
+	if ech && s.opts.ECHPolicy == ECHReject {
+		return authResult{}, ReasonECHRejected, ""
+	}
+	// Step 1 (domain half) before any DNS traffic for a denied name.
+	if d, hit := pol.CheckDomainDenies(host, []string{name}, int(dst.Port()), now); hit {
+		return authResult{}, d.Reason, d.MatchedRuleID
+	}
+	if !pol.MayAllow(host, name, int(dst.Port()), now) {
+		return authResult{}, ReasonDefaultDeny, ""
+	}
+
+	var pinned netip.Addr
+	var res *Resolution
+	var err error
+	switch s.opts.DNSMode {
+	case DNSModeRedialValidated:
+		pinned, res, err = SelectRedialTarget(ctx, s.opts.Resolver, name, dst.Addr())
+		if err != nil {
+			return authResult{}, ReasonDNSValidationFailed, ""
+		}
+	default:
+		res, err = ValidateOriginalDst(ctx, s.opts.Resolver, name, dst.Addr())
+		if errors.Is(err, ErrDNSDstMismatch) {
+			return authResult{}, ReasonDstNotInDNS, ""
+		}
+		if err != nil {
+			return authResult{}, ReasonDNSValidationFailed, ""
+		}
+		pinned = dst.Addr()
+	}
+	egress := netip.AddrPortFrom(pinned, dst.Port())
+	names := append([]string{name}, res.Chain...)
+
+	// Re-check the active generation immediately before dialing: a swap
+	// during DNS validation must not let a stale snapshot authorize a dial.
+	if cur := s.active.Load(); cur != pol {
+		pol = cur
+		if pol == nil || !s.opts.Now().Before(pol.ValidUntil) {
+			return authResult{}, ReasonPolicyExpired, ""
+		}
+		rec.PolicyRevision, rec.BundleSHA256 = pol.Revision, pol.BundleSHA256
+		if host, ok = pol.ResolveHost(rec.ClientSrc.Addr()); !ok {
+			return authResult{}, ReasonUnknownSource, ""
+		}
+		rec.HostID = host.ID
+	}
+	dec := pol.Evaluate(host, names, egress, s.opts.ExtraProhibited, s.opts.Now())
+	rec.MatchedRuleID = dec.MatchedRuleID
+	if dec.Verdict != VerdictAllow {
+		return authResult{}, dec.Reason, dec.MatchedRuleID
+	}
+	return authResult{pol: pol, names: names, egress: egress, dec: dec}, "", ""
 }
 
 // abortConn closes c with an immediate RST where possible.

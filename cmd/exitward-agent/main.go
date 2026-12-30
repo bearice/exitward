@@ -28,6 +28,8 @@ import (
 	"github.com/bearice/exitward/internal/adapters/suricata"
 	"github.com/bearice/exitward/internal/agent"
 	"github.com/bearice/exitward/internal/config"
+	dnsrpz "github.com/bearice/exitward/internal/export/dns_rpz"
+	suricatadataset "github.com/bearice/exitward/internal/export/suricata_dataset"
 	"github.com/bearice/exitward/internal/protocol"
 	"github.com/bearice/exitward/internal/proxy"
 	"github.com/bearice/exitward/internal/spool"
@@ -154,9 +156,20 @@ func main() {
 		}
 	}
 
+	// Phase 3D: active egress tuples for policy-change eviction, fed by the
+	// conntrack watcher (enforcement.evict_on_policy_change + conntrack).
+	var flowTable *agent.FlowTable
+	if cfg.Enforcement.EvictOnPolicyChange && cfg.Conntrack.Enabled {
+		flowTable = agent.NewFlowTable(cfg.Enforcement.EvictMaxTrackedFlows)
+	}
 	var conntrackWatcher *conntrack.Watcher
 	if cfg.Conntrack.Enabled {
+		var observer func(conntrack.Flow)
+		if flowTable != nil {
+			observer = flowTable.Observe
+		}
 		conntrackWatcher, err = conntrack.NewWatcher(conntrack.Config{
+			Observer:           observer,
 			LocalCIDRs:         cfg.LocalCIDRs,
 			EmitNew:            cfg.Conntrack.EmitNew,
 			ReceiveBufferBytes: cfg.Conntrack.ReceiveBufferBytes,
@@ -205,9 +218,10 @@ func main() {
 	// the helper stays on its previous ruleset or strict bootstrap guard.
 	var proxyTelemetry *agent.TLSProxyTelemetry
 	var genCoordinator *agent.GenerationCoordinator
+	var tlsProxy *agent.TLSProxy
 	if cfg.Proxy.Enabled && policySyncer != nil {
 		proxyTelemetry = agent.NewTLSProxyTelemetry(cfg.SensorInstanceID, "tls-proxy-"+uuid.NewString(), cfg.Proxy.MaxQueuedEvents)
-		tlsProxy, err := agent.NewTLSProxy(cfg.Proxy, cfg.PolicySync, cfg.LocalCIDRs, proxyTelemetry)
+		tlsProxy, err = agent.NewTLSProxy(cfg.Proxy, cfg.PolicySync, cfg.LocalCIDRs, proxyTelemetry)
 		if err != nil {
 			logger.Error("init tls proxy failed", "err", err)
 			os.Exit(1)
@@ -215,9 +229,78 @@ func main() {
 		if err := tlsProxy.Start(ctx, &wg, proxy.ListenTransparent, logger); err != nil {
 			logger.Error("start tls proxy failed; enforcement generations stay fail-closed", "err", err)
 		} else {
-			logger.Info("tls proxy started", "listen", cfg.Proxy.ListenAddrs(), "dns_validation_mode", cfg.Proxy.DNSValidationMode, "ech_policy", cfg.Proxy.ECHPolicy)
+			logger.Info("tls proxy started", "listen", cfg.Proxy.ListenAddrs(), "dns_validation_mode", cfg.Proxy.DNSValidationMode, "ech_policy", cfg.Proxy.ECHPolicy,
+				"http_listen", cfg.Proxy.HTTPListenAddrs())
 		}
 		genCoordinator = agent.NewGenerationCoordinator(nftClient, tlsProxy)
+	}
+	// Phase 3D: evict established flows a newly applied generation (or an
+	// expired grant) no longer allows. Runs only after the helper applied
+	// the generation, bounded and off the reconcile path.
+	var evictor *agent.FlowEvictor
+	if cfg.Enforcement.EvictOnPolicyChange && nftClient != nil {
+		pub, err := cfg.PolicySync.ParsePublicKey()
+		if err != nil {
+			logger.Error("init flow evictor failed", "err", err)
+			os.Exit(1)
+		}
+		eo := agent.EvictorOptions{PublicKey: pub, MaxClockSkew: time.Duration(cfg.PolicySync.MaxClockSkewSec) * time.Second,
+			MaxPerRun: cfg.Enforcement.EvictMaxPerRun, Logger: logger}
+		if flowTable != nil {
+			eo.Deleter, eo.Table = conntrack.NewDeleter(), flowTable
+		}
+		if tlsProxy != nil {
+			eo.Conns = []agent.ConnEvicter{tlsProxy}
+			eo.ProxiedPorts = agent.ProxiedPortsFor(true, cfg.Proxy.HTTPEnabled)
+		}
+		if evictor, err = agent.NewFlowEvictor(eo); err != nil {
+			logger.Error("init flow evictor failed", "err", err)
+			os.Exit(1)
+		}
+		if genCoordinator != nil {
+			genCoordinator.SetEvictor(evictor)
+		} else {
+			nftClient.SetEvictor(evictor)
+		}
+		logger.Info("policy-change flow eviction enabled", "conntrack", flowTable != nil, "proxy", tlsProxy != nil, "max_per_run", cfg.Enforcement.EvictMaxPerRun)
+	}
+	// Phase 3D optional exporters of unconditional global denies.
+	var datasetExporter *suricatadataset.Exporter
+	var rpzExporter *dnsrpz.Exporter
+	if policySyncer != nil && (cfg.Export.SuricataDataset.Enabled || cfg.Export.DNSRPZ.Enabled) {
+		pub, err := cfg.PolicySync.ParsePublicKey()
+		if err != nil {
+			logger.Error("init exporters failed", "err", err)
+			os.Exit(1)
+		}
+		skew := time.Duration(cfg.PolicySync.MaxClockSkewSec) * time.Second
+		if c := cfg.Export.SuricataDataset; c.Enabled {
+			o := suricatadataset.Options{Dir: c.Dir, PublicKey: pub, MaxClockSkew: skew, Logger: logger}
+			if c.ReloadSocket != "" {
+				o.Reloader = suricatadataset.SocketReloader{Path: c.ReloadSocket, Timeout: time.Duration(c.ReloadTimeoutSec) * time.Second}
+			}
+			if datasetExporter, err = suricatadataset.New(o); err != nil {
+				logger.Error("init suricata dataset exporter failed", "err", err)
+				os.Exit(1)
+			}
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				datasetExporter.Run(ctx, policySyncer, time.Duration(c.IntervalSec)*time.Second)
+			}()
+		}
+		if c := cfg.Export.DNSRPZ; c.Enabled {
+			if rpzExporter, err = dnsrpz.New(dnsrpz.Options{Path: c.Path, StatePath: c.StatePath, Zone: c.Zone, TTL: c.TTL,
+				PublicKey: pub, MaxClockSkew: skew, Logger: logger}); err != nil {
+				logger.Error("init dns rpz exporter failed", "err", err)
+				os.Exit(1)
+			}
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				rpzExporter.Run(ctx, policySyncer, time.Duration(c.IntervalSec)*time.Second)
+			}()
+		}
 	}
 	if policySyncer != nil && (genCoordinator != nil || nftClient != nil) {
 		interval := time.Duration(cfg.PolicySync.SyncIntervalSec) * time.Second
@@ -382,6 +465,15 @@ func main() {
 			}
 			if genCoordinator != nil {
 				health.AdapterStatuses = append(health.AdapterStatuses, genCoordinator.ProxyAdapter())
+			}
+			if evictor != nil {
+				health.AdapterStatuses = append(health.AdapterStatuses, evictor.Adapter())
+			}
+			if datasetExporter != nil {
+				health.AdapterStatuses = append(health.AdapterStatuses, datasetExporter.Adapter())
+			}
+			if rpzExporter != nil {
+				health.AdapterStatuses = append(health.AdapterStatuses, rpzExporter.Adapter())
 			}
 			if n := fc.unencodableTotal(); n > 0 {
 				health.AdapterStatuses = append(health.AdapterStatuses, protocol.Adapter{Name: "agent_collector", Status: "degraded",

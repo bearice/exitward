@@ -119,6 +119,8 @@ type Engine struct {
 	exporter AnomalyExporter
 
 	mu             sync.Mutex
+	coalesced      map[flowIdentity]struct{}
+	coalescedOrder []flowIdentity
 	pendingRaw     []*pendingRawFlow
 	pendingDropped int64 // buffered flows dropped after repeated reconcile failures
 }
@@ -740,6 +742,20 @@ func (e *Engine) processEvent(ctx context.Context, agent *authz.AgentPrincipal, 
 		if flowID == "" {
 			flowID = ev.EventID
 		}
+		// Phase 3D: 5-tuple / time correlation with other flow sources.
+		flowEnd := ev.Flow.EndedAt
+		if flowEnd.IsZero() {
+			flowEnd = flowStart
+		}
+		peer, err := e.correlatePeers(ctx, flowIdentity{network: agent.NetworkID, agent: agent.AgentID, sensor: ev.SensorInstanceID, run: ev.SensorRunID, flow: flowID},
+			srcAddr.String(), ev.Flow.SrcPort, dstAddr.String(), ev.Flow.DstPort, fl.L4Proto, flowStart, flowEnd)
+		if err != nil {
+			return err
+		}
+		appProto := ev.Flow.AppProto
+		if (appProto == "" || appProto == "failed") && peer.l7Proto != "" {
+			appProto = peer.l7Proto
+		}
 		flowRes, err := e.store.UpsertFlowSummary(ctx, store.FlowSummaryRecord{
 			AgentID:          agent.AgentID,
 			SensorInstanceID: ev.SensorInstanceID,
@@ -753,8 +769,10 @@ func (e *Engine) processEvent(ctx context.Context, agent *authz.AgentPrincipal, 
 			DstIP:            dstAddr.String(),
 			L4Proto:          fl.L4Proto,
 			DstPort:          ev.Flow.DstPort,
+			SNI:              peer.l7SNI,
+			HTTPHost:         peer.l7Host,
 			MatchedDomain:    matchedDomain,
-			AppProto:         ev.Flow.AppProto,
+			AppProto:         appProto,
 			BytesOut:         ev.Flow.BytesOut,
 			BytesIn:          ev.Flow.BytesIn,
 			DurationSec:      ev.Flow.DurationSec,
@@ -766,6 +784,14 @@ func (e *Engine) processEvent(ctx context.Context, agent *authz.AgentPrincipal, 
 			return err
 		}
 
+		if peer.coalesced {
+			// Another sensor already credited this connection: stored for
+			// evidence and timelines, never counted twice.
+			return nil
+		}
+		if flowRes.ExistingDomain == "" && peer.l7Domain != "" {
+			flowRes.ExistingDomain = peer.l7Domain
+		}
 		tiDomain := matchedDomain
 		if flowRes.ExistingDomain != "" {
 			if norm, err := domain.Normalize(flowRes.ExistingDomain); err == nil {
@@ -1179,6 +1205,33 @@ func (e *Engine) reconcileOne(txCtx context.Context, p pendingRawFlow) error {
 	dnsRecs, err := e.store.LookupRecentDNS(txCtx, p.networkID, p.host.ID, dstAddr.String(), p.flowStartAt, 2*time.Hour)
 	if err != nil {
 		return err
+	}
+	// A late L7 sighting of the same 5-tuple from another sensor (e.g. the
+	// Suricata TLS record of a conntrack flow) outranks DNS and raw_ip.
+	flowEnd := p.flow.EndedAt
+	if flowEnd.IsZero() {
+		flowEnd = p.flowStartAt
+	}
+	srcIP := p.flow.SrcIP
+	if a, ok := domain.CanonicalIP(srcIP); ok {
+		srcIP = a.String()
+	}
+	peer, err := e.correlatePeers(txCtx, flowIdentity{network: p.networkID, agent: p.agentID, sensor: p.sensorInstanceID, run: p.sensorRunID, flow: p.sensorFlowID},
+		srcIP, p.flow.SrcPort, dstAddr.String(), p.flow.DstPort, p.flow.L4Proto, p.flowStartAt, flowEnd)
+	if err != nil {
+		return err
+	}
+	if peer.l7Domain != "" {
+		if err := e.checkThreatIntel(txCtx, p.host, dstAddr, peer.l7Domain, p.flow.L4Proto, p.flow.DstPort, "l7,flow", p.flowStartAt); err != nil {
+			return err
+		}
+		if err := e.store.UpdateFlowMatchedDomain(txCtx, p.networkID, p.agentID, p.sensorInstanceID, p.sensorRunID, p.sensorFlowID, peer.l7Domain); err != nil {
+			return err
+		}
+		if err := e.recordObservation(txCtx, p.host, "domain", peer.l7Domain, p.flow.L4Proto, p.flow.DstPort, "l7,flow", p.deltaBytesOut, p.deltaBytesIn, p.flow.DurationSec, p.flowStartAt, false, false, nil); err != nil {
+			return err
+		}
+		return e.scoreBeacon(txCtx, p.host, "domain", peer.l7Domain, p.flow.L4Proto, p.flow.DstPort, p.flowStartAt, p.flow.DurationSec, p.inserted, p.prevDurSec)
 	}
 	if len(dnsRecs) == 0 {
 		return e.finalizeRawIPFlow(txCtx, p.host, p.flow, p.deltaBytesOut, p.deltaBytesIn, p.flowStartAt, p.inserted, p.prevDurSec)

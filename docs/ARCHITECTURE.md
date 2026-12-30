@@ -150,7 +150,7 @@ Because Linux `TPROXY` delivers intercepted client packets locally to **`INPUT`*
   - Uses a dedicated DNS client (NOT Go's `net.LookupNetIP` which drops TTL/CNAME metadata) talking over an authenticated or trusted local resolver view with a **no-stale contract** (bounded CNAME walk, TCP retry on truncation, per-link remaining TTL, explicit zero-TTL handling).
   - Never falls back to dialing an unvalidated original destination IP.
   - Both modes check the selected literal IP against prohibited ranges, local public/service addresses, internal routes, and mandatory deny lists immediately before dialing (disabling ambient `HTTP_PROXY` and cross-policy connection reuse).
-  - *Honest boundary:* Plaintext HTTP proxying remains **disabled by default** until per-request HTTP/1.x origin-form framing, keep-alive re-authorization, and fuzzing tests pass.
+  - *Honest boundary:* Plaintext HTTP proxying remains **disabled by default** (`proxy.http_enabled: false`). Phase 3D implements the per-request HTTP/1.x origin-form framing, keep-alive re-authorization and fuzzing (`FuzzParseHTTP1Request`) gates; see "Phase 3D" below.
 
 ### 4.3 Rule Precedence (No Temporary-Grant Bypass of Denies!)
 - **Canonical Normalization:** Lowercase, IDNA/Punycode ASCII, strip trailing dot, strict label-boundary suffix matching. Versioned PSL is used *only* for analytics grouping (`etld_plus_one`), never automatic grant expansion across shared multi-tenant suffixes (`github.io`, `pages.dev`).
@@ -211,8 +211,8 @@ Exitward is built to coexist cleanly with existing Linux gateway tools via narro
 - **Flow summaries:** only egress flows are emitted — the pre-NAT source (original tuple source) inside `local_cidrs` and the post-NAT destination (reply tuple source) public and outside `local_cidrs`. Each `flow_summary` carries `sensor_flow_id = ct-<CTA_ID>-<start ns>` (kernel start timestamp, else the NEW observation time from a bounded cache) under a per-process `sensor_run_id`, `state` `closed` on DESTROY (default) or `active` on NEW (`conntrack.emit_new: true`), exact `bytes_out`/`bytes_in`, and optional `packets_out`/`packets_in`, `tcp_state` (Linux `TCP_CONNTRACK_*` name, e.g. `SYN_SENT` vs `ESTABLISHED`) and `nat_translated` (reply tuple ≠ inverse of original, or `IPS_SRC_NAT`/`IPS_DST_NAT`). These fields are `omitempty`, so existing flow encodings and `payload_sha256` are unchanged. **Upgrade order:** upgrade servers before enabling conntrack on agents; an older server re-encodes events without the new fields, fails the payload hash, and quarantines the batch.
 - **Operational safety:** `conntrack.enabled` defaults to `false`; `receive_buffer_bytes` (default 4 MiB) and `max_queued_events` (default 4096) bound memory. A full queue drops the newest event (counted) so socket draining never stalls; kernel `ENOBUFS` overruns are counted and reading continues. Health reports adapter `conntrack_netlink` (`ok` / `degraded` once any drop occurred, with cumulative `drops` / `error` on socket failure). Events share the collector's per-batch count + byte budget with the EVE follower, dnstap and host-binding sources through a fair scheduler: each batch grants rotating per-source reservations to sources with pending work, reclaims unused capacity in a second pass, charges every event its real encoded size, defers (never drops) events that do not fit the remaining byte budget, and isolates/counts unencodable events (`agent_collector` health) instead of wedging the spool.
 - **Privileges & kernel settings:** joining ctnetlink multicast groups requires `CAP_NET_ADMIN` (e.g. `AmbientCapabilities=CAP_NET_ADMIN` on a dedicated agent unit); counters need `net.netfilter.nf_conntrack_acct=1` and accurate durations need `net.netfilter.nf_conntrack_timestamp=1`.
-- **Phase 3 hook:** `BuildDeleteMessage(tuple, seq)` encodes `IPCTNL_MSG_CT_DELETE` (`NLM_F_REQUEST|NLM_F_ACK`, nested `CTA_TUPLE_ORIG`) and `ParseDeleteAck` decodes the kernel ACK (`ENOENT` → `ErrNotFound`); the `Deleter` interface (`DeleteFlow(ctx, tuple)`, Linux `NetlinkDeleter`) lets enforcement evict established TCP/UDP flows on grant expiry or deny activation using the same tested serializer. It is not wired into the agent yet.
-- **Coexistence with Suricata:** conntrack and EVE `flow` records are independent `flow_summary` sources (distinct `sensor_run_id` / `sensor_flow_id`), so enabling both records a connection twice; server-side 5-tuple/time merging is a follow-up. Typical deployments keep Suricata for L7 (SNI/HTTP/DNS/IDS) and pick one flow source.
+- **Phase 3 hook:** `BuildDeleteMessage(tuple, seq)` encodes `IPCTNL_MSG_CT_DELETE` (`NLM_F_REQUEST|NLM_F_ACK`, nested `CTA_TUPLE_ORIG`) and `ParseDeleteAck` decodes the kernel ACK (`ENOENT` → `ErrNotFound`); the `Deleter` interface (`DeleteFlow(ctx, tuple)`, Linux `NetlinkDeleter`) lets enforcement evict established TCP/UDP flows on grant expiry or deny activation using the same tested serializer. Phase 3D wires it into the agent behind `enforcement.evict_on_policy_change` (see "Phase 3D" below); `conntrack.Config.Observer` feeds the active egress tuple table.
+- **Coexistence with Suricata:** conntrack and EVE `flow` records are independent `flow_summary` sources (distinct `sensor_run_id` / `sensor_flow_id`). Phase 3D correlates them server-side by 5-tuple and time: a conntrack flow inherits the SNI / HTTP Host of the same connection and the second source is coalesced instead of being counted twice (see "Phase 3D" below).
 
 ### 5.6 Kubernetes / K3s Pod Workload Identity (`adapters/k8s`, server-side, optional)
 - **Purpose:** when the gateway sees un-NATted Pod source IPs (IPv4 and IPv6 dual-stack), attribute each to the Pod's **stable logical workload** instead of one coarse `cidr_map` host. `exitward-server` runs a read-only, dependency-free (`net/http`, `crypto/tls`, `crypto/x509`, `encoding/json`, `net/netip`) LIST + WATCH client; `kubernetes.enabled` defaults to `false`. It never writes to the Kubernetes API and never writes egress policy, `state_version` or signed revisions.
@@ -732,8 +732,199 @@ envelope. `AgentHealth` reports adapter `tls_proxy` (`ok` / `degraded` /
   the agent's UID. Agent traffic to destinations in `local_cidrs`, including
   a LAN-hosted Exitward server, is rejected by that chain. `dns_resolvers`
   should be the helper's `gateway_ips`.
-- Keep the helper's `enable_http80: false`. The HTTP/1.x origin-form proxy is
-  not implemented, so intercepted port-80 traffic is denied as `not_tls`.
+- Keep the helper's `enable_http80: false` unless the Phase 3D HTTP/1.x proxy
+  is enabled (`proxy.http_enabled` plus the helper's `http_tproxy_port`).
+  Without a dedicated port, intercepted port-80 traffic reaches the TLS
+  listener and is denied as `not_tls`.
 - TI and CrowdSec outbound deny sets are not part of the signed bundle. The
   proxy enforces the bundle's mandatory denies and the prohibited ranges
   only.
+
+## Phase 3D: active enforcement extensions
+
+Phase 3D adds four opt-in features. Every one is disabled by default, adds no
+DB migration and no wire field (older servers keep accepting batches), and
+uses only the standard library plus existing module dependencies. No library
+code starts subprocesses.
+
+### HTTP/1.x origin-form proxy (`internal/proxy/http1.go`)
+
+`proxy.http_enabled: true` starts a second `proxy.Server` with
+`Protocol: http` on `http_listen_v4` / `http_listen_v6` (default
+`127.0.0.1:15080` / `[::1]:15080`). The helper delivers intercepted TCP/80
+there when `proxy.enable_http80: true` and `proxy.http_tproxy_port` names
+that port; the helper also renders a direct-access guard for the port. Both
+servers verify and activate every generation; the coordinator commits the
+helper only when both enforce the same digest.
+
+Every request head is read with bounded sizes (8 KiB request line, 8 KiB per
+field, 100 fields, 32 KiB total, `handshake_timeout_sec` for the first
+request and `idle_timeout_sec` between requests) and strictly parsed. The
+parser accepts CRLF only and rejects the following:
+
+- `CONNECT`, `Upgrade`, `Connection: upgrade` and `HTTP2-Settings` (WebSocket
+  and h2c), and the HTTP/2 prior-knowledge preface `PRI * HTTP/2.0`;
+- absolute-form, authority-form, asterisk-form and `//` targets, and
+  fragments;
+- a missing, empty, duplicate, comma-joined or conflicting `Host`; an IP
+  literal `Host` (IPv4, bracketed IPv6, dotted numeric); userinfo; and
+  non-LDH names;
+- a `Host` port that is not the original destination port (`:80` is
+  stripped as the default);
+- `Transfer-Encoding` with `Content-Length`, more than one `Transfer-Encoding`
+  or any coding other than `chunked`, `Transfer-Encoding` on HTTP/1.0,
+  differing or signed `Content-Length` values, and `Connection` options that
+  name framing fields;
+- obsolete line folding, whitespace before `:`, bare CR/LF, NUL and other
+  control characters.
+
+The request is re-serialized canonically: request line, canonical `Host`,
+end-to-end fields in order, regenerated framing (`Content-Length` or a
+re-encoded chunked body with trailers dropped) and `Connection: close` where
+needed. Hop-by-hop fields, `Connection`-listed fields, `Proxy-*` fields and
+`Expect` are dropped. The proxy answers `Expect: 100-continue` itself.
+Responses are read with Go's `net/http` response framing and re-written one
+exchange at a time. A `101` from upstream aborts the connection.
+
+**Keep-alive re-authorization.** Every request on a persistent connection
+runs the full pre-dial pipeline that the TLS proxy uses (`Server.authorize`):
+
+1. active, unexpired generation;
+2. exactly one source host;
+3. domain mandatory denies before DNS;
+4. whitelist pre-check;
+5. DNS validation (`validate_original_dst` or `redial_validated`);
+6. generation re-check;
+7. `Policy.Evaluate` on the pinned IP, including the prohibited ranges.
+
+A revoked allow, an expired temporary grant or a switch to an unauthorized
+`Host` gets `403 Forbidden`, and the connection is closed. The upstream
+connection is reused only while the pinned egress is unchanged.
+
+**Telemetry.** One `ConnectionRecord` is emitted per connection, with
+`app_proto: http`, `http_hosts` and `requests`. It maps onto the existing
+kinds under `capture_point: http-proxy` and sensor suffix `:http-proxy`:
+
+- one `l7_observation` (`app_proto: http`, `http_host`) per distinct
+  authorized `Host`;
+- one `flow_summary`;
+- an `exitward/http_proxy/<verdict>` external signal with
+  `provenance: exitward`.
+
+**Fuzzing.** `FuzzParseHTTP1Request` checks that accepted requests never
+carry `CONNECT`, an IP-literal `Host` or a hop-by-hop or framing field. It
+also checks that the canonical form is a fixed point: re-parsing gives the
+same request and the same bytes.
+
+### Active flow eviction (`internal/agent/evict.go`)
+
+`enforcement.evict_on_policy_change: true` requires `enforcement.enabled`.
+The `FlowEvictor` runs only after a reconcile in which the helper reports the
+exact verified generation as `active`. Because it runs on every tick, grant
+expiry is caught without a new bundle. Each run happens in the background,
+and a run already in flight makes a new trigger a counted no-op. The
+evictor verifies the envelope with its own pinned key and refuses rollbacks.
+
+- **Proxy connections.** `Server.EvictDisallowed` re-evaluates every
+  established TLS and HTTP connection with `Policy.Evaluate` on its
+  validated names and pinned egress. It cancels the connections that are now
+  denied, and the record carries `evict_reason`.
+- **Conntrack tuples** (also need `conntrack.enabled` and `CAP_NET_ADMIN`).
+  `conntrack.Config.Observer` feeds a bounded `FlowTable`
+  (`evict_max_tracked_flows`) from egress NEW and DESTROY events. A tuple is
+  evicted only on a transition from allowed to denied under
+  `Policy.EvaluateL3`. That function applies a raw_ip mandatory deny on
+  (dst, proto, port), then `override_allow` and `allow` `ip_cidr` rules, then
+  the host mode default. The baseline is the generation that was in force
+  when the flow was first seen, so a flow admitted by generation N and denied
+  by N+1 is cut. A flow first seen while already denied is left alone.
+  Tuples of unknown or ambiguous sources are never touched. TCP 443 (and 80
+  with `http_enabled`) of `enforce_whitelist` hosts are left to the proxy.
+  Deletes use `conntrack.Deleter.DeleteFlow` (`IPCTNL_MSG_CT_DELETE`), at
+  most `evict_max_per_run` per run with a 1 s timeout each. `ENOENT` is
+  counted as already gone, and other errors are retried at most 3 times.
+
+`AgentHealth` reports adapter `flow_evictor`. Its `events_read` counts the
+evicted flows and connections. Its `drops` counts delete errors and table
+overflow.
+
+### 5-tuple / time correlation (`internal/correlator/flowcorr.go`)
+
+A flow source is one `(agent_id, sensor_instance_id, sensor_run_id)`. For
+every `flow_summary`, the correlator looks up rows of the same network and
+`(src_ip, src_port, dst_ip, dst_port, l4_proto)` whose `started_at` lies
+within ±30 s of the flow's `[start, end]`. The lookup is
+`Store.LookupPeerFlows` and uses the existing `idx_flows_dst` index on both
+dialects. Rows from the same source are never peers.
+
+- **L7 inheritance.** The closest peer with a validated SNI or HTTP Host
+  lends it to the flow. The flow row stores `sni` / `http_host` too, so
+  `LookupFlowDomain` and signal attribution work. The flow is credited as
+  `l7,flow` to that domain instead of raising `raw_ip`. A flow buffered for
+  the DNS grace period also checks peers when it is reconciled, so a late
+  Suricata TLS record still prevents a false `raw_ip`.
+- **Coalescing.** If a peer from another source was already credited as a
+  flow (it has counters, a duration or `state: closed`), the new flow is
+  stored for evidence and timelines but not credited again. That means no
+  second baseline sighting, byte delta, beacon sample, TI check or review.
+  The first credited source wins in either arrival order. The decision is
+  kept in a bounded in-memory set (16384 entries), so later updates of a
+  coalesced flow stay coalesced. After a server restart, a later update of a
+  coalesced flow may add its byte delta once.
+
+### Global-deny exporters (`internal/export/{globaldeny,suricata_dataset,dns_rpz}`)
+
+Both exporters run on the gateway inside `exitward-agent` (`export.*`, with
+`policy_sync` required). They re-verify the current envelope with the pinned
+key and export **only unconditional global denies**, selected by
+`globaldeny.Select`:
+
+- `scope_type: global` and `action: deny`;
+- no `expires_at`;
+- `l4_proto` empty or `any`, and no `dst_port`;
+- a valid pattern;
+- no `override_allow` (any scope) that overlaps it.
+
+Host- and role-scoped denies are refused and listed as skipped with a reason.
+Neither exporter ever emits an allow or an exception, so neither can lift
+the strict UDP/443 rejection (§4.1). Neither is part of the local atomic
+generation commit. Each tracks `desired_digest` and `applied_digest`
+separately and reports adapter `suricata_dataset_export` / `dns_rpz_export`,
+which is `degraded` while the two differ.
+
+- **Suricata datasets.** Files:
+  - `exitward-deny-domains.lst`: type `string`, base64 lines, exact match;
+  - `exitward-deny-suffixes.lst`: type `string`, base64 of `.base`, for
+    rules using `dotprefix` with `endswith`;
+  - `exitward-deny-ips.lst`: type `ip`, one address per line.
+
+  Wider CIDRs are listed as `unexported_prefixes` and stay enforced by the
+  helper and proxy. Each generation is staged in `<dir>/v-<digest>/`, then
+  published by an atomic swap of the `current` symlink plus an atomic
+  `manifest.json` (temp, fsync, rename, directory fsync). Next comes the
+  optional `Reloader` (`SocketReloader` sends `reload-rules` over Suricata's
+  unix-command socket in pure Go) and a `Canary` (default: re-read every
+  file through `current/` and check the manifest digests). On failure the
+  previous generation is restored and `applied_digest` is unchanged. Only
+  the current and previous version directories are kept.
+- **DNS RPZ.** `exact_domain` becomes `name IN CNAME .` (NXDOMAIN).
+  `suffix_domain` `*.base` becomes `*.base IN CNAME .`, which matches
+  strict subdomains and never the apex, as in Exitward. `ip_cidr` denies are
+  not exported. The SOA serial is
+  `max(last + 1, unix seconds)`. It is persisted atomically in `state_path`
+  **before** the zone is written, so it strictly increases on every write:
+  across policy rollback, a content revert to an earlier zone, restarts and
+  wall-clock steps backwards. A corrupt state file stops the exporter rather
+  than resetting the serial. The zone is rewritten only when the desired
+  digest (serial excluded) differs from the applied one. A failed reload
+  burns the serial and leaves `applied_digest` behind.
+
+### Residual notes
+
+- Bare-tuple eviction cannot see hostnames, so domain-only allows on
+  non-proxied ports are not modelled (the helper cannot enforce them either).
+- Suricata datasets match exactly. Suffix entries need operator rules
+  (`dotprefix` + `endswith`), and CIDR denies wider than one address are not
+  representable in an `ip` dataset.
+- The coalescing memory is per server process (see above).
+

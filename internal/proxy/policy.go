@@ -235,10 +235,14 @@ func deny(reason, rule string) Decision {
 // matchFirst returns the best rule (per eval precedence) of rules matching
 // the target, or "" when none applies.
 func matchFirst(h eval.HostContext, targetType, target string, port int, now time.Time, rules []eval.PolicyRule) string {
+	return matchFirstProto(h, targetType, target, "tcp", port, now, rules)
+}
+
+func matchFirstProto(h eval.HostContext, targetType, target, proto string, port int, now time.Time, rules []eval.PolicyRule) string {
 	if len(rules) == 0 || target == "" {
 		return ""
 	}
-	q := eval.Query{Host: h, TargetType: targetType, Target: target, L4Proto: "tcp", DstPort: port, Now: now}
+	q := eval.Query{Host: h, TargetType: targetType, Target: target, L4Proto: proto, DstPort: port, Now: now}
 	// Mode "observe" keeps eval's default verdict from inventing a match;
 	// only MatchedRuleID is consulted.
 	q.Host.Mode = "observe"
@@ -320,4 +324,31 @@ func (p *Policy) Evaluate(h eval.HostContext, names []string, pinned netip.AddrP
 		return Decision{Verdict: VerdictAllow, Reason: "host_mode_" + h.Mode}
 	}
 	return deny(ReasonUnknownSource, "") // unknown mode: fail closed
+}
+
+// EvaluateL3 decides a raw L3/L4 flow that carries no validated hostname
+// (a conntrack egress tuple), mirroring what exitward-nft-helper's forward
+// chain can express: a mandatory raw_ip deny on (dst, proto, port), then
+// override_allow / allow ip_cidr rules, then the host mode default. Domain
+// rules never match here: a hostname cannot be proven for a bare tuple.
+func (p *Policy) EvaluateL3(h eval.HostContext, dst netip.Addr, proto string, port int, now time.Time) Decision {
+	ip := dst.Unmap().String()
+	if id := matchFirstProto(h, "raw_ip", ip, proto, port, now, p.denies); id != "" {
+		return deny(ReasonMandatoryDeny, id)
+	}
+	for _, set := range []struct {
+		rules  []eval.PolicyRule
+		reason string
+	}{{p.overrides, "override_allow"}, {p.allows, "allow"}} {
+		if id := matchFirstProto(h, "raw_ip", ip, proto, port, now, set.rules); id != "" {
+			return Decision{Verdict: VerdictAllow, Reason: set.reason, MatchedRuleID: id}
+		}
+	}
+	switch h.Mode {
+	case "enforce_whitelist":
+		return deny(ReasonDefaultDeny, "")
+	case "observe", "warn":
+		return Decision{Verdict: VerdictAllow, Reason: "host_mode_" + h.Mode}
+	}
+	return deny(ReasonUnknownSource, "")
 }

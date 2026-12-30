@@ -300,13 +300,13 @@ func newE2E(t *testing.T, mode, ech string) *e2e {
 	return newE2EClock(t, mode, ech, nil)
 }
 
-func newE2EClock(t *testing.T, mode, ech string, now func() time.Time) *e2e {
+func newE2EClock(t *testing.T, mode, ech string, now func() time.Time, mods ...func(*Options)) *e2e {
 	t.Helper()
 	e := &e2e{t: t, upstream: map[string]string{}, records: make(chan ConnectionRecord, 16)}
 	e.pub, e.priv, _ = ed25519.GenerateKey(rand.Reader)
 	e.dns = newMockDNS(t)
 	res := NewDNSValidator([]netip.AddrPort{e.dns.addr()}, time.Second, 64)
-	srv, err := NewServer(Options{
+	opts := Options{
 		PublicKey: e.pub, MaxClockSkew: time.Minute, DNSMode: mode, ECHPolicy: ech, Resolver: res,
 		ExtraProhibited:  []netip.Prefix{netip.MustParsePrefix("203.0.113.128/25")},
 		HandshakeTimeout: 2 * time.Second, DialTimeout: 2 * time.Second, IdleTimeout: 5 * time.Second,
@@ -327,7 +327,11 @@ func newE2EClock(t *testing.T, mode, ech string, now func() time.Time) *e2e {
 		},
 		Sink: func(r ConnectionRecord) { e.records <- r },
 		Now:  now,
-	})
+	}
+	for _, m := range mods {
+		m(&opts)
+	}
+	srv, err := NewServer(opts)
 	if err != nil {
 		t.Fatal(err)
 	}

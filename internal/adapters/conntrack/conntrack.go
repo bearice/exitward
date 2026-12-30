@@ -1,7 +1,7 @@
 // Package conntrack observes Linux netfilter connection tracking through a
 // pure-Go NETLINK_NETFILTER (ctnetlink) multicast subscription and emits
 // outbound flow_summary telemetry. It also provides the wire encoder that
-// Phase 3 enforcement uses to evict established flows (IPCTNL_MSG_CT_DELETE).
+// Phase 3D enforcement uses to evict established flows (IPCTNL_MSG_CT_DELETE).
 //
 // Zero subprocesses and zero external dependencies. The wire codec is
 // platform-independent; only socket I/O lives behind //go:build linux.
@@ -46,6 +46,10 @@ type Config struct {
 	SensorInstanceID   string
 	SensorRunID        string
 	CapturePoint       string
+	// Observer, when set, sees every egress NEW and DESTROY flow (whatever
+	// EmitNew says) so Phase 3D enforcement can track active tuples for
+	// eviction. It runs on the receive goroutine and must not block.
+	Observer func(Flow)
 }
 
 // Deleter evicts a conntrack entry identified by its original-direction
@@ -212,6 +216,9 @@ func (w *Watcher) Ingest(flows []Flow, now time.Time) int {
 			continue
 		}
 		start := w.flowStart(f, now)
+		if w.cfg.Observer != nil {
+			w.cfg.Observer(*f)
+		}
 		if f.Type == MsgNew && !w.cfg.EmitNew {
 			continue
 		}
