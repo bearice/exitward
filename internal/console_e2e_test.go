@@ -498,3 +498,20 @@ func TestConsoleHostDeleteUI(t *testing.T) {
 		t.Fatalf("unexpected delete-host UI test output: %s", out)
 	}
 }
+
+// TestConsoleUIPolish runs the headless Issue #29 regression (Review drawer
+// origin / direction / last occurrence / resolved domains, Host Detail glance
+// card, Suppress signature_prefix, Flow Exemption dst_cidrs).
+func TestConsoleUIPolish(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not installed; skipping console UI polish test")
+	}
+	out, err := exec.Command(node, filepath.Join("web", "ui_polish_test.mjs")).CombinedOutput()
+	if err != nil {
+		t.Fatalf("node internal/web/ui_polish_test.mjs: %v\n%s", err, out)
+	}
+	if !strings.Contains(string(out), "ui polish: ok") {
+		t.Fatalf("unexpected UI polish test output: %s", out)
+	}
+}
