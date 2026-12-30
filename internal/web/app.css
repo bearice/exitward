@@ -384,3 +384,10 @@ td.sel-cell input, th input[type=checkbox] { accent-color: var(--accent); cursor
 .bootstrap-table-wrap { max-height: 45vh; overflow: auto; }
 .bootstrap-table { width: 100%; border-collapse: collapse; }
 .bootstrap-table th, .bootstrap-table td { padding: .4rem .6rem; border-bottom: 1px solid var(--border); text-align: left; }
+
+/* record detail drawers (Issue #23) */
+.card-head.clickable { cursor: pointer; }
+.card-head.clickable:hover h3 { text-decoration: underline; }
+.record-title { overflow-wrap: anywhere; }
+.record-drawer .kv dd { overflow-wrap: anywhere; }
+.record-drawer .adapter-detail { padding: 8px 0; border-top: 1px solid var(--border); }

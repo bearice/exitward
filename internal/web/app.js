@@ -486,13 +486,21 @@
       })));
       const tbody = h('tbody', null, data.map(r => h('tr', {
         class: (onRow ? 'clickable ' : '') + (selected && selected(r) ? 'sel' : ''),
-        onclick: onRow ? () => onRow(r) : null,
+        onclick: onRow ? e => { if (!fromInteractive(e)) onRow(r); } : null,
       }, columns.map(c => h('td', { class: (c.num ? 'num ' : '') + (c.cls || '') }, c.render ? c.render(r) : r[c.key])))));
       wrap.replaceChildren(h('table', null, thead, tbody));
       if (!data.length) wrap.appendChild(emptyState(empty));
     };
     draw();
     return wrap;
+  }
+  // Clicks on controls inside a clickable row never open the row drawer.
+  const INTERACTIVE = 'a, button, input, select, textarea, label, summary, details, .copy';
+  function fromInteractive(e) {
+    for (let n = e && e.target; n && n.tagName !== 'TR'; n = n.parentNode) {
+      if (typeof n.matches === 'function' && n.matches(INTERACTIVE)) return true;
+    }
+    return false;
   }
   function emptyState(msg, icon = '∅') {
     return h('div', { class: 'empty' }, h('div', { class: 'big' }, icon), msg);
@@ -551,7 +559,10 @@
   }
 
   // ------------------------------------------------------------------ drawer
-  function openDrawer(titleNode, bodyNode) {
+  // clearParams: route params owned by this drawer, dropped when it closes
+  // (record drawers own none, so e.g. the Flows host filter survives).
+  function openDrawer(titleNode, bodyNode, { clearParams = ['review', 'host'] } = {}) {
+    state.drawerParams = clearParams;
     $('#drawerTitle').replaceChildren(titleNode);
     $('#drawerBody').replaceChildren(bodyNode);
     $('#drawer').hidden = false;
@@ -563,13 +574,233 @@
     $('#drawer').hidden = true;
     $('#drawerBackdrop').hidden = true;
     if (state.drawerController) state.drawerController.abort();
-    setParams({ review: '', host: '' });
+    const owned = state.drawerParams || ['review', 'host'];
+    if (owned.length) setParams(Object.fromEntries(owned.map(k => [k, ''])));
     document.querySelectorAll('tr.sel').forEach(tr => tr.classList.remove('sel'));
   }
   function kv(pairs) {
     return h('dl', { class: 'kv' }, pairs.filter(Boolean).map(([k, v]) => [h('dt', null, k), h('dd', null, v ?? '—')]));
   }
   const section = (title, ...body) => h('div', { class: 'section' }, h('h4', null, title), ...body);
+
+  // ------------------------------------------------------------------ record detail drawers
+  const blank = v => v === null || v === undefined || v === '';
+  const dText = v => (blank(v) ? '—' : String(v));
+  const dMono = v => (blank(v) ? '—' : h('span', { class: 'mono' }, String(v)));
+  const dTime = ts => (ts ? h('span', null, fmtAbs(ts), ' ', h('span', { class: 'muted' }, '(' + fmtRel(ts) + ')')) : '—');
+  const dCopy = v => (blank(v) ? '—' : copyable(String(v)));
+  const hostHref = (netId, hostId) => buildHash('hosts', { host: netId + '/' + hostId });
+  // Full scope value; host scopes show display_name with the raw id.
+  function scopeDetail(r) {
+    if (r.scope_type === 'host' && r.scope_id) {
+      return h('div', null, h('div', { class: 'muted small' }, 'host'),
+        hostPrimarySecondary(r.network_id, r.scope_id, { href: hostHref(r.network_id, r.scope_id) }));
+    }
+    return h('span', null, r.scope_type || '—', ' ', r.scope_id ? h('span', { class: 'mono' }, r.scope_id) : null);
+  }
+  // Generic read-only detail drawer: full untruncated key/value rows plus
+  // the escaped raw JSON. Everything renders through h()/text nodes; the JSON
+  // viewer HTML-escapes before highlighting.
+  function showRecordDrawer(title, kvRows, rawObj, { actions, subtitle, sections = [], clearParams = [] } = {}) {
+    if (state.drawerController) state.drawerController.abort();
+    state.drawerController = null;
+    const titleNode = title instanceof Node ? title
+      : h('div', null, h('h2', { class: 'record-title', title: String(title ?? '') }, dText(title)),
+        subtitle ? (subtitle instanceof Node ? subtitle : h('div', { class: 'muted small mono' }, String(subtitle))) : null);
+    const acts = [].concat(actions || []).filter(Boolean);
+    const body = h('div', { class: 'record-drawer', style: { display: 'grid', gap: '18px' } },
+      acts.length ? h('div', { class: 'links' }, acts) : null,
+      section('Details', kv(kvRows || [])),
+      ...sections.filter(Boolean),
+      rawObj === undefined ? null : section('Raw record', jsonView(rawObj ?? null)));
+    openDrawer(titleNode, body, { clearParams });
+    return body;
+  }
+  // Optional "back" (e.g. to the host drawer a row was opened from).
+  const backAction = back => back ? h('button', { class: 'btn btn-sm', onclick: back.fn }, '← ' + back.label) : null;
+  const flowDest = f => f.matched_domain || f.sni || f.http_host || f.dst_ip;
+
+  function showFlowDetail(f, { back } = {}) {
+    const name = f.matched_domain || f.sni || f.http_host;
+    return showRecordDrawer(flowDest(f) || 'Flow', [
+      ['Host', f.host_id ? hostPrimarySecondary(f.network_id, f.host_id, { href: hostHref(f.network_id, f.host_id), extra: '@ ' + f.network_id }) : '—'],
+      ['Network', dText(f.network_id)],
+      ['Source', dMono(`${f.src_ip}:${f.src_port}`)],
+      ['Destination', dMono(`${f.dst_ip}:${f.dst_port}`)],
+      ['5-tuple', dMono(`${f.l4_proto || '?'} ${f.src_ip}:${f.src_port} → ${f.dst_ip}:${f.dst_port}`)],
+      ['Protocol', h('span', null, tag(f.l4_proto || '—'), f.app_proto ? tag(f.app_proto) : null)],
+      ['Matched domain', dMono(f.matched_domain)],
+      ['SNI', dMono(f.sni)],
+      ['HTTP host', dMono(f.http_host)],
+      !name && ['Destination type', badge('raw IP', 'b-high')],
+      ['Bytes out', f.bytes_out != null ? `${fmtBytes(f.bytes_out)} (${fmtNum(f.bytes_out)} B)` : '—'],
+      ['Bytes in', f.bytes_in != null ? `${fmtBytes(f.bytes_in)} (${fmtNum(f.bytes_in)} B)` : '—'],
+      (f.packets_out != null || f.packets_in != null) && ['Packets', `${fmtNum(f.packets_out || 0)} out / ${fmtNum(f.packets_in || 0)} in`],
+      ['Duration', f.duration_sec != null ? fmtDur(f.duration_sec) : '—'],
+      ['State', f.state ? badge(f.state, 'b-mute') : '—'],
+      ['Started', dTime(f.started_at)],
+      ['Ended', dTime(f.ended_at)],
+      ['Capture point', dText(f.capture_point)],
+      ['Agent', dMono(f.agent_id)],
+      (f.sensor_instance_id || f.sensor_run_id || f.sensor_flow_id) && ['Sensor', dMono([f.sensor_instance_id, f.sensor_run_id, f.sensor_flow_id].filter(Boolean).join(' / '))],
+      ['Flow ID', dCopy(f.id)],
+    ], f, {
+      subtitle: `${f.l4_proto || ''}/${f.dst_port} · ${hostText(f.network_id, f.host_id)}`,
+      clearParams: back ? ['host'] : [],
+      actions: [backAction(back),
+        f.host_id ? h('a', { class: 'btn btn-sm', href: hostHref(f.network_id, f.host_id) }, 'Host details') : null,
+        name ? h('a', { class: 'btn btn-sm', href: buildHash('flows', { target: name, net: f.network_id }) }, 'Flows to target') : null],
+    });
+  }
+
+  function showBaselineDetail(b, { back } = {}) {
+    const enrich = b.enrichment || b.rdap || b.asn ? [
+      b.asn && ['ASN', dMono(typeof b.asn === 'object' ? JSON.stringify(b.asn) : b.asn)],
+      b.rdap && ['RDAP', typeof b.rdap === 'object' ? jsonView(b.rdap) : dText(b.rdap)],
+      b.enrichment && ['Enrichment', typeof b.enrichment === 'object' ? jsonView(b.enrichment) : dText(b.enrichment)],
+    ] : [];
+    return showRecordDrawer(b.target || 'Baseline', [
+      ['Target', dMono(b.target)],
+      ['Target type', dText(b.target_type)],
+      ['eTLD+1', dMono(b.etld_plus_one)],
+      ['Proto / port', dMono(`${b.l4_proto || 'any'}/${b.dst_port}`)],
+      ['Signal sources', String(b.signal_sources || '').split(/[,\s]+/).filter(Boolean).length ? h('span', null, String(b.signal_sources).split(/[,\s]+/).filter(Boolean).map(tag)) : '—'],
+      ['Hits', fmtNum(b.hit_count || 0)],
+      ['Bytes out', b.bytes_out_total != null ? `${fmtBytes(b.bytes_out_total)} (${fmtNum(b.bytes_out_total)} B)` : '—'],
+      ['Bytes in', b.bytes_in_total != null ? `${fmtBytes(b.bytes_in_total)} (${fmtNum(b.bytes_in_total)} B)` : '—'],
+      b.max_flow_duration_sec != null && ['Longest flow', fmtDur(b.max_flow_duration_sec)],
+      ['Beacon score', b.beacon_score ? Number(b.beacon_score).toFixed(3) : '—'],
+      b.exempt_only != null && ['Exempt only', b.exempt_only ? 'yes' : 'no'],
+      ['First seen', dTime(b.first_seen)],
+      ['Last seen', dTime(b.last_seen)],
+      b.host_id && ['Host', hostPrimarySecondary(b.network_id, b.host_id, { extra: '@ ' + b.network_id })],
+      ...enrich,
+      ['Baseline ID', dCopy(b.id)],
+    ], b, { subtitle: b.target_type, clearParams: back ? ['host'] : [], actions: [backAction(back)] });
+  }
+
+  function showPolicyDetail(r, stateBadge) {
+    return showRecordDrawer(r.pattern || 'Policy rule', [
+      ['Action', actionBadge(r.action)],
+      ['Pattern', dMono(r.pattern)],
+      ['Match type', dText(r.match_type)],
+      ['Proto / port', r.l4_proto || r.dst_port ? dMono(`${r.l4_proto || 'any'}/${r.dst_port || '*'}`) : 'any'],
+      ['Scope', scopeDetail(r)],
+      ['Network', dText(r.network_id)],
+      ['Kind', dText(r.kind)],
+      ['State', stateBadge ? stateBadge(r) : '—'],
+      ['Enabled', r.enabled ? 'yes' : 'no'],
+      ['Expires', r.expires_at ? dTime(r.expires_at) : 'never'],
+      r.expired_at && ['Expired', dTime(r.expired_at)],
+      r.revoked_at && ['Revoked', dTime(r.revoked_at)],
+      ['Reason', dText(r.reason)],
+      ['Created by', dText(r.created_by)],
+      ['Created', dTime(r.created_at)],
+      r.review_item_id && ['Review item', h('a', { href: buildHash('reviews', { review: r.review_item_id, status: 'all' }) }, r.review_item_id)],
+      ['Rule ID', dCopy(r.id)],
+    ], r, { subtitle: `${r.action} · ${r.scope_type} ${scopeText(r)}` });
+  }
+
+  function showSuppressionDetail(r) {
+    return showRecordDrawer((r.match_kind === 'sid' ? 'SID ' : '') + r.match_value, [
+      ['Source', dText(r.source)],
+      ['Match kind', dText(r.match_kind)],
+      ['Match value', dMono(r.match_value)],
+      ['Scope', scopeDetail(r)],
+      ['Network', dText(r.network_id)],
+      ['Target type', dText(r.target_type)],
+      ['Target value', r.target_value ? dMono(r.target_value) : 'any'],
+      (r.l4_proto || r.dst_port) && ['Proto / port', dMono(`${r.l4_proto || 'any'}/${r.dst_port || '*'}`)],
+      ['State', suppressionState(r)],
+      ['Expires', r.expires_at ? dTime(r.expires_at) : 'never (permanent)'],
+      r.revoked_at && ['Revoked', h('span', null, dTime(r.revoked_at), r.revoked_by ? ' by ' + r.revoked_by : '')],
+      ['Hits', fmtNum(r.hit_count || 0)],
+      ['Last hit', dTime(r.last_hit_at)],
+      ['Reason', dText(r.reason)],
+      ['Created by', dText(r.created_by)],
+      ['Created', dTime(r.created_at)],
+      ['Suppression ID', dCopy(r.id)],
+    ], r, { subtitle: `${r.source} · ${r.scope_type} ${scopeText(r)}` });
+  }
+
+  function showExemptionDetail(r) {
+    const list = v => (v || []).length ? dMono(v.join(', ')) : '—';
+    return showRecordDrawer(`Flow exemption · ${r.proto}`, [
+      ['Scope', scopeDetail(r)],
+      ['Network', dText(r.network_id)],
+      ['Protocol', dMono(r.proto)],
+      ['Source ports', list(r.src_ports)],
+      ['Source port ranges', list(r.src_port_ranges)],
+      ['Destination ports', list(r.dst_ports)],
+      ['Destination port ranges', list(r.dst_port_ranges)],
+      ['Baseline', r.skip_baseline ? 'skipped entirely' : 'recorded, never raises reviews'],
+      ['State', activeState(r)],
+      ['Expires', r.expires_at ? dTime(r.expires_at) : 'never (permanent)'],
+      r.revoked_at && ['Revoked', h('span', null, dTime(r.revoked_at), r.revoked_by ? ' by ' + r.revoked_by : '')],
+      ['Reason', dText(r.reason)],
+      ['Created by', dText(r.created_by)],
+      ['Created', dTime(r.created_at)],
+      ['Exemption ID', dCopy(r.id)],
+    ], r, { subtitle: `${r.scope_type} ${scopeText(r)}` });
+  }
+
+  function showGatewayDetail(a) {
+    const st = gwStatus(a);
+    const hl = tryParse(a.health_json) || {};
+    const synced = a.desired_revision === a.installed_revision && a.installed_revision === a.acked_revision;
+    const lag = hl.collector_lag_ms != null ? (hl.collector_lag_ms >= 1000 ? (hl.collector_lag_ms / 1000).toFixed(1) + ' s' : hl.collector_lag_ms + ' ms') : '—';
+    const adapters = hl.adapters || [];
+    return showRecordDrawer(a.name || a.id, [
+      ['Gateway ID', dCopy(a.id)],
+      ['Name', dText(a.name)],
+      ['Network', dText(a.network_id)],
+      ['Role', dText(a.role)],
+      ['Status', badge(st.label, st.cls)],
+      ['Last heartbeat', dTime(a.last_heartbeat_at)],
+      ['Revisions', h('span', null, dMono(`desired ${a.desired_revision} / installed ${a.installed_revision} / acked ${a.acked_revision}`), ' ', badge(synced ? 'in sync' : 'drift', synced ? 'b-ok' : 'b-med'))],
+      ['Agent version', dText(hl.agent_version)],
+      ['Policy status', dText(hl.policy_status || 'disabled')],
+      hl.policy_revision != null && ['Policy revision', dMono(hl.policy_revision)],
+      hl.policy_bundle_sha256 && ['Policy bundle', dCopy(hl.policy_bundle_sha256)],
+      hl.policy_valid_until && ['Policy valid until', dTime(hl.policy_valid_until)],
+      ['Spool', hl.spool_bytes != null ? fmtBytes(hl.spool_bytes) : '—'],
+      ['Spool evictions', fmtNum(hl.spool_evictions || 0)],
+      ['Quarantined batches', fmtNum(hl.quarantined_batches || 0)],
+      ['Parse errors', fmtNum(hl.parse_errors || 0)],
+      ['Capture drops', fmtNum(hl.capture_drops || 0)],
+      ['Collector lag', lag],
+    ], { ...a, health_json: tryParse(a.health_json) ?? a.health_json ?? null }, {
+      subtitle: a.id,
+      sections: [adapters.length ? section(`Adapters (${adapters.length})`, h('div', { class: 'adapters' }, adapters.map(ad => h('div', { class: 'adapter-detail' },
+        kv([['Name', dText(ad.name)], ['Status', dText(ad.status)], ['Events read', fmtNum(ad.events_read || 0)], ad.last_error && ['Last error', h('span', { class: 'err' }, String(ad.last_error))]]))))) : null],
+    });
+  }
+
+  function showAuditDetail(e) {
+    const nv = tryParse(e.new_value_json), ov = tryParse(e.old_value_json);
+    const digest = e.operation_digest || (nv && nv.operation_digest) || (ov && ov.operation_digest) || '';
+    return showRecordDrawer(e.action || 'Audit entry', [
+      ['Time', dTime(e.created_at)],
+      ['Actor', dMono(`${e.actor_type}:${e.actor_id}`)],
+      ['Principal', dText(e.principal)],
+      ['Action', actionBadge(e.action)],
+      ['Network', dText(e.network_id)],
+      ['Revision', dText(e.revision)],
+      ['Target', dMono(e.target_ref)],
+      ['Operation digest', dCopy(digest)],
+      e.proposal_hash && ['Proposal hash', dCopy(e.proposal_hash)],
+      e.assessment_id && ['Assessment ID', dCopy(e.assessment_id)],
+      ['Reason', dText(e.reason)],
+      ['Token ID', dCopy(e.token_id)],
+      ['Request ID', dCopy(e.request_id)],
+      ['Idempotency key', dCopy(e.idempotency_key)],
+      ['Entry ID', dCopy(e.id)],
+    ], e, {
+      subtitle: h('div', { class: 'chips' }, badge(`${e.actor_type}:${e.actor_id}`, 'b-info'), badge('rev ' + e.revision, 'b-mute'), badge(e.network_id, 'b-mute')),
+      sections: [h('div', { class: 'grid cols-2', style: { gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))' } },
+        section('Before', jsonView(e.old_value_json || 'null')), section('After', jsonView(e.new_value_json || 'null')))],
+    });
+  }
 
   async function showReview(id) {
     setParams({ review: id });
@@ -1273,6 +1504,7 @@
     select('baselines');
   }
 
+  const backToHost = (netId, hostId) => ({ label: 'Back to host', fn: () => showHost(netId, hostId) });
   async function hostBaselines(netId, hostId, signal) {
     const wrap = h('div');
     const typeSel = h('select', null, ['', 'domain', 'raw_ip'].map(v => h('option', { value: v }, v || 'All types')));
@@ -1284,9 +1516,9 @@
         { limit: PAGE_MAX, target_type: typeSel.value, search: search.value.trim() }, signal);
       const rows = data.baselines || [];
       tableBox.replaceChildren(h('div', { class: 'card' }, dataTable({
-        id: 'baselines', rows, empty: 'No baselines learned yet',
+        id: 'baselines', rows, empty: 'No baselines learned yet', onRow: r => showBaselineDetail(r, { back: backToHost(netId, hostId) }),
         columns: [
-          { key: 'target', label: 'Target', sort: r => r.target, render: r => h('div', null, h('div', { class: 'primary trunc mono' }, r.target), h('div', { class: 'secondary' }, r.etld_plus_one && r.etld_plus_one !== r.target ? r.etld_plus_one : r.target_type)) },
+          { key: 'target', label: 'Target', sort: r => r.target, render: r => h('div', null, h('div', { class: 'primary trunc mono', title: r.target }, r.target), h('div', { class: 'secondary' }, r.etld_plus_one && r.etld_plus_one !== r.target ? r.etld_plus_one : r.target_type)) },
           { key: 'port', label: 'Port', sort: r => r.dst_port, render: r => tag(`${r.l4_proto}/${r.dst_port}`) },
           { key: 'sig', label: 'Signals', render: r => h('div', null, String(r.signal_sources || '').split(/[,\s]+/).filter(Boolean).map(tag)) },
           { key: 'hits', label: 'Hits', num: true, sort: r => r.hit_count, render: r => fmtNum(r.hit_count) },
@@ -1315,7 +1547,7 @@
   }
   async function hostFlows(netId, hostId, signal) {
     const data = await api('/api/v1/flows', { network_id: netId, host_id: hostId, limit: 100 }, signal);
-    return h('div', { class: 'card' }, flowTable(data.flows || [], { compact: true }));
+    return h('div', { class: 'card' }, flowTable(data.flows || [], { compact: true, back: backToHost(netId, hostId) }));
   }
 
   // ------------------------------------------------------------------ shared tables
@@ -1352,7 +1584,7 @@
       onRow: r => showReview(r.id), selected: r => r.id === state.params.review,
     });
   }
-  function flowTable(rows, { compact } = {}) {
+  function flowTable(rows, { compact, back } = {}) {
     const cols = [
       { key: 'started', label: 'Started', sort: r => r.started_at, render: r => timeEl(r.started_at) },
       !compact && { key: 'host', label: 'Host', sort: r => hostLabel(r.network_id, r.host_id), render: r => r.host_id
@@ -1362,7 +1594,7 @@
         const name = r.matched_domain || r.sni || r.http_host;
         return h('div', null,
           name ? h('div', { class: 'primary trunc mono', title: name }, name) : h('div', null, badge('raw IP', 'b-high')),
-          h('div', { class: 'secondary mono' }, `${r.src_ip}:${r.src_port} → ${r.dst_ip}:${r.dst_port}`));
+          h('div', { class: 'secondary mono trunc', title: `${r.src_ip}:${r.src_port} → ${r.dst_ip}:${r.dst_port}` }, `${r.src_ip}:${r.src_port} → ${r.dst_ip}:${r.dst_port}`));
       } },
       { key: 'proto', label: 'Proto', sort: r => r.app_proto || r.l4_proto, render: r => h('span', null, tag(r.l4_proto), r.app_proto ? tag(r.app_proto) : null) },
       { key: 'out', label: 'Out', num: true, sort: r => r.bytes_out, render: r => fmtBytes(r.bytes_out) },
@@ -1370,7 +1602,7 @@
       { key: 'dur', label: 'Duration', num: true, sort: r => r.duration_sec, render: r => fmtDur(r.duration_sec) },
       { key: 'state', label: 'State', sort: r => r.state, render: r => badge(r.state || '—', r.state === 'established' || r.state === 'closed' ? 'b-mute' : 'b-info') },
     ].filter(Boolean);
-    return dataTable({ id: compact ? 'flows-compact' : 'flows', rows, columns: cols, empty: 'No flows recorded' });
+    return dataTable({ id: compact ? 'flows-compact' : 'flows', rows, columns: cols, empty: 'No flows recorded', onRow: r => showFlowDetail(r, { back }) });
   }
 
   // ------------------------------------------------------------------ views
@@ -1983,10 +2215,11 @@
       const hl = tryParse(a.health_json) || {};
       const synced = a.desired_revision === a.installed_revision && a.installed_revision === a.acked_revision;
       return h('section', { class: 'card gw' },
-        h('div', { class: 'card-head' },
+        h('div', { class: 'card-head clickable', title: 'Show gateway details', onclick: e => { if (!fromInteractive(e)) showGatewayDetail(a); } },
           h('span', { class: 'status-dot', style: { '--c': st.color } }),
-          h('div', { style: { minWidth: 0 } }, h('h3', null, a.name || a.id), h('div', { class: 'muted small mono' }, a.id)),
-          h('span', { class: 'spacer' }), badge(st.label, st.cls)),
+          h('div', { style: { minWidth: 0 } }, h('h3', { class: 'trunc', title: a.name || a.id }, a.name || a.id), h('div', { class: 'muted small mono trunc', title: a.id }, a.id)),
+          h('span', { class: 'spacer' }), badge(st.label, st.cls),
+          h('button', { class: 'btn btn-sm', onclick: e => { e.stopPropagation(); showGatewayDetail(a); } }, 'Details')),
         h('div', { class: 'card-body', style: { display: 'grid', gap: '12px' } },
           kv([
             ['Network', badge(a.network_id, 'b-info')],
@@ -2038,10 +2271,10 @@
       const q = search.value.trim().toLowerCase();
       const rows = all.filter(r => (!action || r.action === action) && (!q || [r.pattern, r.scope_type, r.scope_id, scopeText(r), r.reason, r.created_by, r.network_id].join(' ').toLowerCase().includes(q)));
       tableBox.replaceChildren(dataTable({
-        id: 'policies', rows, empty: 'No policy rules. Approve or grant from the Review Inbox to create desired-policy rules.',
+        id: 'policies', rows, empty: 'No policy rules. Approve or grant from the Review Inbox to create desired-policy rules.', onRow: r => showPolicyDetail(r, ruleState),
         columns: [
           { key: 'action', label: 'Action', sort: r => r.action, render: r => actionBadge(r.action) },
-          { key: 'pattern', label: 'Match', sort: r => r.pattern, render: r => h('div', null, h('div', { class: 'primary mono trunc' }, r.pattern), h('div', { class: 'secondary' }, r.match_type + (r.dst_port ? ` · ${r.l4_proto || 'any'}/${r.dst_port}` : r.l4_proto ? ` · ${r.l4_proto}` : ''))) },
+          { key: 'pattern', label: 'Match', sort: r => r.pattern, render: r => h('div', null, h('div', { class: 'primary mono trunc', title: r.pattern }, r.pattern), h('div', { class: 'secondary' }, r.match_type + (r.dst_port ? ` · ${r.l4_proto || 'any'}/${r.dst_port}` : r.l4_proto ? ` · ${r.l4_proto}` : ''))) },
           { key: 'scope', label: 'Scope', sort: r => r.scope_type + scopeText(r), render: scopeCell },
           { key: 'state', label: 'State', render: ruleState },
           { key: 'by', label: 'Created', sort: r => r.created_at, render: r => h('div', null, timeEl(r.created_at), h('div', { class: 'secondary' }, r.created_by)) },
@@ -2216,9 +2449,9 @@
       const q = search.value.trim().toLowerCase();
       const rows = all.filter(r => !q || [r.source, r.match_kind, r.match_value, r.scope_type, r.scope_id, scopeText(r), r.target_type, r.target_value, r.reason, r.created_by, r.network_id].join(' ').toLowerCase().includes(q));
       tableBox.replaceChildren(dataTable({
-        id: 'suppressions', rows, empty: inactive ? 'No signal suppressions.' : 'No active signal suppressions. Use “Suppress SID” on an IDS review to create one.',
+        id: 'suppressions', rows, onRow: showSuppressionDetail, empty: inactive ? 'No signal suppressions.' : 'No active signal suppressions. Use “Suppress SID” on an IDS review to create one.',
         columns: [
-          { key: 'match', label: 'Match', sort: r => r.match_value, render: r => h('div', null, h('div', { class: 'primary mono' }, (r.match_kind === 'sid' ? 'SID ' : '') + r.match_value), h('div', { class: 'secondary' }, r.source + ' · ' + r.match_kind)) },
+          { key: 'match', label: 'Match', sort: r => r.match_value, render: r => h('div', null, h('div', { class: 'primary mono trunc', title: r.match_value }, (r.match_kind === 'sid' ? 'SID ' : '') + r.match_value), h('div', { class: 'secondary' }, r.source + ' · ' + r.match_kind)) },
           { key: 'scope', label: 'Scope', sort: r => r.scope_type + scopeText(r), render: scopeCell },
           { key: 'target', label: 'Target', sort: r => r.target_value, render: r => h('div', null, h('div', { class: 'primary mono trunc', title: r.target_value }, r.target_value || 'any'), h('div', { class: 'secondary' }, r.target_type + (r.l4_proto || r.dst_port ? ` · ${r.l4_proto || 'any'}/${r.dst_port || '*'}` : ''))) },
           { key: 'state', label: 'State', render: suppressionState },
@@ -2294,7 +2527,7 @@
       if (await policyWrite('POST', '/api/v1/exemptions', body, { success: 'Exemption created' })) render({ silent: true });
     };
     const table = dataTable({
-      id: 'exemptions', rows, empty: inactive ? 'No flow exemptions.' : 'No active DB flow exemptions.' + (data.static_exempt_flows ? ` ${data.static_exempt_flows} static YAML exempt_flows also apply.` : ''),
+      id: 'exemptions', rows, onRow: showExemptionDetail, empty: inactive ? 'No flow exemptions.' : 'No active DB flow exemptions.' + (data.static_exempt_flows ? ` ${data.static_exempt_flows} static YAML exempt_flows also apply.` : ''),
       columns: [
         { key: 'scope', label: 'Scope', sort: r => r.scope_type + scopeText(r), render: scopeCell },
         { key: 'proto', label: 'Proto', sort: r => r.proto, render: r => h('span', { class: 'mono' }, r.proto) },
@@ -2426,26 +2659,16 @@
     const all = (data.audit || []).filter(inNet);
     const tableBox = h('div');
     const search = h('input', { type: 'search', class: 'search', placeholder: 'Search actor, action, target…  ( / )', value: params.q || '', id: 'viewSearch' });
-    const showEntry = e => openDrawer(
-      h('div', null, h('h2', null, e.action), h('div', { class: 'chips' }, badge(`${e.actor_type}:${e.actor_id}`, 'b-info'), badge('rev ' + e.revision, 'b-mute'), badge(e.network_id, 'b-mute'))),
-      h('div', { style: { display: 'grid', gap: '18px' } },
-        section('Details', kv([
-          ['Time', fmtAbs(e.created_at)], ['Target', h('span', { class: 'mono' }, e.target_ref || '—')], ['Reason', e.reason || '—'],
-          ['Token ID', e.token_id ? copyable(e.token_id) : '—'], ['Request ID', e.request_id ? copyable(e.request_id) : '—'],
-          ['Idempotency key', e.idempotency_key ? copyable(e.idempotency_key) : '—'], ['Entry ID', copyable(e.id)],
-        ])),
-        h('div', { class: 'grid cols-2', style: { gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))' } },
-          section('Before', jsonView(e.old_value_json || 'null')), section('After', jsonView(e.new_value_json || 'null')))));
     const redraw = () => {
       const q = search.value.trim().toLowerCase();
       const rows = all.filter(e => !q || [e.actor_type, e.actor_id, e.action, e.target_ref, e.reason, e.network_id].join(' ').toLowerCase().includes(q));
       tableBox.replaceChildren(dataTable({
-        id: 'audit', rows, empty: 'Audit log is empty. Policy writes are recorded here once enabled.', onRow: showEntry,
+        id: 'audit', rows, empty: 'Audit log is empty. Policy writes are recorded here once enabled.', onRow: showAuditDetail,
         columns: [
           { key: 'time', label: 'Time', sort: e => e.created_at, render: e => timeEl(e.created_at) },
-          { key: 'actor', label: 'Actor', sort: e => e.actor_id, render: e => h('div', null, h('div', { class: 'primary' }, e.actor_id), h('div', { class: 'secondary' }, e.actor_type)) },
+          { key: 'actor', label: 'Actor', sort: e => e.actor_id, render: e => h('div', null, h('div', { class: 'primary trunc', title: e.actor_id }, e.actor_id), h('div', { class: 'secondary' }, e.actor_type)) },
           { key: 'action', label: 'Action', sort: e => e.action, render: e => actionBadge(e.action) },
-          { key: 'target', label: 'Target', render: e => h('div', { class: 'mono trunc' }, e.target_ref || '—') },
+          { key: 'target', label: 'Target', render: e => h('div', { class: 'mono trunc', title: e.target_ref || null }, e.target_ref || '—') },
           { key: 'net', label: 'Network', sort: e => e.network_id, render: e => e.network_id },
           { key: 'rev', label: 'Rev', num: true, sort: e => e.revision, render: e => String(e.revision) },
           { key: 'reason', label: 'Reason', render: e => h('div', { class: 'trunc', title: e.reason }, e.reason || '—') },
@@ -2620,6 +2843,7 @@
       setParams, buildHash, showReview, closeDrawer, hostInventoryControl, deleteHostFlow, confirmDeleteHost, hostBootstrapControl, bootstrapAllowlist, viewGateways,
       recordHosts, ensureHostNames, hostLabel, hostText, hostPrimarySecondary, scopeCell, reviewTable, flowTable, impactList, confirmMerge, confirmProtected,
       viewFlows, viewPolicies, viewSuppressions, viewOverview, suppressSIDModal,
+      showRecordDrawer, showFlowDetail, showBaselineDetail, hostBaselines, hostFlows, exemptionsCard, viewAudit, viewTriageRules, dataTable, fromInteractive,
     });
   }
 
