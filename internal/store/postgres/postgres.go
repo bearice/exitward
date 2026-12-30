@@ -762,7 +762,9 @@ func (s *Store) LookupFlowDomain(ctx context.Context, networkID, agentID, sensor
 	return store.PickFlowDomain(sni, httpHost, matched), nil
 }
 
-func (s *Store) LookupPeerFlows(ctx context.Context, q store.PeerFlowQuery) ([]store.FlowSummaryRecord, error) {
+func (s *Store) LookupPeerFlows(ctx context.Context, q store.PeerFlowQuery) (out []store.FlowSummaryRecord, err error) {
+	start := time.Now()
+	defer func() { store.LogSlowQuery("lookup_peer_flows", "postgres", time.Since(start), false, len(out), err) }()
 	limit := store.NormalizeLimit(q.Limit, 32, 64)
 	// idx_flows_dst (network_id, dst_ip, started_at) bounds the scan.
 	rows, err := s.db(ctx).Query(ctx, `
@@ -777,7 +779,7 @@ func (s *Store) LookupPeerFlows(ctx context.Context, q store.PeerFlowQuery) ([]s
 		return nil, err
 	}
 	defer rows.Close()
-	out := make([]store.FlowSummaryRecord, 0)
+	out = make([]store.FlowSummaryRecord, 0)
 	for rows.Next() {
 		var r store.FlowSummaryRecord
 		if err := rows.Scan(&r.ID, &r.AgentID, &r.SensorInstanceID, &r.SensorRunID, &r.SensorFlowID, &r.CapturePoint, &r.NetworkID, &r.HostID,
@@ -791,10 +793,8 @@ func (s *Store) LookupPeerFlows(ctx context.Context, q store.PeerFlowQuery) ([]s
 	return out, rows.Err()
 }
 
-func (s *Store) ListFlowTimeline(ctx context.Context, q store.FlowTimelineQuery) ([]store.FlowSummaryRecord, error) {
-	if len(q.NetworkIDs) == 0 {
-		return []store.FlowSummaryRecord{}, nil
-	}
+// flowTimelineSQL builds the flow timeline query for q (len(q.NetworkIDs) > 0).
+func flowTimelineSQL(q store.FlowTimelineQuery) (string, []any) {
 	limit := store.NormalizeLimit(q.Limit, 50, 200)
 	args := []any{q.NetworkIDs}
 	where := []string{"network_id = ANY($1)"}
@@ -802,11 +802,6 @@ func (s *Store) ListFlowTimeline(ctx context.Context, q store.FlowTimelineQuery)
 	if q.HostID != "" {
 		where = append(where, fmt.Sprintf("host_id = $%d", idx))
 		args = append(args, q.HostID)
-		idx++
-	}
-	if q.Target != "" {
-		where = append(where, fmt.Sprintf("(matched_domain = $%d OR sni = $%d OR http_host = $%d OR dst_ip = $%d)", idx, idx, idx, idx))
-		args = append(args, q.Target)
 		idx++
 	}
 	if q.Since != nil {
@@ -819,16 +814,50 @@ func (s *Store) ListFlowTimeline(ctx context.Context, q store.FlowTimelineQuery)
 		args = append(args, q.Until.UTC())
 		idx++
 	}
-	args = append(args, limit, q.Offset)
-	rows, err := s.db(ctx).Query(ctx, fmt.Sprintf(`
-		SELECT id, agent_id, sensor_instance_id, sensor_run_id, sensor_flow_id, capture_point, network_id, host_id, src_ip, src_port, dst_ip, l4_proto, dst_port, sni, http_host, matched_domain, app_proto, bytes_out, bytes_in, duration_sec, started_at, ended_at, state
-		FROM flow_summaries WHERE %s ORDER BY started_at DESC LIMIT $%d OFFSET $%d`,
-		strings.Join(where, " AND "), idx, idx+1), args...)
+	const cols = `id, agent_id, sensor_instance_id, sensor_run_id, sensor_flow_id, capture_point, network_id, host_id, src_ip, src_port, dst_ip, l4_proto, dst_port, sni, http_host, matched_domain, app_proto, bytes_out, bytes_in, duration_sec, started_at, ended_at, state`
+	var query string
+	if q.Target == "" {
+		query = fmt.Sprintf(`SELECT %s FROM flow_summaries WHERE %s ORDER BY started_at DESC LIMIT $%d OFFSET $%d`,
+			cols, strings.Join(where, " AND "), idx, idx+1)
+		args = append(args, limit, q.Offset)
+	} else if targetCols, target := store.FlowTimelineTarget(q.Target); len(targetCols) == 1 {
+		// IP literal: a single (network_id, dst_ip, started_at DESC) walk.
+		query = fmt.Sprintf(`SELECT %s FROM flow_summaries WHERE %s AND %s = $%d ORDER BY started_at DESC LIMIT $%d OFFSET $%d`,
+			cols, strings.Join(where, " AND "), targetCols[0], idx, idx+1, idx+2)
+		args = append(args, target, limit, q.Offset)
+	} else {
+		// Domain: one bounded index walk per target column, newest first;
+		// the union of each column's newest limit+offset rows contains the
+		// page (an OR across columns defeats every index).
+		tIdx, nIdx := idx, idx+1
+		args = append(args, target, limit+q.Offset)
+		var branches []string
+		for _, col := range targetCols {
+			branches = append(branches, fmt.Sprintf(`(SELECT id FROM flow_summaries WHERE %s AND %s = $%d ORDER BY started_at DESC LIMIT $%d)`,
+				strings.Join(where, " AND "), col, tIdx, nIdx))
+		}
+		query = fmt.Sprintf(`SELECT %s FROM flow_summaries WHERE id IN (%s) ORDER BY started_at DESC LIMIT $%d OFFSET $%d`,
+			cols, strings.Join(branches, " UNION "), idx+2, idx+3)
+		args = append(args, limit, q.Offset)
+	}
+	return query, args
+}
+
+func (s *Store) ListFlowTimeline(ctx context.Context, q store.FlowTimelineQuery) (out []store.FlowSummaryRecord, err error) {
+	if len(q.NetworkIDs) == 0 {
+		return []store.FlowSummaryRecord{}, nil
+	}
+	start := time.Now()
+	defer func() {
+		store.LogSlowQuery("list_flow_timeline", "postgres", time.Since(start), q.Target != "", len(out), err)
+	}()
+	query, args := flowTimelineSQL(q)
+	rows, err := s.db(ctx).Query(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	out := make([]store.FlowSummaryRecord, 0)
+	out = make([]store.FlowSummaryRecord, 0)
 	for rows.Next() {
 		var r store.FlowSummaryRecord
 		if err := rows.Scan(&r.ID, &r.AgentID, &r.SensorInstanceID, &r.SensorRunID, &r.SensorFlowID, &r.CapturePoint, &r.NetworkID, &r.HostID,

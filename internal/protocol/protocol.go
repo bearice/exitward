@@ -190,6 +190,7 @@ type ExternalSignal struct {
 	Source              string            `json:"source"`      // "suricata" | "crowdsec" | "generic"
 	SignalType          string            `json:"signal_type"` // "ids_alert" | "decision" | "ioc"
 	SrcIP               string            `json:"src_ip,omitempty"`
+	SrcPort             int               `json:"src_port,omitempty"`
 	DstIP               string            `json:"dst_ip,omitempty"`
 	DstPort             int               `json:"dst_port,omitempty"`
 	L4Proto             string            `json:"l4_proto,omitempty"`

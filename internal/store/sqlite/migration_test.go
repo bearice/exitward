@@ -727,3 +727,202 @@ func TestMigration0011PreservesCustomTriggersAndIndexes(t *testing.T) {
 		t.Fatalf("second Migrate changed triggers/indexes: %v", got)
 	}
 }
+
+// openV0011 is a populated database at 0011_k8s_pod_source (0012 not
+// applied) with signal suppressions of both pre-0012 match kinds.
+func openV0011(t *testing.T) *Store {
+	t.Helper()
+	ctx := context.Background()
+	st := openV0010(t)
+	db := st.writer
+	body, err := store.MigrationsFS.ReadFile("migrations/sqlite/0011_k8s_pod_source.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{`PRAGMA foreign_keys = OFF`, string(body), `PRAGMA foreign_keys = ON`} {
+		if _, err := db.ExecContext(ctx, q); err != nil {
+			t.Fatalf("apply 0011: %v", err)
+		}
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO schema_migrations (version, sha256, applied_at) VALUES (?, ?, ?)`,
+		"0011_k8s_pod_source.sql", store.SHA256Hex(body), store.FormatTime(time.Now().UTC())); err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{
+		`INSERT INTO signal_suppressions (id, network_id, source, match_kind, match_value, scope_type, scope_id, target_type, target_value, l4_proto, dst_port, reason, created_by, created_at, expires_at, hit_count, last_hit_at)
+		 VALUES ('s1', 'net-a', 'suricata', 'sid', '2013028', 'host', 'srv-1', 'ip', '203.0.113.9', 'tcp', 443, 'seed', 'test', '2026-12-01T00:00:00.000000Z', '2027-12-01T00:00:00.000000Z', 7, '2026-12-02T00:00:00.000000Z')`,
+		`INSERT INTO signal_suppressions (id, network_id, source, match_kind, match_value, scope_type, scope_id, target_type, target_value, reason, created_by, created_at, revoked_at, revoked_by)
+		 VALUES ('s2', 'net-a', 'crowdsec', 'scenario_exact', 'crowdsecurity/ssh-bf', 'network', 'net-a', 'any', '', 'seed', 'test', '2026-12-01T00:00:00.000000Z', '2026-12-03T00:00:00.000000Z', 'admin')`,
+	} {
+		if _, err := db.ExecContext(ctx, q); err != nil {
+			t.Fatalf("seed suppressions: %v", err)
+		}
+	}
+	return st
+}
+
+const suppressionsDump = `SELECT id || '|' || network_id || '|' || source || '|' || match_kind || '|' || match_value || '|' || scope_type || '|' || scope_id || '|' ||
+	target_type || '|' || target_value || '|' || l4_proto || '|' || dst_port || '|' || reason || '|' || created_by || '|' || created_at || '|' ||
+	COALESCE(expires_at, '-') || '|' || COALESCE(revoked_at, '-') || '|' || revoked_by || '|' || hit_count || '|' || COALESCE(last_hit_at, '-')
+	FROM signal_suppressions ORDER BY id`
+
+// TestMigration0011To0012TriageP1 upgrades a populated 0011 database to
+// 0012_triage_p1_indexes_and_prefix: every suppression row and column
+// survives the signal_suppressions rebuild, signature_prefix inserts succeed,
+// the other CHECKs and both stock indexes are kept, operator-added triggers
+// and indexes survive and still fire, the flow_summaries target indexes
+// exist and are used by the timeline target query, and the upgrade is
+// idempotent.
+func TestMigration0011To0012TriageP1(t *testing.T) {
+	ctx := context.Background()
+	st := openV0011(t)
+	db := st.writer
+	insert := `INSERT INTO signal_suppressions (id, network_id, source, match_kind, match_value, scope_type, scope_id, target_type, reason, created_by, created_at)
+		VALUES (?, 'net-a', 'suricata', ?, ?, 'host', 'srv-1', ?, 'r', 'test', '2026-12-10T00:00:00.000000Z')`
+	if _, err := db.Exec(insert, "p0", "signature_prefix", "ET TOR Known", "any"); err == nil {
+		t.Fatal("signature_prefix accepted before 0012")
+	}
+	for _, q := range []string{
+		`CREATE TABLE sup_audit (id TEXT, kind TEXT)`,
+		`CREATE TRIGGER custom_sup_insert AFTER INSERT ON signal_suppressions BEGIN INSERT INTO sup_audit VALUES (NEW.id, NEW.match_kind); END`,
+		`CREATE INDEX custom_sigsup_scope ON signal_suppressions (scope_type, scope_id)`,
+	} {
+		if _, err := db.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	objects := `SELECT type || ':' || name || ':' || sql FROM sqlite_master WHERE tbl_name = 'signal_suppressions' AND type IN ('index', 'trigger') AND sql IS NOT NULL ORDER BY type, name`
+	beforeObjects := dumpStrings(t, db, objects)
+	before := dumpStrings(t, db, suppressionsDump)
+	if len(before) != 2 {
+		t.Fatalf("seed: %v", before)
+	}
+	if err := st.Migrate(ctx); err != nil {
+		t.Fatalf("Migrate 0011 -> 0012: %v", err)
+	}
+	var n int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM schema_migrations WHERE version = '0012_triage_p1_indexes_and_prefix.sql'`).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("0012 not recorded: n=%d err=%v", n, err)
+	}
+	if got := dumpStrings(t, db, suppressionsDump); strings.Join(got, "\n") != strings.Join(before, "\n") {
+		t.Fatalf("signal_suppressions changed:\nbefore %v\nafter  %v", before, got)
+	}
+	if got := dumpStrings(t, db, objects); strings.Join(got, "\n") != strings.Join(beforeObjects, "\n") {
+		t.Fatalf("triggers/indexes changed:\nbefore %v\nafter  %v", beforeObjects, got)
+	}
+	if got := dumpStrings(t, db, `SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'signal_suppressions' AND name LIKE 'idx_%' ORDER BY name`); strings.Join(got, ",") != "idx_sigsup_expiry,idx_sigsup_match" {
+		t.Fatalf("stock indexes: %v", got)
+	}
+	if got := dumpStrings(t, db, `PRAGMA integrity_check`); len(got) != 1 || got[0] != "ok" {
+		t.Fatalf("integrity_check: %v", got)
+	}
+	if fk := pragmaInt(t, db, "foreign_keys"); fk != 1 {
+		t.Fatalf("PRAGMA foreign_keys = %d after Migrate, want 1", fk)
+	}
+	if _, err := db.Exec(insert, "p1", "signature_prefix", "ET TOR Known Tor Relay", "any"); err != nil {
+		t.Fatalf("signature_prefix insert after 0012: %v", err)
+	}
+	if got := dumpStrings(t, db, `SELECT id || ':' || kind FROM sup_audit`); strings.Join(got, ",") != "p1:signature_prefix" {
+		t.Fatalf("custom trigger did not fire after 0012: %v", got)
+	}
+	for _, bad := range [][]any{
+		{"x1", "regex", ".*", "any"},
+		{"x2", "sid", "1", "everything"},
+		{"p1", "sid", "1", "any"}, // primary key kept
+	} {
+		if _, err := db.Exec(insert, bad...); err == nil {
+			t.Fatalf("constraint missing after 0012: %v", bad)
+		}
+	}
+	if _, err := db.Exec(`INSERT INTO signal_suppressions (id, network_id, source, match_kind, match_value, scope_type, scope_id, target_type, reason, created_by, created_at)
+		VALUES ('x3', 'net-a', 'suricata', 'sid', '1', 'galaxy', 'x', 'any', 'r', 'test', 'a')`); err == nil {
+		t.Fatal("scope_type CHECK missing after 0012")
+	}
+	// The store API reads the upgraded rows.
+	sups, err := st.ListActiveSignalSuppressions(ctx, "net-a", time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids := []string{}
+	for _, s := range sups {
+		ids = append(ids, s.ID+":"+s.MatchKind)
+	}
+	if strings.Join(ids, ",") != "s1:sid,p1:signature_prefix" {
+		t.Fatalf("active suppressions after 0012: %v", ids)
+	}
+
+	// flow_summaries sni / http_host target indexes exist (dst_ip and
+	// matched_domain are covered by 0001's idx_flows_dst / idx_flows_domain).
+	if got := dumpStrings(t, db, `SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'flow_summaries' AND name LIKE 'idx_flow%' ORDER BY name`); strings.Join(got, ",") !=
+		"idx_flow_summaries_net_http_host_started,idx_flow_summaries_net_sni_started,idx_flows_domain,idx_flows_dst,idx_flows_host_time,idx_flows_retention_state" {
+		t.Fatalf("flow_summaries indexes: %v", got)
+	}
+	assertFlowTimelinePlans(t, db)
+
+	if err := st.Migrate(ctx); err != nil {
+		t.Fatalf("second Migrate: %v", err)
+	}
+	if got := dumpStrings(t, db, objects); strings.Join(got, "\n") != strings.Join(beforeObjects, "\n") {
+		t.Fatalf("second Migrate changed triggers/indexes: %v", got)
+	}
+}
+
+func explainPlan(t *testing.T, db *sql.DB, query string, args ...any) string {
+	t.Helper()
+	rows, err := db.Query(`EXPLAIN QUERY PLAN `+query, args...)
+	if err != nil {
+		t.Fatalf("explain: %v\n%s", err, query)
+	}
+	defer rows.Close()
+	var details []string
+	for rows.Next() {
+		var id, parent, notused int
+		var detail string
+		if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
+			t.Fatal(err)
+		}
+		details = append(details, detail)
+	}
+	return strings.Join(details, "\n")
+}
+
+// assertFlowTimelinePlans checks the real ListFlowTimeline SQL: an IP target
+// is a single idx_flows_dst SEARCH, a domain target walks the matched_domain
+// / sni / http_host indexes, and no variant SCANs flow_summaries.
+func assertFlowTimelinePlans(t *testing.T, db *sql.DB) {
+	t.Helper()
+	for _, tc := range []struct {
+		name   string
+		q      store.FlowTimelineQuery
+		want   []string
+		forbid []string
+	}{
+		{"ipv4 target", store.FlowTimelineQuery{NetworkIDs: []string{"net-a"}, Target: "203.0.113.9"},
+			[]string{"SEARCH flow_summaries USING INDEX idx_flows_dst (network_id=? AND dst_ip=?)"}, []string{"sni", "http_host", "matched_domain", "UNION"}},
+		{"ipv6 target with host", store.FlowTimelineQuery{NetworkIDs: []string{"net-a", "net-b"}, HostID: "srv-1", Target: "2001:DB8::9"},
+			[]string{"USING INDEX idx_flows_dst"}, []string{"UNION"}},
+		{"domain target", store.FlowTimelineQuery{NetworkIDs: []string{"net-a"}, Target: "api.example.com", Limit: 20, Offset: 40},
+			[]string{"USING INDEX idx_flows_domain (network_id=? AND matched_domain=?)", "USING INDEX idx_flow_summaries_net_sni_started (network_id=? AND sni=?)",
+				"USING INDEX idx_flow_summaries_net_http_host_started (network_id=? AND http_host=?)"}, []string{"dst_ip"}},
+	} {
+		query, args := flowTimelineSQL(tc.q)
+		plan := explainPlan(t, db, query, args...)
+		if strings.Contains(plan, "SCAN flow_summaries") {
+			t.Fatalf("%s: plan scans flow_summaries:\n%s", tc.name, plan)
+		}
+		for _, w := range tc.want {
+			if !strings.Contains(plan, w) {
+				t.Fatalf("%s: plan lacks %q:\n%s", tc.name, w, plan)
+			}
+		}
+		for _, f := range tc.forbid {
+			if strings.Contains(query, f+" = ?") || (f == "UNION" && strings.Contains(query, "UNION")) {
+				t.Fatalf("%s: query must not filter on %s:\n%s", tc.name, f, query)
+			}
+		}
+	}
+	// Canonical IP form is bound (stored dst_ip values are canonical).
+	if _, args := flowTimelineSQL(store.FlowTimelineQuery{NetworkIDs: []string{"net-a"}, Target: "2001:DB8:0::9"}); args[1] != "2001:db8::9" {
+		t.Fatalf("IP target not canonicalized: %v", args)
+	}
+}

@@ -60,30 +60,22 @@ func (s *Store) correlatedSignals(ctx context.Context, r store.ReviewItemRecord,
 	from, to := store.ReviewSignalWindow(r)
 	base := `SELECT ` + pgSignalCols + ` FROM external_signals
 		WHERE network_id = $1 AND host_id = $2 AND suppressed_by = '' AND observed_at >= $3 AND observed_at <= $4 AND `
-	if target := store.ReviewSignalTarget(r); target != "" {
-		sigs, err := s.querySignals(ctx, base+`(LOWER(BTRIM(indicator)) = $5 OR LOWER(BTRIM(domain)) = $5
+	target := store.ReviewSignalTarget(r)
+	flowID := store.ReviewSensorFlowID(r)
+	if target == "" && flowID == "" {
+		return []store.ExternalSignalRecord{}, store.SignalMatchNone, nil
+	}
+	sigs, err := s.querySignals(ctx, base+`(
+		($5 <> '' AND (LOWER(BTRIM(indicator)) = $5 OR LOWER(BTRIM(domain)) = $5
 			OR LOWER(BTRIM(COALESCE(raw_summary_json->>'dst_ip', ''))) = $5
-			OR LOWER(BTRIM(COALESCE(raw_summary_json->>'domain', ''))) = $5)
-			ORDER BY observed_at DESC, id DESC LIMIT $6`, r.NetworkID, r.HostID, from.UTC(), to.UTC(), target, limit)
-		if err != nil {
-			return nil, "", err
-		}
-		if sigs = store.FilterSignals(r, sigs, store.SignalMatchesTarget); len(sigs) > 0 {
-			return sigs, store.SignalMatchTarget, nil
-		}
+			OR LOWER(BTRIM(COALESCE(raw_summary_json->>'domain', ''))) = $5))
+		OR ($6 <> '' AND sensor_flow_id = $6))
+		ORDER BY observed_at DESC, id DESC LIMIT $7`, r.NetworkID, r.HostID, from.UTC(), to.UTC(), target, flowID, limit)
+	if err != nil {
+		return nil, "", err
 	}
-	if proto := store.ReviewSignalProto(r); proto != "" && r.DstPort > 0 {
-		sigs, err := s.querySignals(ctx, base+`(CASE WHEN jsonb_typeof(raw_summary_json->'dst_port') = 'number' THEN (raw_summary_json->>'dst_port')::numeric END) = $5
-			AND LOWER(BTRIM(COALESCE(raw_summary_json->>'l4_proto', ''))) = $6
-			ORDER BY observed_at DESC, id DESC LIMIT $7`, r.NetworkID, r.HostID, from.UTC(), to.UTC(), r.DstPort, proto, limit)
-		if err != nil {
-			return nil, "", err
-		}
-		if sigs = store.FilterSignals(r, sigs, store.SignalMatchesPort); len(sigs) > 0 {
-			return sigs, store.SignalMatchPort, nil
-		}
-	}
-	return []store.ExternalSignalRecord{}, store.SignalMatchNone, nil
+	sigs = store.FilterSignals(r, sigs, store.SignalMatchesReview)
+	return sigs, store.SignalMatchTier(r, sigs), nil
 }
 
 func (s *Store) querySignals(ctx context.Context, q string, args ...any) ([]store.ExternalSignalRecord, error) {

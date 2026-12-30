@@ -326,7 +326,8 @@ func (s *Store) migrateOnConn(ctx context.Context, conn *sql.Conn, entries []str
 // afterwards in the same transaction. If one cannot be recreated the whole
 // migration rolls back (fail closed).
 var tableRebuildMigrations = map[string]string{
-	"0011_k8s_pod_source.sql": "host_address_bindings",
+	"0011_k8s_pod_source.sql":               "host_address_bindings",
+	"0012_triage_p1_indexes_and_prefix.sql": "signal_suppressions",
 }
 
 type schemaObject struct{ typ, name, sql string }
@@ -995,7 +996,9 @@ func (s *Store) LookupFlowDomain(ctx context.Context, networkID, agentID, sensor
 	return store.PickFlowDomain(sni, httpHost, matched), nil
 }
 
-func (s *Store) LookupPeerFlows(ctx context.Context, q store.PeerFlowQuery) ([]store.FlowSummaryRecord, error) {
+func (s *Store) LookupPeerFlows(ctx context.Context, q store.PeerFlowQuery) (out []store.FlowSummaryRecord, err error) {
+	start := time.Now()
+	defer func() { store.LogSlowQuery("lookup_peer_flows", "sqlite", time.Since(start), false, len(out), err) }()
 	limit := store.NormalizeLimit(q.Limit, 32, 64)
 	// idx_flows_dst (network_id, dst_ip, started_at) bounds the scan.
 	rows, err := s.readExec(ctx).QueryContext(ctx, `
@@ -1010,7 +1013,7 @@ func (s *Store) LookupPeerFlows(ctx context.Context, q store.PeerFlowQuery) ([]s
 		return nil, err
 	}
 	defer rows.Close()
-	out := make([]store.FlowSummaryRecord, 0)
+	out = make([]store.FlowSummaryRecord, 0)
 	for rows.Next() {
 		var r store.FlowSummaryRecord
 		var sAt, eAt string
@@ -1026,20 +1029,14 @@ func (s *Store) LookupPeerFlows(ctx context.Context, q store.PeerFlowQuery) ([]s
 	return out, rows.Err()
 }
 
-func (s *Store) ListFlowTimeline(ctx context.Context, q store.FlowTimelineQuery) ([]store.FlowSummaryRecord, error) {
-	if len(q.NetworkIDs) == 0 {
-		return []store.FlowSummaryRecord{}, nil
-	}
+// flowTimelineSQL builds the flow timeline query for q (len(q.NetworkIDs) > 0).
+func flowTimelineSQL(q store.FlowTimelineQuery) (string, []any) {
 	limit := store.NormalizeLimit(q.Limit, 50, 200)
 	ph, args := inClause(q.NetworkIDs)
 	where := []string{"network_id IN (" + ph + ")"}
 	if q.HostID != "" {
 		where = append(where, "host_id = ?")
 		args = append(args, q.HostID)
-	}
-	if q.Target != "" {
-		where = append(where, "(matched_domain = ? OR sni = ? OR http_host = ? OR dst_ip = ?)")
-		args = append(args, q.Target, q.Target, q.Target, q.Target)
 	}
 	if q.Since != nil {
 		where = append(where, "started_at >= ?")
@@ -1049,18 +1046,48 @@ func (s *Store) ListFlowTimeline(ctx context.Context, q store.FlowTimelineQuery)
 		where = append(where, "started_at <= ?")
 		args = append(args, store.FormatTime(*q.Until))
 	}
-	args = append(args, limit, q.Offset)
-	rows, err := s.readExec(ctx).QueryContext(ctx, `
-		SELECT id, agent_id, sensor_instance_id, sensor_run_id, sensor_flow_id, capture_point, network_id, host_id, src_ip, src_port, dst_ip, l4_proto, dst_port, sni, http_host, matched_domain, app_proto, bytes_out, bytes_in, duration_sec, started_at, ended_at, state
-		FROM flow_summaries
-		WHERE `+strings.Join(where, " AND ")+`
-		ORDER BY started_at DESC
-		LIMIT ? OFFSET ?`, args...)
+	const cols = `id, agent_id, sensor_instance_id, sensor_run_id, sensor_flow_id, capture_point, network_id, host_id, src_ip, src_port, dst_ip, l4_proto, dst_port, sni, http_host, matched_domain, app_proto, bytes_out, bytes_in, duration_sec, started_at, ended_at, state`
+	var query string
+	var qargs []any
+	if q.Target == "" {
+		query = `SELECT ` + cols + ` FROM flow_summaries WHERE ` + strings.Join(where, " AND ") + ` ORDER BY started_at DESC LIMIT ? OFFSET ?`
+		qargs = append(args, limit, q.Offset)
+	} else if targetCols, target := store.FlowTimelineTarget(q.Target); len(targetCols) == 1 {
+		// IP literal: a single (network_id, dst_ip, started_at DESC) walk.
+		query = `SELECT ` + cols + ` FROM flow_summaries WHERE ` + strings.Join(where, " AND ") + ` AND ` + targetCols[0] + ` = ? ORDER BY started_at DESC LIMIT ? OFFSET ?`
+		qargs = append(args, target, limit, q.Offset)
+	} else {
+		// Domain: one bounded index walk per target column, newest first;
+		// the union of each column's newest limit+offset rows contains the
+		// page. A single OR predicate would make SQLite scan every flow of
+		// the network.
+		var branches []string
+		for _, col := range targetCols {
+			branches = append(branches, `SELECT id FROM (SELECT id FROM flow_summaries WHERE `+strings.Join(where, " AND ")+` AND `+col+` = ? ORDER BY started_at DESC LIMIT ?)`)
+			qargs = append(qargs, args...)
+			qargs = append(qargs, target, limit+q.Offset)
+		}
+		query = `SELECT ` + cols + ` FROM flow_summaries WHERE id IN (` + strings.Join(branches, " UNION ") + `) ORDER BY started_at DESC LIMIT ? OFFSET ?`
+		qargs = append(qargs, limit, q.Offset)
+	}
+	return query, qargs
+}
+
+func (s *Store) ListFlowTimeline(ctx context.Context, q store.FlowTimelineQuery) (out []store.FlowSummaryRecord, err error) {
+	if len(q.NetworkIDs) == 0 {
+		return []store.FlowSummaryRecord{}, nil
+	}
+	start := time.Now()
+	defer func() {
+		store.LogSlowQuery("list_flow_timeline", "sqlite", time.Since(start), q.Target != "", len(out), err)
+	}()
+	query, qargs := flowTimelineSQL(q)
+	rows, err := s.readExec(ctx).QueryContext(ctx, query, qargs...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	out := make([]store.FlowSummaryRecord, 0)
+	out = make([]store.FlowSummaryRecord, 0)
 	for rows.Next() {
 		var r store.FlowSummaryRecord
 		var sAt, eAt string

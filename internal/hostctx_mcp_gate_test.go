@@ -760,8 +760,8 @@ func runReviewErgonomicsGate(t *testing.T, st store.Store) {
 	portReview := seed("ws-1", "198.51.100.199", 9999, []string{"raw_ip"}, 40, `{}`, at, 1)
 	d = e.mustMCP(t, "reader-secret", "get_review_detail", map[string]any{"review_item_id": portReview.ID})
 	ds = d["external_signals"].([]any)
-	if d["external_signals_match"] != "port" || len(ds) != 1 || ds[0].(map[string]any)["source_event_id"] != "unrelated" {
-		t.Fatalf("port-correlated signals: match=%v %v", d["external_signals_match"], ds)
+	if d["external_signals_match"] != "none" || len(ds) != 0 {
+		t.Fatalf("port-only correlation must be gone (#26): match=%v %v", d["external_signals_match"], ds)
 	}
 	noneReview := seed("ws-1", "198.51.100.198", 5353, []string{"raw_ip"}, 40, `{}`, at, 1)
 	d = e.mustMCP(t, "reader-secret", "get_review_detail", map[string]any{"review_item_id": noneReview.ID})

@@ -411,14 +411,17 @@ func (s *Server) executeTool(ctx context.Context, p *authz.Principal, name strin
 			}
 			nets = []string{a.NetworkID}
 		}
-		flows, err := s.store.ListFlowTimeline(ctx, store.FlowTimelineQuery{
+		flows, err := store.ListFlowTimelineBounded(ctx, s.store, store.FlowTimelineQuery{
 			NetworkIDs: nets,
 			HostID:     a.HostID,
 			Target:     a.Target,
 			Limit:      a.Limit,
 			Offset:     a.Offset,
-		})
-		return map[string]any{"flows": flows}, err
+		}, store.FlowTimelineReadTimeout)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"flows": flows}, nil
 
 	case "explain_decision":
 		var a struct {

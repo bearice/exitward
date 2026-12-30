@@ -181,6 +181,10 @@ func TestFollowerStartAtEndAndAlertEgressFiltering(t *testing.T) {
 	if len(evs) != 1 || evs[0].Kind != protocol.EventKindExternalSignal || evs[0].Signal.Indicator != "203.0.113.50" || evs[0].Signal.Metadata["sid"] != "900123" {
 		t.Fatalf("expected only external alert with sid=900123, got %+v", evs)
 	}
+	// src_port is carried so the server can normalize response-direction alerts.
+	if evs[0].Signal.SrcPort != 51000 || evs[0].Signal.DstPort != 443 {
+		t.Fatalf("alert ports: src=%d dst=%d", evs[0].Signal.SrcPort, evs[0].Signal.DstPort)
+	}
 }
 
 func TestParseAlertL7DomainExtraction(t *testing.T) {
