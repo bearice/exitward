@@ -1710,13 +1710,72 @@
     return dataTable({ id: compact ? 'flows-compact' : 'flows', rows, columns: cols, empty: 'No flows recorded', onRow: r => showFlowDetail(r, { back }) });
   }
 
+  // ------------------------------------------------------------------ overview: system stats (Issue #27)
+  // Egress bytes · last 24h: the server's SQL-aggregated hourly buckets
+  // (GET /api/v1/system/stats egress_24h); without them, the legacy estimate
+  // from the most recent flow sample.
+  function egressCard(stats, flows) {
+    const series = stats && Array.isArray(stats.egress_24h) && stats.egress_24h.length ? stats.egress_24h : null;
+    let buckets, caption;
+    if (series) {
+      buckets = series.map(b => Number(b.bytes_out) || 0);
+      const out = buckets.reduce((a, b) => a + b, 0);
+      const cnt = series.reduce((a, b) => a + (Number(b.flow_count) || 0), 0);
+      caption = `${fmtBytes(out)} out · ${fmtNum(cnt)} flows in the last 24h (hourly, all matching flows).`;
+    } else {
+      const now = Date.now();
+      buckets = new Array(24).fill(0);
+      for (const f of flows) {
+        const t = parseTs(f.started_at);
+        if (!t) continue;
+        const age = Math.floor((now - t) / 3600000);
+        if (age >= 0 && age < 24) buckets[23 - age] += f.bytes_out || 0;
+      }
+      caption = `Estimated from the ${fmtNum(flows.length)} most recent flows (server stats unavailable).`;
+    }
+    const chart = sparkline(buckets, ['-24h', '-18h', '-12h', '-6h', 'now']);
+    if (series) chart.setAttribute('title', `${fmtAbs(series[0].hour)} → ${fmtAbs(series[series.length - 1].hour)}`);
+    return h('section', { class: 'card', id: 'egressCard' },
+      h('div', { class: 'card-head' }, h('h3', null, 'Egress bytes · last 24h')),
+      h('div', { class: 'card-body' }, chart,
+        h('div', { class: 'muted small egress-caption', style: { marginTop: '6px' } }, caption)));
+  }
+  // Compact server / database card: driver + size (+WAL), Go memory,
+  // goroutines, uptime and network-scoped row counts.
+  function systemStatsCard(stats) {
+    if (!stats || !stats.server || !stats.database) return card('System', emptyState('System stats unavailable'));
+    const srv = stats.server, db = stats.database, c = db.counts || {};
+    const size = h('span', null, h('b', null, db.driver || '—'), ' · ', fmtBytes(db.size_bytes),
+      Number(db.wal_bytes) > 0 ? h('span', { class: 'muted' }, ` + ${fmtBytes(db.wal_bytes)} WAL`) : null);
+    const mem = h('span', null, fmtBytes(srv.heap_alloc_bytes), h('span', { class: 'muted' }, ' heap · '), fmtBytes(srv.sys_bytes), h('span', { class: 'muted' }, ' sys'));
+    const tile = (label, v) => h('div', { title: `${label}: ${fmtNum(v)}` }, h('b', null, fmtNum(v)), h('span', null, label));
+    return h('section', { class: 'card sys-stats', id: 'sysStatsCard' },
+      h('div', { class: 'card-head' }, h('h3', null, 'System'), h('span', { class: 'spacer' }),
+        h('span', { class: 'muted small', title: srv.go_version || '' }, srv.go_version || '')),
+      h('div', { class: 'card-body' },
+        kv([
+          ['Database', size],
+          ['Memory', mem],
+          ['Goroutines', fmtNum(srv.goroutines)],
+          ['Uptime', h('span', { title: 'Started ' + fmtAbs(srv.started_at) }, fmtDur(srv.uptime_sec))],
+        ]),
+        h('div', { class: 'sys-counts' },
+          tile('Hosts', c.hosts), tile('Baselines', c.baselines), tile('Flows', c.flows), tile('Open reviews', c.open_reviews))));
+  }
+
   // ------------------------------------------------------------------ views
   async function viewOverview({ signal }) {
-    const [reviews, hostsData, gwData, flows] = await Promise.all([
+    const [reviews, hostsData, gwData, flows, stats] = await Promise.all([
       apiAll('/api/v1/reviews', 'items', netParam(), 1000, signal),
       api('/api/v1/hosts', { limit: PAGE_MAX }, signal),
       api('/api/v1/gateways', null, signal),
       apiAll('/api/v1/flows', 'flows', netParam(), 600, signal),
+      // Optional: an older server (or a transient error) degrades to the
+      // flow-sample chart; only an auth failure propagates.
+      api('/api/v1/system/stats', netParam(), signal).catch(err => {
+        if (err instanceof AuthError || (err && err.name === 'AbortError')) throw err;
+        return null;
+      }),
     ]);
     recordHosts(hostsData.hosts, { complete: true });
     const hosts = (hostsData.hosts || []).filter(inNet);
@@ -1761,18 +1820,8 @@
       topN(countBy(open, r => r.trigger_reasons || []), 8).map(i => ({ ...i, color: `var(--${(REASON_STYLE[i.name] || 'b-info').slice(2) === 'info' ? 'accent' : (REASON_STYLE[i.name] || 'b-info').slice(2)})` })),
       { onClick: i => go('reviews', { reason: i.name }) }));
 
-    // Egress activity over last 24h, hourly
-    const now = Date.now();
-    const buckets = new Array(24).fill(0);
-    for (const f of flows) {
-      const t = parseTs(f.started_at);
-      if (!t) continue;
-      const age = Math.floor((now - t) / 3600000);
-      if (age >= 0 && age < 24) buckets[23 - age] += f.bytes_out || 0;
-    }
-    const activity = card('Egress bytes · last 24h', h('div', null,
-      sparkline(buckets, ['-24h', '-18h', '-12h', '-6h', 'now']),
-      h('div', { class: 'muted small', style: { marginTop: '6px' } }, `Based on the ${fmtNum(flows.length)} most recent flows.`)));
+    const activity = egressCard(stats, flows);
+    const sysCard = systemStatsCard(stats);
 
     const destBytes = new Map();
     for (const f of flows) {
@@ -1800,7 +1849,7 @@
     })) : emptyState('No gateway agents have reported yet'));
 
     return h('div', null, kpis,
-      h('div', { class: 'grid cols-3' }, topCard, h('div', { class: 'grid' }, riskCard, gwCard)),
+      h('div', { class: 'grid cols-3' }, topCard, h('div', { class: 'grid' }, riskCard, gwCard, sysCard)),
       h('div', { class: 'grid cols-2 section-gap' }, activity, reasonCard),
       h('div', { class: 'grid cols-2 section-gap' }, topDest, hostPending));
   }
@@ -2922,6 +2971,22 @@
   $('#drawerBackdrop').addEventListener('click', closeDrawer);
   $('#modalBackdrop').addEventListener('click', dismissModal);
 
+  // Collapsible sidebar (desktop icon rail); persisted per device.
+  const SIDEBAR_KEY = 'exitward_sidebar_collapsed';
+  function applySidebarCollapsed(on, { persist = true } = {}) {
+    $('#shell').classList.toggle('sidebar-collapsed', !!on);
+    const btn = $('#sidebarToggle');
+    const label = on ? 'Expand sidebar' : 'Collapse sidebar';
+    btn.textContent = on ? '»' : '«';
+    btn.setAttribute('title', label + ' ([)');
+    btn.setAttribute('aria-label', label);
+    btn.setAttribute('aria-expanded', on ? 'false' : 'true');
+    if (persist) localStorage.setItem(SIDEBAR_KEY, on ? '1' : '0');
+  }
+  const toggleSidebar = () => applySidebarCollapsed(!$('#shell').classList.contains('sidebar-collapsed'));
+  applySidebarCollapsed(localStorage.getItem(SIDEBAR_KEY) === '1', { persist: false });
+  $('#sidebarToggle').addEventListener('click', toggleSidebar);
+
   function applyTheme(t) {
     document.documentElement.dataset.theme = t;
     localStorage.setItem('exitward_theme', t);
@@ -2936,6 +3001,7 @@
     if (typing || e.metaKey || e.ctrlKey || e.altKey || !state.token) return;
     if (e.key === '/') { const s = $('#viewSearch'); if (s) { e.preventDefault(); s.focus(); s.select?.(); } }
     else if (e.key === 'r') { render({ silent: true }); refreshMeta(); }
+    else if (e.key === '[') toggleSidebar();
     else if (KEY_ROUTES[e.key]) go(KEY_ROUTES[e.key]);
   });
   setInterval(updateLastUpdated, 15000);
@@ -2947,7 +3013,7 @@
       hostContextModal, hostContextView, viewReviews, viewHosts, reviewBaseQuery, groupDrillQuery, groupFilterParams, bulkFilterRequest, state, onNetworkChange,
       setParams, buildHash, showReview, closeDrawer, hostInventoryControl, deleteHostFlow, confirmDeleteHost, hostBootstrapControl, bootstrapAllowlist, viewGateways,
       recordHosts, ensureHostNames, hostLabel, hostText, hostPrimarySecondary, scopeCell, reviewTable, flowTable, impactList, confirmMerge, confirmProtected,
-      viewFlows, viewPolicies, viewSuppressions, viewOverview, suppressSIDModal,
+      viewFlows, viewPolicies, viewSuppressions, viewOverview, suppressSIDModal, egressCard, systemStatsCard, applySidebarCollapsed, toggleSidebar,
       showRecordDrawer, showFlowDetail, showBaselineDetail, hostBaselines, hostFlows, exemptionsCard, viewAudit, viewTriageRules, dataTable, fromInteractive,
     });
   }

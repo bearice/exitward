@@ -85,6 +85,14 @@ type Store interface {
 	LookupPeerFlows(ctx context.Context, q PeerFlowQuery) ([]FlowSummaryRecord, error)
 	ListFlowTimeline(ctx context.Context, q FlowTimelineQuery) ([]FlowSummaryRecord, error)
 
+	// DatabaseStats reports the on-disk database size (driver specific) and
+	// row counts scoped to networkIDs (zero counts for an empty scope).
+	DatabaseStats(ctx context.Context, networkIDs []string) (DatabaseStats, error)
+	// EgressHourly aggregates flow_summaries of networkIDs started at or
+	// after since into UTC hourly buckets (sparse, oldest first); use
+	// FillHourlyBuckets to obtain a dense, zero-filled series.
+	EgressHourly(ctx context.Context, networkIDs []string, since time.Time) ([]EgressHourBucket, error)
+
 	InsertExternalSignal(ctx context.Context, s ExternalSignalRecord) (inserted bool, err error)
 	// ListExternalSignalsForHost omits suppressed signals unless includeSuppressed is set.
 	ListExternalSignalsForHost(ctx context.Context, networkID, hostID string, limit int, includeSuppressed bool) ([]ExternalSignalRecord, error)

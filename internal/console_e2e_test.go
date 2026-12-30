@@ -52,6 +52,22 @@ func TestConsoleHostContextForm(t *testing.T) {
 	}
 }
 
+// TestConsoleSystemStatsSidebar runs the headless Issue #27 regression
+// (Overview egress_24h chart + System card, fallback, sidebar collapse).
+func TestConsoleSystemStatsSidebar(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not installed; skipping console system stats test")
+	}
+	out, err := exec.Command(node, filepath.Join("web", "system_stats_sidebar_test.mjs")).CombinedOutput()
+	if err != nil {
+		t.Fatalf("node internal/web/system_stats_sidebar_test.mjs: %v\n%s", err, out)
+	}
+	if !strings.Contains(string(out), "system_stats_sidebar_test: ok") {
+		t.Fatalf("unexpected system stats UI test output: %s", out)
+	}
+}
+
 // TestConsoleReviewGroupsUI runs the headless group_by Console regression
 // (grouped Review Inbox: query contract, Expand, stale-render abort, Filter,
 // Dismiss group… with cap note, dry-run and 428; Hosts Group by Role).
