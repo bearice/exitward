@@ -43,6 +43,11 @@
     lastUpdated: null,
     sort: {},
     me: null,
+    // `${network_id}/${host_id}` -> display_name, filled from every
+    // /api/v1/hosts response so views can label hosts by name (Issue #22).
+    hostNames: new Map(),
+    hostNamesAt: 0,
+    hostNamesLoading: null,
   };
 
   const $ = (sel, root = document) => root.querySelector(sel);
@@ -239,6 +244,63 @@
     if (!res.ok) throw new ApiError(res.status, data);
     return data;
   }
+  // ------------------------------------------------------------------ host display names
+  const hostKey = (netId, hostId) => `${netId || ''}/${hostId || ''}`;
+  // Records display names from a hosts response. `complete` marks an
+  // unfiltered load, which satisfies ensureHostNames for this refresh cycle.
+  function recordHosts(hosts, { complete = false } = {}) {
+    for (const x of hosts || []) {
+      if (!x || !x.id) continue;
+      const k = hostKey(x.network_id, x.id);
+      if (typeof x.display_name === 'string' && x.display_name.trim()) state.hostNames.set(k, x.display_name);
+      else state.hostNames.delete(k);
+    }
+    if (complete) state.hostNamesAt = Date.now();
+  }
+  // Lazily loads host names for views that never fetch hosts themselves.
+  // Never rejects: a failure only means rows fall back to raw host ids.
+  async function ensureHostNames(signal) {
+    if (state.hostNamesAt && Date.now() - state.hostNamesAt < REFRESH_MS) return;
+    if (!state.hostNamesLoading) {
+      state.hostNamesLoading = api('/api/v1/hosts', { limit: PAGE_MAX }, signal)
+        .then(d => recordHosts(d && d.hosts, { complete: true }), () => {})
+        .finally(() => { state.hostNamesLoading = null; });
+    }
+    await state.hostNamesLoading;
+  }
+  function hostLabel(netId, hostId) {
+    const name = state.hostNames.get(hostKey(netId, hostId));
+    return typeof name === 'string' && name.trim() ? name : (hostId || '');
+  }
+  // Plain-text form for modal copy: "name (id)", or just the id.
+  function hostText(netId, hostId) {
+    const label = hostLabel(netId, hostId);
+    return label && label !== hostId ? `${label} (${hostId})` : (hostId || '');
+  }
+  // Table/detail cell: display name as primary text (raw id in title) and the
+  // compact monospace id as secondary text only when they differ. Rendered
+  // through h()/text nodes only.
+  function hostPrimarySecondary(netId, hostId, { href, extra } = {}) {
+    const label = hostLabel(netId, hostId) || '—';
+    const primary = h('div', { class: 'primary', title: hostId || null },
+      href ? h('a', { href, onclick: e => e.stopPropagation() }, label) : label);
+    return h('div', { class: 'host-cell' }, primary,
+      hostId && label !== hostId ? h('div', { class: 'secondary mono host-id' }, hostId) : null,
+      extra ? h('div', { class: 'secondary' }, extra) : null);
+  }
+  // Scope cell for policies / suppressions / exemptions.
+  function scopeCell(r) {
+    const id = r.scope_id || '';
+    if (r.scope_type === 'host' && id) {
+      const label = hostLabel(r.network_id, id);
+      return h('div', null, h('div', null, r.scope_type),
+        h('div', { class: 'secondary', title: id }, label + ' @ ' + r.network_id),
+        label !== id ? h('div', { class: 'secondary mono host-id' }, id) : null);
+    }
+    return h('div', null, h('div', null, r.scope_type), h('div', { class: 'secondary' }, (id || '—') + ' @ ' + r.network_id));
+  }
+  const scopeText = r => r.scope_type === 'host' && r.scope_id ? hostText(r.network_id, r.scope_id) : (r.scope_id || '');
+
   const can = cap => !!(state.me && (state.me.capabilities || []).includes(cap));
   const canWrite = () => !!(state.me && state.me.features && state.me.features.policy_writes);
   async function loadWhoAmI() {
@@ -257,10 +319,11 @@
     $('#modal').hidden = false; $('#modalBackdrop').hidden = false;
   }
   function impactList(pv) {
+    const label = id => hostLabel(pv.network_id, id);
     const rows = (pv.affected_hosts || []).slice(0, 25);
     if (!rows.length) return h('div', { class: 'muted small' }, 'No host verdicts change.');
     return h('div', { class: 'impact' }, rows.map(x => h('div', { class: 'impact-row' },
-      h('b', null, x.host_id), x.protected ? badge('protected', 'b-high') : null, x.indirect ? badge('indirect', 'b-mute') : null,
+      h('b', { title: x.host_id }, label(x.host_id)), label(x.host_id) !== x.host_id ? h('span', { class: 'mono muted' }, x.host_id) : null, x.protected ? badge('protected', 'b-high') : null, x.indirect ? badge('indirect', 'b-mute') : null,
       x.mode_before || x.mode_after ? h('span', { class: 'mono' }, `mode ${x.mode_before || '—'} → ${x.mode_after || '—'}`) : null,
       x.probe_target ? h('span', { class: 'mono muted' }, x.probe_target) : null,
       x.verdict_before || x.verdict_after ? h('span', { class: 'mono' }, `${x.verdict_before || '—'} → ${x.verdict_after || '—'}`) : null)),
@@ -278,8 +341,8 @@
       openModal(
         h('h3', null, 'Confirm change affecting protected hosts'),
         h('div', { class: 'warn' }, isSuppressionOp(pv.operation)
-          ? `This ${pv.operation} affects protected scope(s): ${(pv.protected_hosts || []).join(', ')}.`
-          : `This ${pv.operation} changes the desired policy for protected host(s): ${(pv.protected_hosts || []).join(', ')}.`),
+          ? `This ${pv.operation} affects protected scope(s): ${(pv.protected_hosts || []).map(x => hostText(pv.network_id, x)).join(', ')}.`
+          : `This ${pv.operation} changes the desired policy for protected host(s): ${(pv.protected_hosts || []).map(x => hostText(pv.network_id, x)).join(', ')}.`),
         h('div', null, pv.summary || ''),
         isSuppressionOp(pv.operation) ? null : section('Affected hosts', impactList(pv)),
         h('div', { class: 'muted small' }, `State version ${pv.state_version}. The confirmation is single-use, bound to this exact operation and state, and expires ${pv.confirmation_expires_at ? fmtRel(pv.confirmation_expires_at) : 'soon'}. ${isSuppressionOp(pv.operation) ? (/signal_suppression/.test(pv.operation) ? SUPPRESS_NOTE : TRIAGE_NOTE) : DESIRED_NOTE + '.'}`),
@@ -423,13 +486,21 @@
       })));
       const tbody = h('tbody', null, data.map(r => h('tr', {
         class: (onRow ? 'clickable ' : '') + (selected && selected(r) ? 'sel' : ''),
-        onclick: onRow ? () => onRow(r) : null,
+        onclick: onRow ? e => { if (!fromInteractive(e)) onRow(r); } : null,
       }, columns.map(c => h('td', { class: (c.num ? 'num ' : '') + (c.cls || '') }, c.render ? c.render(r) : r[c.key])))));
       wrap.replaceChildren(h('table', null, thead, tbody));
       if (!data.length) wrap.appendChild(emptyState(empty));
     };
     draw();
     return wrap;
+  }
+  // Clicks on controls inside a clickable row never open the row drawer.
+  const INTERACTIVE = 'a, button, input, select, textarea, label, summary, details, .copy';
+  function fromInteractive(e) {
+    for (let n = e && e.target; n && n.tagName !== 'TR'; n = n.parentNode) {
+      if (typeof n.matches === 'function' && n.matches(INTERACTIVE)) return true;
+    }
+    return false;
   }
   function emptyState(msg, icon = '∅') {
     return h('div', { class: 'empty' }, h('div', { class: 'big' }, icon), msg);
@@ -488,7 +559,10 @@
   }
 
   // ------------------------------------------------------------------ drawer
-  function openDrawer(titleNode, bodyNode) {
+  // clearParams: route params owned by this drawer, dropped when it closes
+  // (record drawers own none, so e.g. the Flows host filter survives).
+  function openDrawer(titleNode, bodyNode, { clearParams = ['review', 'host'] } = {}) {
+    state.drawerParams = clearParams;
     $('#drawerTitle').replaceChildren(titleNode);
     $('#drawerBody').replaceChildren(bodyNode);
     $('#drawer').hidden = false;
@@ -500,13 +574,233 @@
     $('#drawer').hidden = true;
     $('#drawerBackdrop').hidden = true;
     if (state.drawerController) state.drawerController.abort();
-    setParams({ review: '', host: '' });
+    const owned = state.drawerParams || ['review', 'host'];
+    if (owned.length) setParams(Object.fromEntries(owned.map(k => [k, ''])));
     document.querySelectorAll('tr.sel').forEach(tr => tr.classList.remove('sel'));
   }
   function kv(pairs) {
     return h('dl', { class: 'kv' }, pairs.filter(Boolean).map(([k, v]) => [h('dt', null, k), h('dd', null, v ?? '—')]));
   }
   const section = (title, ...body) => h('div', { class: 'section' }, h('h4', null, title), ...body);
+
+  // ------------------------------------------------------------------ record detail drawers
+  const blank = v => v === null || v === undefined || v === '';
+  const dText = v => (blank(v) ? '—' : String(v));
+  const dMono = v => (blank(v) ? '—' : h('span', { class: 'mono' }, String(v)));
+  const dTime = ts => (ts ? h('span', null, fmtAbs(ts), ' ', h('span', { class: 'muted' }, '(' + fmtRel(ts) + ')')) : '—');
+  const dCopy = v => (blank(v) ? '—' : copyable(String(v)));
+  const hostHref = (netId, hostId) => buildHash('hosts', { host: netId + '/' + hostId });
+  // Full scope value; host scopes show display_name with the raw id.
+  function scopeDetail(r) {
+    if (r.scope_type === 'host' && r.scope_id) {
+      return h('div', null, h('div', { class: 'muted small' }, 'host'),
+        hostPrimarySecondary(r.network_id, r.scope_id, { href: hostHref(r.network_id, r.scope_id) }));
+    }
+    return h('span', null, r.scope_type || '—', ' ', r.scope_id ? h('span', { class: 'mono' }, r.scope_id) : null);
+  }
+  // Generic read-only detail drawer: full untruncated key/value rows plus
+  // the escaped raw JSON. Everything renders through h()/text nodes; the JSON
+  // viewer HTML-escapes before highlighting.
+  function showRecordDrawer(title, kvRows, rawObj, { actions, subtitle, sections = [], clearParams = [] } = {}) {
+    if (state.drawerController) state.drawerController.abort();
+    state.drawerController = null;
+    const titleNode = title instanceof Node ? title
+      : h('div', null, h('h2', { class: 'record-title', title: String(title ?? '') }, dText(title)),
+        subtitle ? (subtitle instanceof Node ? subtitle : h('div', { class: 'muted small mono' }, String(subtitle))) : null);
+    const acts = [].concat(actions || []).filter(Boolean);
+    const body = h('div', { class: 'record-drawer', style: { display: 'grid', gap: '18px' } },
+      acts.length ? h('div', { class: 'links' }, acts) : null,
+      section('Details', kv(kvRows || [])),
+      ...sections.filter(Boolean),
+      rawObj === undefined ? null : section('Raw record', jsonView(rawObj ?? null)));
+    openDrawer(titleNode, body, { clearParams });
+    return body;
+  }
+  // Optional "back" (e.g. to the host drawer a row was opened from).
+  const backAction = back => back ? h('button', { class: 'btn btn-sm', onclick: back.fn }, '← ' + back.label) : null;
+  const flowDest = f => f.matched_domain || f.sni || f.http_host || f.dst_ip;
+
+  function showFlowDetail(f, { back } = {}) {
+    const name = f.matched_domain || f.sni || f.http_host;
+    return showRecordDrawer(flowDest(f) || 'Flow', [
+      ['Host', f.host_id ? hostPrimarySecondary(f.network_id, f.host_id, { href: hostHref(f.network_id, f.host_id), extra: '@ ' + f.network_id }) : '—'],
+      ['Network', dText(f.network_id)],
+      ['Source', dMono(`${f.src_ip}:${f.src_port}`)],
+      ['Destination', dMono(`${f.dst_ip}:${f.dst_port}`)],
+      ['5-tuple', dMono(`${f.l4_proto || '?'} ${f.src_ip}:${f.src_port} → ${f.dst_ip}:${f.dst_port}`)],
+      ['Protocol', h('span', null, tag(f.l4_proto || '—'), f.app_proto ? tag(f.app_proto) : null)],
+      ['Matched domain', dMono(f.matched_domain)],
+      ['SNI', dMono(f.sni)],
+      ['HTTP host', dMono(f.http_host)],
+      !name && ['Destination type', badge('raw IP', 'b-high')],
+      ['Bytes out', f.bytes_out != null ? `${fmtBytes(f.bytes_out)} (${fmtNum(f.bytes_out)} B)` : '—'],
+      ['Bytes in', f.bytes_in != null ? `${fmtBytes(f.bytes_in)} (${fmtNum(f.bytes_in)} B)` : '—'],
+      (f.packets_out != null || f.packets_in != null) && ['Packets', `${fmtNum(f.packets_out || 0)} out / ${fmtNum(f.packets_in || 0)} in`],
+      ['Duration', f.duration_sec != null ? fmtDur(f.duration_sec) : '—'],
+      ['State', f.state ? badge(f.state, 'b-mute') : '—'],
+      ['Started', dTime(f.started_at)],
+      ['Ended', dTime(f.ended_at)],
+      ['Capture point', dText(f.capture_point)],
+      ['Agent', dMono(f.agent_id)],
+      (f.sensor_instance_id || f.sensor_run_id || f.sensor_flow_id) && ['Sensor', dMono([f.sensor_instance_id, f.sensor_run_id, f.sensor_flow_id].filter(Boolean).join(' / '))],
+      ['Flow ID', dCopy(f.id)],
+    ], f, {
+      subtitle: `${f.l4_proto || ''}/${f.dst_port} · ${hostText(f.network_id, f.host_id)}`,
+      clearParams: back ? ['host'] : [],
+      actions: [backAction(back),
+        f.host_id ? h('a', { class: 'btn btn-sm', href: hostHref(f.network_id, f.host_id) }, 'Host details') : null,
+        name ? h('a', { class: 'btn btn-sm', href: buildHash('flows', { target: name, net: f.network_id }) }, 'Flows to target') : null],
+    });
+  }
+
+  function showBaselineDetail(b, { back } = {}) {
+    const enrich = b.enrichment || b.rdap || b.asn ? [
+      b.asn && ['ASN', dMono(typeof b.asn === 'object' ? JSON.stringify(b.asn) : b.asn)],
+      b.rdap && ['RDAP', typeof b.rdap === 'object' ? jsonView(b.rdap) : dText(b.rdap)],
+      b.enrichment && ['Enrichment', typeof b.enrichment === 'object' ? jsonView(b.enrichment) : dText(b.enrichment)],
+    ] : [];
+    return showRecordDrawer(b.target || 'Baseline', [
+      ['Target', dMono(b.target)],
+      ['Target type', dText(b.target_type)],
+      ['eTLD+1', dMono(b.etld_plus_one)],
+      ['Proto / port', dMono(`${b.l4_proto || 'any'}/${b.dst_port}`)],
+      ['Signal sources', String(b.signal_sources || '').split(/[,\s]+/).filter(Boolean).length ? h('span', null, String(b.signal_sources).split(/[,\s]+/).filter(Boolean).map(tag)) : '—'],
+      ['Hits', fmtNum(b.hit_count || 0)],
+      ['Bytes out', b.bytes_out_total != null ? `${fmtBytes(b.bytes_out_total)} (${fmtNum(b.bytes_out_total)} B)` : '—'],
+      ['Bytes in', b.bytes_in_total != null ? `${fmtBytes(b.bytes_in_total)} (${fmtNum(b.bytes_in_total)} B)` : '—'],
+      b.max_flow_duration_sec != null && ['Longest flow', fmtDur(b.max_flow_duration_sec)],
+      ['Beacon score', b.beacon_score ? Number(b.beacon_score).toFixed(3) : '—'],
+      b.exempt_only != null && ['Exempt only', b.exempt_only ? 'yes' : 'no'],
+      ['First seen', dTime(b.first_seen)],
+      ['Last seen', dTime(b.last_seen)],
+      b.host_id && ['Host', hostPrimarySecondary(b.network_id, b.host_id, { extra: '@ ' + b.network_id })],
+      ...enrich,
+      ['Baseline ID', dCopy(b.id)],
+    ], b, { subtitle: b.target_type, clearParams: back ? ['host'] : [], actions: [backAction(back)] });
+  }
+
+  function showPolicyDetail(r, stateBadge) {
+    return showRecordDrawer(r.pattern || 'Policy rule', [
+      ['Action', actionBadge(r.action)],
+      ['Pattern', dMono(r.pattern)],
+      ['Match type', dText(r.match_type)],
+      ['Proto / port', r.l4_proto || r.dst_port ? dMono(`${r.l4_proto || 'any'}/${r.dst_port || '*'}`) : 'any'],
+      ['Scope', scopeDetail(r)],
+      ['Network', dText(r.network_id)],
+      ['Kind', dText(r.kind)],
+      ['State', stateBadge ? stateBadge(r) : '—'],
+      ['Enabled', r.enabled ? 'yes' : 'no'],
+      ['Expires', r.expires_at ? dTime(r.expires_at) : 'never'],
+      r.expired_at && ['Expired', dTime(r.expired_at)],
+      r.revoked_at && ['Revoked', dTime(r.revoked_at)],
+      ['Reason', dText(r.reason)],
+      ['Created by', dText(r.created_by)],
+      ['Created', dTime(r.created_at)],
+      r.review_item_id && ['Review item', h('a', { href: buildHash('reviews', { review: r.review_item_id, status: 'all' }) }, r.review_item_id)],
+      ['Rule ID', dCopy(r.id)],
+    ], r, { subtitle: `${r.action} · ${r.scope_type} ${scopeText(r)}` });
+  }
+
+  function showSuppressionDetail(r) {
+    return showRecordDrawer((r.match_kind === 'sid' ? 'SID ' : '') + r.match_value, [
+      ['Source', dText(r.source)],
+      ['Match kind', dText(r.match_kind)],
+      ['Match value', dMono(r.match_value)],
+      ['Scope', scopeDetail(r)],
+      ['Network', dText(r.network_id)],
+      ['Target type', dText(r.target_type)],
+      ['Target value', r.target_value ? dMono(r.target_value) : 'any'],
+      (r.l4_proto || r.dst_port) && ['Proto / port', dMono(`${r.l4_proto || 'any'}/${r.dst_port || '*'}`)],
+      ['State', suppressionState(r)],
+      ['Expires', r.expires_at ? dTime(r.expires_at) : 'never (permanent)'],
+      r.revoked_at && ['Revoked', h('span', null, dTime(r.revoked_at), r.revoked_by ? ' by ' + r.revoked_by : '')],
+      ['Hits', fmtNum(r.hit_count || 0)],
+      ['Last hit', dTime(r.last_hit_at)],
+      ['Reason', dText(r.reason)],
+      ['Created by', dText(r.created_by)],
+      ['Created', dTime(r.created_at)],
+      ['Suppression ID', dCopy(r.id)],
+    ], r, { subtitle: `${r.source} · ${r.scope_type} ${scopeText(r)}` });
+  }
+
+  function showExemptionDetail(r) {
+    const list = v => (v || []).length ? dMono(v.join(', ')) : '—';
+    return showRecordDrawer(`Flow exemption · ${r.proto}`, [
+      ['Scope', scopeDetail(r)],
+      ['Network', dText(r.network_id)],
+      ['Protocol', dMono(r.proto)],
+      ['Source ports', list(r.src_ports)],
+      ['Source port ranges', list(r.src_port_ranges)],
+      ['Destination ports', list(r.dst_ports)],
+      ['Destination port ranges', list(r.dst_port_ranges)],
+      ['Baseline', r.skip_baseline ? 'skipped entirely' : 'recorded, never raises reviews'],
+      ['State', activeState(r)],
+      ['Expires', r.expires_at ? dTime(r.expires_at) : 'never (permanent)'],
+      r.revoked_at && ['Revoked', h('span', null, dTime(r.revoked_at), r.revoked_by ? ' by ' + r.revoked_by : '')],
+      ['Reason', dText(r.reason)],
+      ['Created by', dText(r.created_by)],
+      ['Created', dTime(r.created_at)],
+      ['Exemption ID', dCopy(r.id)],
+    ], r, { subtitle: `${r.scope_type} ${scopeText(r)}` });
+  }
+
+  function showGatewayDetail(a) {
+    const st = gwStatus(a);
+    const hl = tryParse(a.health_json) || {};
+    const synced = a.desired_revision === a.installed_revision && a.installed_revision === a.acked_revision;
+    const lag = hl.collector_lag_ms != null ? (hl.collector_lag_ms >= 1000 ? (hl.collector_lag_ms / 1000).toFixed(1) + ' s' : hl.collector_lag_ms + ' ms') : '—';
+    const adapters = hl.adapters || [];
+    return showRecordDrawer(a.name || a.id, [
+      ['Gateway ID', dCopy(a.id)],
+      ['Name', dText(a.name)],
+      ['Network', dText(a.network_id)],
+      ['Role', dText(a.role)],
+      ['Status', badge(st.label, st.cls)],
+      ['Last heartbeat', dTime(a.last_heartbeat_at)],
+      ['Revisions', h('span', null, dMono(`desired ${a.desired_revision} / installed ${a.installed_revision} / acked ${a.acked_revision}`), ' ', badge(synced ? 'in sync' : 'drift', synced ? 'b-ok' : 'b-med'))],
+      ['Agent version', dText(hl.agent_version)],
+      ['Policy status', dText(hl.policy_status || 'disabled')],
+      hl.policy_revision != null && ['Policy revision', dMono(hl.policy_revision)],
+      hl.policy_bundle_sha256 && ['Policy bundle', dCopy(hl.policy_bundle_sha256)],
+      hl.policy_valid_until && ['Policy valid until', dTime(hl.policy_valid_until)],
+      ['Spool', hl.spool_bytes != null ? fmtBytes(hl.spool_bytes) : '—'],
+      ['Spool evictions', fmtNum(hl.spool_evictions || 0)],
+      ['Quarantined batches', fmtNum(hl.quarantined_batches || 0)],
+      ['Parse errors', fmtNum(hl.parse_errors || 0)],
+      ['Capture drops', fmtNum(hl.capture_drops || 0)],
+      ['Collector lag', lag],
+    ], { ...a, health_json: tryParse(a.health_json) ?? a.health_json ?? null }, {
+      subtitle: a.id,
+      sections: [adapters.length ? section(`Adapters (${adapters.length})`, h('div', { class: 'adapters' }, adapters.map(ad => h('div', { class: 'adapter-detail' },
+        kv([['Name', dText(ad.name)], ['Status', dText(ad.status)], ['Events read', fmtNum(ad.events_read || 0)], ad.last_error && ['Last error', h('span', { class: 'err' }, String(ad.last_error))]]))))) : null],
+    });
+  }
+
+  function showAuditDetail(e) {
+    const nv = tryParse(e.new_value_json), ov = tryParse(e.old_value_json);
+    const digest = e.operation_digest || (nv && nv.operation_digest) || (ov && ov.operation_digest) || '';
+    return showRecordDrawer(e.action || 'Audit entry', [
+      ['Time', dTime(e.created_at)],
+      ['Actor', dMono(`${e.actor_type}:${e.actor_id}`)],
+      ['Principal', dText(e.principal)],
+      ['Action', actionBadge(e.action)],
+      ['Network', dText(e.network_id)],
+      ['Revision', dText(e.revision)],
+      ['Target', dMono(e.target_ref)],
+      ['Operation digest', dCopy(digest)],
+      e.proposal_hash && ['Proposal hash', dCopy(e.proposal_hash)],
+      e.assessment_id && ['Assessment ID', dCopy(e.assessment_id)],
+      ['Reason', dText(e.reason)],
+      ['Token ID', dCopy(e.token_id)],
+      ['Request ID', dCopy(e.request_id)],
+      ['Idempotency key', dCopy(e.idempotency_key)],
+      ['Entry ID', dCopy(e.id)],
+    ], e, {
+      subtitle: h('div', { class: 'chips' }, badge(`${e.actor_type}:${e.actor_id}`, 'b-info'), badge('rev ' + e.revision, 'b-mute'), badge(e.network_id, 'b-mute')),
+      sections: [h('div', { class: 'grid cols-2', style: { gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))' } },
+        section('Before', jsonView(e.old_value_json || 'null')), section('After', jsonView(e.new_value_json || 'null')))],
+    });
+  }
 
   async function showReview(id) {
     setParams({ review: id });
@@ -516,6 +810,7 @@
     try {
       const d = await api('/api/v1/reviews/' + encodeURIComponent(id), null, ctrl.signal);
       const it = d.item;
+      if (d.host) recordHosts([d.host]);
       const lv = riskLevel(it.risk_score);
       const title = h('div', null,
         h('h2', null, it.target),
@@ -535,7 +830,7 @@
         section('Trigger reasons', h('div', { class: 'chips' }, (it.trigger_reasons || []).map(reasonBadge))),
         section('Summary', kv([
           ['Risk score', riskMeter(it.risk_score)],
-          ['Host', h('span', null, h('b', null, it.host_id), ' ', h('span', { class: 'muted' }, '@ ' + it.network_id))],
+          ['Host', hostPrimarySecondary(it.network_id, it.host_id, { extra: '@ ' + it.network_id })],
           ['Destination', h('span', { class: 'mono' }, `${it.target} · ${it.l4_proto}/${it.dst_port}`)],
           ['Occurrences', fmtNum(it.occurrence_count)],
           ['First raised', h('span', null, fmtAbs(it.created_at), ' ', h('span', { class: 'muted' }, '(' + fmtRel(it.created_at) + ')'))],
@@ -639,7 +934,7 @@
           const v = await promptModal({ title: 'Grant temporary allow', submit: 'Grant', fields: [
             { key: 'ttl', label: 'Duration', type: 'select', options: TEMP_TTLS.map(([s, l]) => [String(s), l]), value: '3600' },
             { key: 'note', label: 'Reason', type: 'textarea' }],
-          note: `Exact domain ${it.target} · ${it.l4_proto}/${it.dst_port} on ${it.host_id}. Cannot shadow deny rules. ${DESIRED_NOTE}.` });
+          note: `Exact domain ${it.target} · ${it.l4_proto}/${it.dst_port} on ${hostText(it.network_id, it.host_id)}. Cannot shadow deny rules. ${DESIRED_NOTE}.` });
           if (v) resolve('approve_temp', { ttl_sec: Number(v.ttl), note: v.note, reason: v.note }, 'Temporary grant');
         } }, 'Grant Temp'));
       }
@@ -730,9 +1025,9 @@
       state.modalDone = done;
       const moved = pv.moved_rules || 0;
       openModal(
-        h('h3', null, `Merge ${source} into ${target}?`),
-        moved ? h('div', { class: 'warn' }, `${moved} active host-scoped rule(s) will move onto ${target}.`) : h('div', { class: 'muted' }, 'No host-scoped rules move.'),
-        (pv.protected_hosts || []).length ? h('div', { class: 'warn' }, `Protected target: ${(pv.protected_hosts || []).join(', ')} — a second confirmation follows.`) : null,
+        h('h3', null, `Merge ${hostText(pv.network_id, source)} into ${hostText(pv.network_id, target)}?`),
+        moved ? h('div', { class: 'warn' }, `${moved} active host-scoped rule(s) will move onto ${hostText(pv.network_id, target)}.`) : h('div', { class: 'muted' }, 'No host-scoped rules move.'),
+        (pv.protected_hosts || []).length ? h('div', { class: 'warn' }, `Protected target: ${(pv.protected_hosts || []).map(x => hostText(pv.network_id, x)).join(', ')} — a second confirmation follows.`) : null,
         h('div', null, pv.summary || ''),
         section('Affected hosts', impactList(pv)),
         h('div', { class: 'muted small' }, 'Moves address bindings, baselines, reviews, flows, DNS and signals to the target, then deletes this host. Audited; cannot be undone.'),
@@ -857,7 +1152,9 @@
       if (!cur) return;
       let hosts = [];
       try {
-        hosts = ((await api('/api/v1/hosts', { network_id: netId, limit: PAGE_MAX }, ctrl.signal)).hosts || [])
+        const all = (await api('/api/v1/hosts', { network_id: netId, limit: PAGE_MAX }, ctrl.signal)).hosts || [];
+        recordHosts(all);
+        hosts = all
           .filter(x => x.network_id === netId && x.id !== cur.id)
           .sort((a, b) => Number(isObservedHost(a.id)) - Number(isObservedHost(b.id)) || a.id.localeCompare(b.id));
       } catch (err) {
@@ -867,7 +1164,7 @@
       }
       if (ctrl.signal.aborted) return;
       if (!hosts.length) return toast('No other hosts in this network', true);
-      const v = await promptModal({ title: `Merge ${cur.id} into…`, submit: 'Preview', fields: [
+      const v = await promptModal({ title: `Merge ${hostText(netId, cur.id)} into…`, submit: 'Preview', fields: [
         { key: 'target_host_id', label: 'Target host', type: 'select', value: hosts[0].id,
           options: hosts.map(x => [x.id, (x.display_name && x.display_name !== x.id ? `${x.display_name} (${x.id})` : x.id) + (x.protected ? ' [protected]' : '')]) },
         { key: 'reason', label: 'Reason', value: 'console host merge' },
@@ -1147,6 +1444,7 @@
     if (!host) {
       try {
         host = (await api(hostPath(netId, hostId), null, ctrl.signal)).host;
+        if (host) recordHosts([host]);
       } catch (err) {
         if (err.name === 'AbortError') return;
         if (err instanceof AuthError) return logout(err.message);
@@ -1206,6 +1504,7 @@
     select('baselines');
   }
 
+  const backToHost = (netId, hostId) => ({ label: 'Back to host', fn: () => showHost(netId, hostId) });
   async function hostBaselines(netId, hostId, signal) {
     const wrap = h('div');
     const typeSel = h('select', null, ['', 'domain', 'raw_ip'].map(v => h('option', { value: v }, v || 'All types')));
@@ -1217,9 +1516,9 @@
         { limit: PAGE_MAX, target_type: typeSel.value, search: search.value.trim() }, signal);
       const rows = data.baselines || [];
       tableBox.replaceChildren(h('div', { class: 'card' }, dataTable({
-        id: 'baselines', rows, empty: 'No baselines learned yet',
+        id: 'baselines', rows, empty: 'No baselines learned yet', onRow: r => showBaselineDetail(r, { back: backToHost(netId, hostId) }),
         columns: [
-          { key: 'target', label: 'Target', sort: r => r.target, render: r => h('div', null, h('div', { class: 'primary trunc mono' }, r.target), h('div', { class: 'secondary' }, r.etld_plus_one && r.etld_plus_one !== r.target ? r.etld_plus_one : r.target_type)) },
+          { key: 'target', label: 'Target', sort: r => r.target, render: r => h('div', null, h('div', { class: 'primary trunc mono', title: r.target }, r.target), h('div', { class: 'secondary' }, r.etld_plus_one && r.etld_plus_one !== r.target ? r.etld_plus_one : r.target_type)) },
           { key: 'port', label: 'Port', sort: r => r.dst_port, render: r => tag(`${r.l4_proto}/${r.dst_port}`) },
           { key: 'sig', label: 'Signals', render: r => h('div', null, String(r.signal_sources || '').split(/[,\s]+/).filter(Boolean).map(tag)) },
           { key: 'hits', label: 'Hits', num: true, sort: r => r.hit_count, render: r => fmtNum(r.hit_count) },
@@ -1248,7 +1547,7 @@
   }
   async function hostFlows(netId, hostId, signal) {
     const data = await api('/api/v1/flows', { network_id: netId, host_id: hostId, limit: 100 }, signal);
-    return h('div', { class: 'card' }, flowTable(data.flows || [], { compact: true }));
+    return h('div', { class: 'card' }, flowTable(data.flows || [], { compact: true, back: backToHost(netId, hostId) }));
   }
 
   // ------------------------------------------------------------------ shared tables
@@ -1274,7 +1573,7 @@
       },
       { key: 'risk', label: 'Risk', sort: r => r.risk_score, render: r => riskMeter(r.risk_score) },
       { key: 'target', label: 'Target', sort: r => r.target, render: r => h('div', null, h('div', { class: 'primary trunc mono', title: r.target }, r.target), h('div', { class: 'secondary' }, `${r.target_type} · ${r.l4_proto}/${r.dst_port}`)) },
-      !compact && { key: 'host', label: 'Host', sort: r => r.host_id, render: r => h('div', null, h('div', { class: 'primary' }, r.host_id), h('div', { class: 'secondary' }, r.network_id)) },
+      !compact && { key: 'host', label: 'Host', sort: r => hostLabel(r.network_id, r.host_id), render: r => hostPrimarySecondary(r.network_id, r.host_id, { extra: r.network_id }) },
       { key: 'reasons', label: 'Reasons', render: r => h('div', { class: 'chips' }, (r.trigger_reasons || []).map(reasonBadge)) },
       { key: 'status', label: 'Status', sort: r => r.status, render: r => statusBadge(r.status) },
       { key: 'hits', label: 'Hits', num: true, sort: r => r.occurrence_count, render: r => fmtNum(r.occurrence_count) },
@@ -1285,15 +1584,17 @@
       onRow: r => showReview(r.id), selected: r => r.id === state.params.review,
     });
   }
-  function flowTable(rows, { compact } = {}) {
+  function flowTable(rows, { compact, back } = {}) {
     const cols = [
       { key: 'started', label: 'Started', sort: r => r.started_at, render: r => timeEl(r.started_at) },
-      !compact && { key: 'host', label: 'Host', sort: r => r.host_id, render: r => h('div', null, h('a', { href: buildHash('hosts', { host: r.network_id + '/' + r.host_id }), onclick: e => e.stopPropagation() }, r.host_id || '—'), h('div', { class: 'secondary' }, r.network_id)) },
+      !compact && { key: 'host', label: 'Host', sort: r => hostLabel(r.network_id, r.host_id), render: r => r.host_id
+        ? hostPrimarySecondary(r.network_id, r.host_id, { href: buildHash('hosts', { host: r.network_id + '/' + r.host_id }), extra: r.network_id })
+        : h('div', null, h('div', { class: 'primary' }, '—'), h('div', { class: 'secondary' }, r.network_id)) },
       { key: 'dest', label: 'Destination', sort: r => r.matched_domain || r.sni || r.http_host || r.dst_ip, render: r => {
         const name = r.matched_domain || r.sni || r.http_host;
         return h('div', null,
           name ? h('div', { class: 'primary trunc mono', title: name }, name) : h('div', null, badge('raw IP', 'b-high')),
-          h('div', { class: 'secondary mono' }, `${r.src_ip}:${r.src_port} → ${r.dst_ip}:${r.dst_port}`));
+          h('div', { class: 'secondary mono trunc', title: `${r.src_ip}:${r.src_port} → ${r.dst_ip}:${r.dst_port}` }, `${r.src_ip}:${r.src_port} → ${r.dst_ip}:${r.dst_port}`));
       } },
       { key: 'proto', label: 'Proto', sort: r => r.app_proto || r.l4_proto, render: r => h('span', null, tag(r.l4_proto), r.app_proto ? tag(r.app_proto) : null) },
       { key: 'out', label: 'Out', num: true, sort: r => r.bytes_out, render: r => fmtBytes(r.bytes_out) },
@@ -1301,7 +1602,7 @@
       { key: 'dur', label: 'Duration', num: true, sort: r => r.duration_sec, render: r => fmtDur(r.duration_sec) },
       { key: 'state', label: 'State', sort: r => r.state, render: r => badge(r.state || '—', r.state === 'established' || r.state === 'closed' ? 'b-mute' : 'b-info') },
     ].filter(Boolean);
-    return dataTable({ id: compact ? 'flows-compact' : 'flows', rows, columns: cols, empty: 'No flows recorded' });
+    return dataTable({ id: compact ? 'flows-compact' : 'flows', rows, columns: cols, empty: 'No flows recorded', onRow: r => showFlowDetail(r, { back }) });
   }
 
   // ------------------------------------------------------------------ views
@@ -1312,6 +1613,7 @@
       api('/api/v1/gateways', null, signal),
       apiAll('/api/v1/flows', 'flows', netParam(), 600, signal),
     ]);
+    recordHosts(hostsData.hosts, { complete: true });
     const hosts = (hostsData.hosts || []).filter(inNet);
     const agents = (gwData.agents || []).filter(inNet);
     updateNetworks(hostsData.hosts, gwData.agents);
@@ -1376,7 +1678,7 @@
 
     const hostPending = card('Hosts with most pending reviews', hbars(
       hosts.filter(x => x.pending_reviews > 0).sort((a, b) => b.pending_reviews - a.pending_reviews).slice(0, 8)
-        .map(x => ({ name: x.network_id + '/' + x.id, label: x.display_name && x.display_name !== x.id ? `${x.display_name} (${x.id})` : x.id, value: x.pending_reviews, color: 'var(--high)', host: x })),
+        .map(x => ({ name: x.network_id + '/' + x.id, label: x.display_name || x.id, title: `${x.id} @ ${x.network_id}`, value: x.pending_reviews, color: 'var(--high)', host: x })),
       { onClick: i => showHost(i.host.network_id, i.host.id, i.host) }));
 
     const topOpen = open.slice().sort((a, b) => b.risk_score - a.risk_score || (b.updated_at > a.updated_at ? 1 : -1)).slice(0, 8);
@@ -1507,7 +1809,7 @@
     const base = reviewBaseQuery(params, status, state.net);
     // status (incl. the open/all aliases) and text search are server-side, so
     // a page is never re-filtered client-side into a partial view.
-    const data = await api('/api/v1/reviews', { ...base, limit, offset }, signal);
+    const [data] = await Promise.all([api('/api/v1/reviews', { ...base, limit, offset }, signal), ensureHostNames(signal)]);
     const fetched = data.items || [];
     const rows = fetched;
     const bulk = canBulkDismiss();
@@ -1783,6 +2085,7 @@
 
   async function viewHosts({ signal, params }) {
     const data = await api('/api/v1/hosts', { ...netParam(), limit: PAGE_MAX }, signal);
+    recordHosts(data.hosts, { complete: !state.net });
     updateNetworks(data.hosts, null);
     const all = (data.hosts || []).filter(inNet);
     // The hosts endpoint returns at most PAGE_MAX rows: never present a
@@ -1870,9 +2173,9 @@
     const limit = Number(params.limit) || 100;
     const offset = Number(params.offset) || 0;
     const net = params.net || state.net;
-    const data = await api('/api/v1/flows', {
+    const [data] = await Promise.all([api('/api/v1/flows', {
       network_id: net || '', host_id: params.host || '', target: params.target || '', limit, offset,
-    }, signal);
+    }, signal), ensureHostNames(signal)]);
     const rows = data.flows || [];
     const hostIn = h('input', { type: 'text', placeholder: 'Host ID', value: params.host || '', style: { width: '150px' } });
     const targetIn = h('input', { type: 'search', class: 'search', placeholder: 'Exact domain / SNI / IP', value: params.target || '', id: 'viewSearch' });
@@ -1912,10 +2215,11 @@
       const hl = tryParse(a.health_json) || {};
       const synced = a.desired_revision === a.installed_revision && a.installed_revision === a.acked_revision;
       return h('section', { class: 'card gw' },
-        h('div', { class: 'card-head' },
+        h('div', { class: 'card-head clickable', title: 'Show gateway details', onclick: e => { if (!fromInteractive(e)) showGatewayDetail(a); } },
           h('span', { class: 'status-dot', style: { '--c': st.color } }),
-          h('div', { style: { minWidth: 0 } }, h('h3', null, a.name || a.id), h('div', { class: 'muted small mono' }, a.id)),
-          h('span', { class: 'spacer' }), badge(st.label, st.cls)),
+          h('div', { style: { minWidth: 0 } }, h('h3', { class: 'trunc', title: a.name || a.id }, a.name || a.id), h('div', { class: 'muted small mono trunc', title: a.id }, a.id)),
+          h('span', { class: 'spacer' }), badge(st.label, st.cls),
+          h('button', { class: 'btn btn-sm', onclick: e => { e.stopPropagation(); showGatewayDetail(a); } }, 'Details')),
         h('div', { class: 'card-body', style: { display: 'grid', gap: '12px' } },
           kv([
             ['Network', badge(a.network_id, 'b-info')],
@@ -1945,7 +2249,7 @@
   }
 
   async function viewPolicies({ signal, params }) {
-    const data = await api('/api/v1/policies', null, signal);
+    const [data] = await Promise.all([api('/api/v1/policies', null, signal), ensureHostNames(signal)]);
     const all = (data.rules || []).filter(inNet);
     const actions = [...new Set(all.map(r => r.action))].sort();
     const tableBox = h('div');
@@ -1965,19 +2269,19 @@
     const canRevoke = () => canWrite() && can('policy_admin');
     const redraw = () => {
       const q = search.value.trim().toLowerCase();
-      const rows = all.filter(r => (!action || r.action === action) && (!q || [r.pattern, r.scope_type, r.scope_id, r.reason, r.created_by, r.network_id].join(' ').toLowerCase().includes(q)));
+      const rows = all.filter(r => (!action || r.action === action) && (!q || [r.pattern, r.scope_type, r.scope_id, scopeText(r), r.reason, r.created_by, r.network_id].join(' ').toLowerCase().includes(q)));
       tableBox.replaceChildren(dataTable({
-        id: 'policies', rows, empty: 'No policy rules. Approve or grant from the Review Inbox to create desired-policy rules.',
+        id: 'policies', rows, empty: 'No policy rules. Approve or grant from the Review Inbox to create desired-policy rules.', onRow: r => showPolicyDetail(r, ruleState),
         columns: [
           { key: 'action', label: 'Action', sort: r => r.action, render: r => actionBadge(r.action) },
-          { key: 'pattern', label: 'Match', sort: r => r.pattern, render: r => h('div', null, h('div', { class: 'primary mono trunc' }, r.pattern), h('div', { class: 'secondary' }, r.match_type + (r.dst_port ? ` · ${r.l4_proto || 'any'}/${r.dst_port}` : r.l4_proto ? ` · ${r.l4_proto}` : ''))) },
-          { key: 'scope', label: 'Scope', sort: r => r.scope_type + r.scope_id, render: r => h('div', null, h('div', null, r.scope_type), h('div', { class: 'secondary' }, (r.scope_id || '—') + ' @ ' + r.network_id)) },
+          { key: 'pattern', label: 'Match', sort: r => r.pattern, render: r => h('div', null, h('div', { class: 'primary mono trunc', title: r.pattern }, r.pattern), h('div', { class: 'secondary' }, r.match_type + (r.dst_port ? ` · ${r.l4_proto || 'any'}/${r.dst_port}` : r.l4_proto ? ` · ${r.l4_proto}` : ''))) },
+          { key: 'scope', label: 'Scope', sort: r => r.scope_type + scopeText(r), render: scopeCell },
           { key: 'state', label: 'State', render: ruleState },
           { key: 'by', label: 'Created', sort: r => r.created_at, render: r => h('div', null, timeEl(r.created_at), h('div', { class: 'secondary' }, r.created_by)) },
           { key: 'reason', label: 'Reason', render: r => h('div', { class: 'trunc', title: r.reason }, r.reason || '—') },
           { key: 'ops', label: '', render: r => isActive(r) && canRevoke(r) ? h('button', { class: 'btn btn-sm btn-danger', onclick: async e => {
             e.stopPropagation();
-            const v = await promptModal({ title: `Revoke ${r.action} rule`, submit: 'Revoke', fields: [{ key: 'reason', label: 'Reason', type: 'textarea' }], note: `${r.pattern} · ${r.scope_type} ${r.scope_id || ''} @ ${r.network_id}. ${DESIRED_NOTE}.` });
+            const v = await promptModal({ title: `Revoke ${r.action} rule`, submit: 'Revoke', fields: [{ key: 'reason', label: 'Reason', type: 'textarea' }], note: `${r.pattern} · ${r.scope_type} ${scopeText(r)} @ ${r.network_id}. ${DESIRED_NOTE}.` });
             if (!v) return;
             const res = await policyWrite('DELETE', `/api/v1/policies/${encodeURIComponent(r.id)}?network_id=${encodeURIComponent(r.network_id)}`, { reason: v.reason }, { success: 'Revoked' });
             if (res) render({ silent: true });
@@ -2057,7 +2361,7 @@
       const isDomain = it.target_type === 'domain';
       const ipDefault = isDomain ? (info.ip || '') : it.target;
       const scopeSel = h('select', null, [
-        ['host', `Host ${it.host_id}`],
+        ['host', `Host ${hostText(it.network_id, it.host_id)}`],
         admin && host && host.role ? ['role', `Role ${host.role}`] : null,
         admin ? ['network', `Network ${it.network_id}`] : null,
       ].filter(Boolean).map(([v, l]) => h('option', { value: v }, l)));
@@ -2135,7 +2439,7 @@
   }
   async function viewSuppressions({ signal, params }) {
     const inactive = params.inactive === '1';
-    const data = await api('/api/v1/suppressions', { ...netParam(), include_inactive: inactive ? 'true' : '' }, signal);
+    const [data] = await Promise.all([api('/api/v1/suppressions', { ...netParam(), include_inactive: inactive ? 'true' : '' }, signal), ensureHostNames(signal)]);
     const all = (data.suppressions || []).filter(inNet);
     const tableBox = h('div');
     const search = h('input', { type: 'search', class: 'search', placeholder: 'Search SID, scope, target, reason…  ( / )', value: params.q || '', id: 'viewSearch' });
@@ -2143,12 +2447,12 @@
     toggle.addEventListener('change', () => { setParams({ inactive: toggle.checked ? '1' : '' }); render({ silent: true }); });
     const redraw = () => {
       const q = search.value.trim().toLowerCase();
-      const rows = all.filter(r => !q || [r.source, r.match_kind, r.match_value, r.scope_type, r.scope_id, r.target_type, r.target_value, r.reason, r.created_by, r.network_id].join(' ').toLowerCase().includes(q));
+      const rows = all.filter(r => !q || [r.source, r.match_kind, r.match_value, r.scope_type, r.scope_id, scopeText(r), r.target_type, r.target_value, r.reason, r.created_by, r.network_id].join(' ').toLowerCase().includes(q));
       tableBox.replaceChildren(dataTable({
-        id: 'suppressions', rows, empty: inactive ? 'No signal suppressions.' : 'No active signal suppressions. Use “Suppress SID” on an IDS review to create one.',
+        id: 'suppressions', rows, onRow: showSuppressionDetail, empty: inactive ? 'No signal suppressions.' : 'No active signal suppressions. Use “Suppress SID” on an IDS review to create one.',
         columns: [
-          { key: 'match', label: 'Match', sort: r => r.match_value, render: r => h('div', null, h('div', { class: 'primary mono' }, (r.match_kind === 'sid' ? 'SID ' : '') + r.match_value), h('div', { class: 'secondary' }, r.source + ' · ' + r.match_kind)) },
-          { key: 'scope', label: 'Scope', sort: r => r.scope_type + r.scope_id, render: r => h('div', null, h('div', null, r.scope_type), h('div', { class: 'secondary' }, r.scope_id + ' @ ' + r.network_id)) },
+          { key: 'match', label: 'Match', sort: r => r.match_value, render: r => h('div', null, h('div', { class: 'primary mono trunc', title: r.match_value }, (r.match_kind === 'sid' ? 'SID ' : '') + r.match_value), h('div', { class: 'secondary' }, r.source + ' · ' + r.match_kind)) },
+          { key: 'scope', label: 'Scope', sort: r => r.scope_type + scopeText(r), render: scopeCell },
           { key: 'target', label: 'Target', sort: r => r.target_value, render: r => h('div', null, h('div', { class: 'primary mono trunc', title: r.target_value }, r.target_value || 'any'), h('div', { class: 'secondary' }, r.target_type + (r.l4_proto || r.dst_port ? ` · ${r.l4_proto || 'any'}/${r.dst_port || '*'}` : ''))) },
           { key: 'state', label: 'State', render: suppressionState },
           { key: 'hits', label: 'Hits', num: true, sort: r => r.hit_count, render: r => fmtNum(r.hit_count) },
@@ -2158,7 +2462,7 @@
           { key: 'ops', label: '', render: r => !r.revoked_at && canRevokeSuppression(r) ? h('button', { class: 'btn btn-sm btn-danger', onclick: async e => {
             e.stopPropagation();
             const v = await promptModal({ title: 'Revoke signal suppression', submit: 'Revoke', fields: [{ key: 'reason', label: 'Reason', type: 'textarea' }],
-              note: `${r.source} ${r.match_kind} ${r.match_value} · ${r.scope_type} ${r.scope_id} · ${r.target_type} ${r.target_value || ''}. Matching signals will raise reviews again.` });
+              note: `${r.source} ${r.match_kind} ${r.match_value} · ${r.scope_type} ${scopeText(r)} · ${r.target_type} ${r.target_value || ''}. Matching signals will raise reviews again.` });
             if (!v) return;
             const res = await policyWrite('POST', `/api/v1/suppressions/${encodeURIComponent(r.id)}/revoke`, { network_id: r.network_id, reason: v.reason }, { success: 'Revoked' });
             if (res) render({ silent: true });
@@ -2199,7 +2503,7 @@
     } }, 'Revoke');
   }
   async function exemptionsCard(signal, inactive) {
-    const data = await api('/api/v1/exemptions', { ...netParam(), include_inactive: inactive ? 'true' : '' }, signal);
+    const [data] = await Promise.all([api('/api/v1/exemptions', { ...netParam(), include_inactive: inactive ? 'true' : '' }, signal), ensureHostNames(signal)]);
     const rows = (data.exemptions || []).filter(inNet);
     const create = async () => {
       const nets = triageNets();
@@ -2223,9 +2527,9 @@
       if (await policyWrite('POST', '/api/v1/exemptions', body, { success: 'Exemption created' })) render({ silent: true });
     };
     const table = dataTable({
-      id: 'exemptions', rows, empty: inactive ? 'No flow exemptions.' : 'No active DB flow exemptions.' + (data.static_exempt_flows ? ` ${data.static_exempt_flows} static YAML exempt_flows also apply.` : ''),
+      id: 'exemptions', rows, onRow: showExemptionDetail, empty: inactive ? 'No flow exemptions.' : 'No active DB flow exemptions.' + (data.static_exempt_flows ? ` ${data.static_exempt_flows} static YAML exempt_flows also apply.` : ''),
       columns: [
-        { key: 'scope', label: 'Scope', sort: r => r.scope_type + r.scope_id, render: r => h('div', null, h('div', null, r.scope_type), h('div', { class: 'secondary' }, r.scope_id + ' @ ' + r.network_id)) },
+        { key: 'scope', label: 'Scope', sort: r => r.scope_type + scopeText(r), render: scopeCell },
         { key: 'proto', label: 'Proto', sort: r => r.proto, render: r => h('span', { class: 'mono' }, r.proto) },
         { key: 'src', label: 'Src ports', render: r => h('span', { class: 'mono' }, portsText(r.src_ports, r.src_port_ranges)) },
         { key: 'dst', label: 'Dst ports', render: r => h('span', { class: 'mono' }, portsText(r.dst_ports, r.dst_port_ranges)) },
@@ -2234,7 +2538,7 @@
         { key: 'reason', label: 'Reason', render: r => h('div', { class: 'trunc', title: r.reason }, r.reason || '—') },
         { key: 'by', label: 'Created', sort: r => r.created_at, render: r => h('div', null, timeEl(r.created_at), h('div', { class: 'secondary' }, r.created_by)) },
         { key: 'ops', label: '', render: r => !r.revoked_at && canTriageAdmin() ? revokeButton('Revoke flow exemption', `/api/v1/exemptions/${encodeURIComponent(r.id)}/revoke`, r,
-          `${r.scope_type} ${r.scope_id} · ${r.proto} src ${portsText(r.src_ports, r.src_port_ranges)} dst ${portsText(r.dst_ports, r.dst_port_ranges)}. Matching flows will raise reviews again.`) : null },
+          `${r.scope_type} ${scopeText(r)} · ${r.proto} src ${portsText(r.src_ports, r.src_port_ranges)} dst ${portsText(r.dst_ports, r.dst_port_ranges)}. Matching flows will raise reviews again.`) : null },
       ],
     });
     return card('Flow exemptions', table, { flush: true, actions: canTriageAdmin() ? h('button', { class: 'btn btn-sm btn-primary', onclick: create }, 'New exemption') : null });
@@ -2355,26 +2659,16 @@
     const all = (data.audit || []).filter(inNet);
     const tableBox = h('div');
     const search = h('input', { type: 'search', class: 'search', placeholder: 'Search actor, action, target…  ( / )', value: params.q || '', id: 'viewSearch' });
-    const showEntry = e => openDrawer(
-      h('div', null, h('h2', null, e.action), h('div', { class: 'chips' }, badge(`${e.actor_type}:${e.actor_id}`, 'b-info'), badge('rev ' + e.revision, 'b-mute'), badge(e.network_id, 'b-mute'))),
-      h('div', { style: { display: 'grid', gap: '18px' } },
-        section('Details', kv([
-          ['Time', fmtAbs(e.created_at)], ['Target', h('span', { class: 'mono' }, e.target_ref || '—')], ['Reason', e.reason || '—'],
-          ['Token ID', e.token_id ? copyable(e.token_id) : '—'], ['Request ID', e.request_id ? copyable(e.request_id) : '—'],
-          ['Idempotency key', e.idempotency_key ? copyable(e.idempotency_key) : '—'], ['Entry ID', copyable(e.id)],
-        ])),
-        h('div', { class: 'grid cols-2', style: { gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))' } },
-          section('Before', jsonView(e.old_value_json || 'null')), section('After', jsonView(e.new_value_json || 'null')))));
     const redraw = () => {
       const q = search.value.trim().toLowerCase();
       const rows = all.filter(e => !q || [e.actor_type, e.actor_id, e.action, e.target_ref, e.reason, e.network_id].join(' ').toLowerCase().includes(q));
       tableBox.replaceChildren(dataTable({
-        id: 'audit', rows, empty: 'Audit log is empty. Policy writes are recorded here once enabled.', onRow: showEntry,
+        id: 'audit', rows, empty: 'Audit log is empty. Policy writes are recorded here once enabled.', onRow: showAuditDetail,
         columns: [
           { key: 'time', label: 'Time', sort: e => e.created_at, render: e => timeEl(e.created_at) },
-          { key: 'actor', label: 'Actor', sort: e => e.actor_id, render: e => h('div', null, h('div', { class: 'primary' }, e.actor_id), h('div', { class: 'secondary' }, e.actor_type)) },
+          { key: 'actor', label: 'Actor', sort: e => e.actor_id, render: e => h('div', null, h('div', { class: 'primary trunc', title: e.actor_id }, e.actor_id), h('div', { class: 'secondary' }, e.actor_type)) },
           { key: 'action', label: 'Action', sort: e => e.action, render: e => actionBadge(e.action) },
-          { key: 'target', label: 'Target', render: e => h('div', { class: 'mono trunc' }, e.target_ref || '—') },
+          { key: 'target', label: 'Target', render: e => h('div', { class: 'mono trunc', title: e.target_ref || null }, e.target_ref || '—') },
           { key: 'net', label: 'Network', sort: e => e.network_id, render: e => e.network_id },
           { key: 'rev', label: 'Rev', num: true, sort: e => e.revision, render: e => String(e.revision) },
           { key: 'reason', label: 'Reason', render: e => h('div', { class: 'trunc', title: e.reason }, e.reason || '—') },
@@ -2419,6 +2713,7 @@
   async function refreshMeta() {
     try {
       const [hosts, gws] = await Promise.all([api('/api/v1/hosts', { limit: PAGE_MAX }), api('/api/v1/gateways')]);
+      recordHosts(hosts.hosts, { complete: true });
       updateNetworks(hosts.hosts, gws.agents);
       setPendingCount((hosts.hosts || []).filter(inNet).reduce((s, x) => s + (x.pending_reviews || 0), 0));
     } catch (err) {
@@ -2546,6 +2841,9 @@
     Object.assign(globalThis.__exitwardConsoleTest, {
       hostContextModal, hostContextView, viewReviews, viewHosts, reviewBaseQuery, groupDrillQuery, groupFilterParams, bulkFilterRequest, state, onNetworkChange,
       setParams, buildHash, showReview, closeDrawer, hostInventoryControl, deleteHostFlow, confirmDeleteHost, hostBootstrapControl, bootstrapAllowlist, viewGateways,
+      recordHosts, ensureHostNames, hostLabel, hostText, hostPrimarySecondary, scopeCell, reviewTable, flowTable, impactList, confirmMerge, confirmProtected,
+      viewFlows, viewPolicies, viewSuppressions, viewOverview, suppressSIDModal,
+      showRecordDrawer, showFlowDetail, showBaselineDetail, hostBaselines, hostFlows, exemptionsCard, viewAudit, viewTriageRules, dataTable, fromInteractive,
     });
   }
 
