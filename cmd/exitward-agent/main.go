@@ -35,7 +35,7 @@ import (
 	"github.com/bearice/exitward/internal/spool"
 )
 
-const agentVersion = "0.7.0"
+const agentVersion = "0.8.0"
 
 var errPermanentReject = errors.New("permanent server rejection")
 
