@@ -28,6 +28,7 @@ go test -race ./...
 CGO_ENABLED=0 go build ./cmd/exitward-server
 CGO_ENABLED=0 go build ./cmd/exitward-agent
 CGO_ENABLED=0 go build ./cmd/exitward-cli
+CGO_ENABLED=0 GOOS=linux go build ./cmd/exitward-nft-helper  # Linux-only privileged netfilter helper (configs/nft-helper.example.yaml)
 
 # Start server with synthetic example config
 ./exitward-server -config configs/server.example.yaml

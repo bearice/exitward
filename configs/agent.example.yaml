@@ -138,3 +138,12 @@ policy_sync:
   cache_path: "/var/lib/exitward-agent/spool/policy-cache.json"
   sync_interval_sec: 30
   max_clock_skew_sec: 300
+
+# Optional Phase 3B enforcement: relay each newly verified signed policy
+# envelope to exitward-nft-helper (two-phase stage -> commit over its Unix
+# socket). Requires policy_sync.enabled. The helper re-verifies every envelope
+# with its own pinned key and high-water mark.
+enforcement:
+  enabled: false
+  helper_socket: "/run/exitward/nft-helper.sock"
+  timeout_sec: 10

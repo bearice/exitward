@@ -44,6 +44,7 @@ type PolicySyncer struct {
 	cfg            config.PolicySyncConfig
 	now            func() time.Time
 	current        *protocol.AgentPolicyBundle
+	currentEnv     protocol.AgentPolicyEnvelope
 	hwm            policyHighWater
 	etag           string
 	status         string
@@ -73,6 +74,20 @@ func (s *PolicySyncer) Snapshot() (*protocol.AgentPolicyBundle, string) {
 	}
 	copy := *s.current
 	return &copy, s.hwm.BundleSHA256
+}
+
+// CurrentEnvelope returns the exact signed envelope of the current, unexpired
+// verified bundle so it can be relayed unmodified to exitward-nft-helper.
+func (s *PolicySyncer) CurrentEnvelope() (protocol.AgentPolicyEnvelope, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.current == nil {
+		return protocol.AgentPolicyEnvelope{}, false
+	}
+	if until, err := time.Parse(time.RFC3339Nano, s.current.ValidUntil); err != nil || !until.After(s.now()) {
+		return protocol.AgentPolicyEnvelope{}, false
+	}
+	return s.currentEnv, true
 }
 func (s *PolicySyncer) setError(err error) {
 	s.mu.Lock()
@@ -207,6 +222,7 @@ func (s *PolicySyncer) LoadCache() error {
 	}
 	s.mu.Lock()
 	s.current = cacheBundle
+	s.currentEnv = saved.Envelope
 	s.etag = "\"" + saved.Envelope.SHA256 + "\""
 	s.status = "ok"
 	s.lastError = ""
@@ -327,6 +343,7 @@ func (s *PolicySyncer) SyncOnce(ctx context.Context) (bool, error) {
 	}
 	changed := s.current == nil || s.etag != "\""+env.SHA256+"\""
 	s.current = b
+	s.currentEnv = env
 	s.hwm = next
 	s.etag = "\"" + env.SHA256 + "\""
 	s.status = "ok"

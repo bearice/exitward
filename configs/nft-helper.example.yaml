@@ -1,0 +1,63 @@
+# exitward-nft-helper: privileged netfilter L3/L4 enforcement helper.
+# Runs as root (or with CAP_NET_ADMIN); owns ONLY `table inet exitward` and
+# never runs `flush ruleset` or touches foreign tables. Unknown keys are rejected.
+
+# Control socket. Only peers whose SO_PEERCRED identity matches every
+# configured allowed_uid / allowed_gid constraint are accepted.
+socket_path: "/run/exitward/nft-helper.sock"
+socket_mode: "0660"          # world bits are refused
+# allowed_uid: 990           # uid of exitward-agent
+allowed_gid: 990             # gid shared with exitward-agent
+
+# Pinned Ed25519 policy key: same formats as the agent's policy_sync block.
+public_key: "<base64 or hex Ed25519 public key>"
+# public_key_file: "/etc/exitward/policy-public.pem"
+max_clock_skew_sec: 300
+
+# Signed high-water envelope sidecar (0600, atomic + fsynced). If it is
+# corrupted the helper stays on the strict bootstrap ruleset and refuses new
+# stages until an operator deletes it (manual reset).
+hwm_path: "/var/lib/exitward-nft-helper/policy.hwm"
+
+# Absolute path to nft; defaults to /run/current-system/sw/bin/nft (NixOS) or
+# the absolute `nft` found on PATH at startup.
+# nft_path: "/usr/sbin/nft"
+nft_timeout_sec: 10
+
+network_id: "home"
+local_cidrs:
+  - "192.0.2.0/24"
+  - "2001:db8:1::/64"
+gateway_ips:                 # approved resolvers: tcp/udp 53 allowed only here
+  - "192.0.2.1"
+  - "2001:db8:1::1"
+lan_interfaces: ["lan0"]
+wan_interfaces: ["wan0"]
+
+# Masked mark ownership: rendered as `meta mark set meta mark & ~mask | value`.
+# value must be non-zero and must not set bits outside mask.
+fwmark_value: 0x00000100
+fwmark_mask: 0x0000ff00
+
+# Fail-closed guard loaded before the socket opens when no valid signed bundle
+# is cached: sources here may reach only local_cidrs and gateway DNS. While a
+# bundle is active, addresses here not bound to any known host stay fail-closed.
+strict_bootstrap_cidrs:
+  - "192.0.2.128/25"
+
+# false: MandatoryDenies apply only to enforce_whitelist hosts.
+# true: MandatoryDenies apply to every bound host (observe / warn too).
+enforce_mandatory_denies_all_modes: false
+
+# Optional TPROXY of enforced TCP 443 (and optionally 80) to a local
+# transparent proxy. Requires operator policy routing, e.g.
+#   ip rule add fwmark 0x100/0xff00 lookup 100
+#   ip route add local 0.0.0.0/0 dev lo table 100   (and the IPv6 equivalent)
+proxy:
+  enabled: false
+  tproxy_port: 15001
+  # proxy_uid: 991
+  enable_http80: false
+
+# Render, verify and record bundles without touching the kernel.
+dry_run: false

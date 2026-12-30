@@ -31,6 +31,7 @@
             "cmd/exitward-server"
             "cmd/exitward-agent"
             "cmd/exitward-cli"
+            "cmd/exitward-nft-helper"
           ];
 
           # subPackages restricts default go test to cmd/...; run full internal test suite explicitly.

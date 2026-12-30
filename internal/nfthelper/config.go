@@ -1,0 +1,404 @@
+// Package nfthelper implements exitward-nft-helper, the privileged process
+// that owns `table inet exitward`. It independently verifies signed agent
+// policy envelopes, renders a deterministic nftables script, and applies it
+// through a two-phase stage/commit protocol over an authenticated Unix socket.
+package nfthelper
+
+import (
+	"bytes"
+	"crypto/ed25519"
+	"errors"
+	"fmt"
+	"net/netip"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"reflect"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+
+	"gopkg.in/yaml.v3"
+
+	"github.com/bearice/exitward/internal/config"
+)
+
+const (
+	DefaultSocketPath    = "/run/exitward/nft-helper.sock"
+	DefaultSocketMode    = "0660"
+	DefaultHWMPath       = "/var/lib/exitward-nft-helper/policy.hwm"
+	DefaultNixOSNFTPath  = "/run/current-system/sw/bin/nft"
+	DefaultMaxClockSkew  = 300
+	DefaultNFTTimeoutSec = 10
+)
+
+// ifaceRe bounds interface names to the kernel IFNAMSIZ limit and a safe
+// character set; names are additionally quoted when rendered.
+var ifaceRe = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,15}$`)
+
+// Config is the exitward-nft-helper YAML configuration.
+type Config struct {
+	SocketPath string `yaml:"socket_path"`
+	SocketMode string `yaml:"socket_mode"`
+	AllowedUID *int   `yaml:"allowed_uid"`
+	AllowedGID *int   `yaml:"allowed_gid"`
+
+	PublicKey       string `yaml:"public_key"`
+	PublicKeyFile   string `yaml:"public_key_file"`
+	MaxClockSkewSec int    `yaml:"max_clock_skew_sec"`
+	maxClockSkewSet bool
+
+	HWMPath       string `yaml:"hwm_path"`
+	NFTPath       string `yaml:"nft_path"`
+	NFTTimeoutSec int    `yaml:"nft_timeout_sec"`
+
+	NetworkID     string   `yaml:"network_id"`
+	LocalCIDRs    []string `yaml:"local_cidrs"`
+	GatewayIPs    []string `yaml:"gateway_ips"`
+	LANInterfaces []string `yaml:"lan_interfaces"`
+	WANInterfaces []string `yaml:"wan_interfaces"`
+
+	FwmarkValue uint32 `yaml:"fwmark_value"`
+	FwmarkMask  uint32 `yaml:"fwmark_mask"`
+
+	StrictBootstrapCIDRs           []string    `yaml:"strict_bootstrap_cidrs"`
+	EnforceMandatoryDeniesAllModes bool        `yaml:"enforce_mandatory_denies_all_modes"`
+	Proxy                          ProxyConfig `yaml:"proxy"`
+	DryRun                         bool        `yaml:"dry_run"`
+}
+
+// ProxyConfig enables TPROXY interception of enforced TCP 443 (and optionally
+// TCP 80) towards a local transparent proxy. Disabled by default.
+type ProxyConfig struct {
+	Enabled      bool `yaml:"enabled"`
+	TProxyPort   int  `yaml:"tproxy_port"`
+	ProxyUID     *int `yaml:"proxy_uid"`
+	EnableHTTP80 bool `yaml:"enable_http80"`
+}
+
+func (c *Config) UnmarshalYAML(node *yaml.Node) error {
+	if err := checkKnownKeys(node, reflect.TypeOf(Config{})); err != nil {
+		return err
+	}
+	type plain Config
+	var v plain
+	if err := node.Decode(&v); err != nil {
+		return err
+	}
+	*c = Config(v)
+	for i := 0; i+1 < len(node.Content); i += 2 {
+		if node.Content[i].Value == "max_clock_skew_sec" {
+			c.maxClockSkewSet = true
+		}
+	}
+	return nil
+}
+
+// checkKnownKeys rejects unknown mapping keys (recursively for nested
+// structs). yaml.v3 KnownFields does not propagate through custom unmarshalers.
+func checkKnownKeys(node *yaml.Node, t reflect.Type) error {
+	if node.Kind != yaml.MappingNode {
+		return nil
+	}
+	fields := map[string]reflect.Type{}
+	for i := 0; i < t.NumField(); i++ {
+		f := t.Field(i)
+		if tag := strings.Split(f.Tag.Get("yaml"), ",")[0]; tag != "" && tag != "-" {
+			fields[tag] = f.Type
+		}
+	}
+	for i := 0; i+1 < len(node.Content); i += 2 {
+		key := node.Content[i].Value
+		ft, ok := fields[key]
+		if !ok {
+			return fmt.Errorf("line %d: field %s not found in nft-helper config", node.Content[i].Line, key)
+		}
+		if ft.Kind() == reflect.Struct {
+			if err := checkKnownKeys(node.Content[i+1], ft); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// LoadConfig reads, defaults and validates a helper config. Unknown keys are
+// rejected so that a typo can never silently disable a security control.
+func LoadConfig(path string) (*Config, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read nft-helper config: %w", err)
+	}
+	dec := yaml.NewDecoder(bytes.NewReader(raw))
+	dec.KnownFields(true)
+	var cfg Config
+	if err := dec.Decode(&cfg); err != nil {
+		return nil, fmt.Errorf("parse nft-helper config: %w", err)
+	}
+	cfg.ApplyDefaults()
+	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
+	return &cfg, nil
+}
+
+func (c *Config) ApplyDefaults() {
+	if strings.TrimSpace(c.SocketPath) == "" {
+		c.SocketPath = DefaultSocketPath
+	}
+	if strings.TrimSpace(c.SocketMode) == "" {
+		c.SocketMode = DefaultSocketMode
+	}
+	if strings.TrimSpace(c.HWMPath) == "" {
+		c.HWMPath = DefaultHWMPath
+	}
+	if c.MaxClockSkewSec == 0 && !c.maxClockSkewSet {
+		c.MaxClockSkewSec = DefaultMaxClockSkew
+	}
+	if c.NFTTimeoutSec == 0 {
+		c.NFTTimeoutSec = DefaultNFTTimeoutSec
+	}
+	if strings.TrimSpace(c.NFTPath) == "" {
+		c.NFTPath = defaultNFTPath()
+	}
+}
+
+func defaultNFTPath() string {
+	if fi, err := os.Stat(DefaultNixOSNFTPath); err == nil && fi.Mode().IsRegular() {
+		return DefaultNixOSNFTPath
+	}
+	if p, err := exec.LookPath("nft"); err == nil {
+		if abs, err := filepath.Abs(p); err == nil {
+			return filepath.Clean(abs)
+		}
+	}
+	return ""
+}
+
+// ParseSocketMode returns the socket permission bits. World access is refused.
+func (c Config) ParseSocketMode() (os.FileMode, error) {
+	m, err := strconv.ParseUint(strings.TrimSpace(c.SocketMode), 8, 32)
+	if err != nil || m > 0o777 {
+		return 0, fmt.Errorf("socket_mode must be an octal mode such as \"0660\" (got %q)", c.SocketMode)
+	}
+	if m&0o007 != 0 {
+		return 0, fmt.Errorf("socket_mode %q must not grant access to other users", c.SocketMode)
+	}
+	return os.FileMode(m), nil
+}
+
+// ParsePublicKey accepts the same pinned key formats as agent policy_sync.
+func (c Config) ParsePublicKey() (ed25519.PublicKey, error) {
+	return config.PolicySyncConfig{PublicKey: c.PublicKey, PublicKeyFile: c.PublicKeyFile}.ParsePublicKey()
+}
+
+// ValidateFwmark enforces strict masked mark ownership: the mask must own at
+// least one bit, the value must be non-zero, and the value must not set bits
+// outside the mask (which would clobber foreign VPN / multi-WAN marks).
+func ValidateFwmark(value, mask uint32) error {
+	if mask == 0 {
+		return errors.New("fwmark_mask must be non-zero")
+	}
+	if value == 0 {
+		return errors.New("fwmark_value must be non-zero")
+	}
+	if value&^mask != 0 {
+		return fmt.Errorf("fwmark_value 0x%x sets bits outside fwmark_mask 0x%x", value, mask)
+	}
+	return nil
+}
+
+// MarkStatement renders `meta mark set meta mark & ~mask | value`, which only
+// rewrites the owned bits and preserves every foreign mark bit.
+func MarkStatement(value, mask uint32) string {
+	return fmt.Sprintf("meta mark set meta mark & 0x%08x | 0x%08x", ^mask, value)
+}
+
+func (c *Config) Validate() error {
+	if !filepath.IsAbs(c.SocketPath) {
+		return errors.New("socket_path must be absolute")
+	}
+	if _, err := c.ParseSocketMode(); err != nil {
+		return err
+	}
+	if c.AllowedUID == nil && c.AllowedGID == nil {
+		return errors.New("at least one of allowed_uid or allowed_gid is required")
+	}
+	if (c.AllowedUID != nil && *c.AllowedUID < 0) || (c.AllowedGID != nil && *c.AllowedGID < 0) {
+		return errors.New("allowed_uid and allowed_gid must be >= 0")
+	}
+	if _, err := c.ParsePublicKey(); err != nil {
+		return err
+	}
+	if c.MaxClockSkewSec < 0 {
+		return errors.New("max_clock_skew_sec must be >= 0")
+	}
+	if !filepath.IsAbs(c.HWMPath) {
+		return errors.New("hwm_path must be absolute")
+	}
+	if c.NFTTimeoutSec < 1 || c.NFTTimeoutSec > 300 {
+		return errors.New("nft_timeout_sec must be in 1..300")
+	}
+	if strings.TrimSpace(c.NetworkID) == "" {
+		return errors.New("network_id is required")
+	}
+	if _, err := c.RenderConfig(); err != nil {
+		return err
+	}
+	if !c.DryRun {
+		if err := ValidateExecutable(c.NFTPath); err != nil {
+			return fmt.Errorf("nft_path: %w", err)
+		}
+	}
+	return nil
+}
+
+// ValidateExecutable requires an absolute, clean path to a regular executable file.
+func ValidateExecutable(p string) error {
+	if p == "" {
+		return errors.New("nft binary not found; set nft_path")
+	}
+	if !filepath.IsAbs(p) || filepath.Clean(p) != p {
+		return fmt.Errorf("%q must be an absolute clean path", p)
+	}
+	fi, err := os.Stat(p)
+	if err != nil {
+		return err
+	}
+	if !fi.Mode().IsRegular() {
+		return fmt.Errorf("%q is not a regular file", p)
+	}
+	if fi.Mode().Perm()&0o111 == 0 {
+		return fmt.Errorf("%q is not executable", p)
+	}
+	return nil
+}
+
+// RenderConfig is the strictly parsed subset of Config used by the renderer.
+type RenderConfig struct {
+	LocalCIDRs                     []netip.Prefix
+	GatewayIPs                     []netip.Addr
+	LANInterfaces                  []string
+	WANInterfaces                  []string
+	StrictBootstrapCIDRs           []netip.Prefix
+	FwmarkValue                    uint32
+	FwmarkMask                     uint32
+	EnforceMandatoryDeniesAllModes bool
+	Proxy                          RenderProxy
+}
+
+type RenderProxy struct {
+	Enabled      bool
+	TProxyPort   int
+	ProxyUID     int
+	EnableHTTP80 bool
+}
+
+// RenderConfig parses and validates every network literal in the config.
+func (c Config) RenderConfig() (RenderConfig, error) {
+	rc := RenderConfig{FwmarkValue: c.FwmarkValue, FwmarkMask: c.FwmarkMask, EnforceMandatoryDeniesAllModes: c.EnforceMandatoryDeniesAllModes}
+	var err error
+	if rc.LocalCIDRs, err = parsePrefixList("local_cidrs", c.LocalCIDRs); err != nil {
+		return rc, err
+	}
+	if rc.StrictBootstrapCIDRs, err = parsePrefixList("strict_bootstrap_cidrs", c.StrictBootstrapCIDRs); err != nil {
+		return rc, err
+	}
+	for _, s := range c.GatewayIPs {
+		a, err := parseAddrStrict(s)
+		if err != nil {
+			return rc, fmt.Errorf("gateway_ips: %w", err)
+		}
+		rc.GatewayIPs = append(rc.GatewayIPs, a)
+	}
+	sort.Slice(rc.GatewayIPs, func(i, j int) bool { return rc.GatewayIPs[i].Less(rc.GatewayIPs[j]) })
+	if rc.LANInterfaces, err = parseIfaces("lan_interfaces", c.LANInterfaces); err != nil {
+		return rc, err
+	}
+	if rc.WANInterfaces, err = parseIfaces("wan_interfaces", c.WANInterfaces); err != nil {
+		return rc, err
+	}
+	if c.FwmarkValue != 0 || c.FwmarkMask != 0 || c.Proxy.Enabled {
+		if err := ValidateFwmark(c.FwmarkValue, c.FwmarkMask); err != nil {
+			return rc, err
+		}
+	}
+	if c.Proxy.Enabled {
+		if c.Proxy.TProxyPort < 1 || c.Proxy.TProxyPort > 65535 {
+			return rc, errors.New("proxy.tproxy_port must be in 1..65535")
+		}
+		if c.Proxy.ProxyUID == nil || *c.Proxy.ProxyUID < 0 {
+			return rc, errors.New("proxy.proxy_uid is required (>= 0) when proxy is enabled")
+		}
+		rc.Proxy = RenderProxy{Enabled: true, TProxyPort: c.Proxy.TProxyPort, ProxyUID: *c.Proxy.ProxyUID, EnableHTTP80: c.Proxy.EnableHTTP80}
+	}
+	return rc, nil
+}
+
+func parseAddrStrict(s string) (netip.Addr, error) {
+	a, err := netip.ParseAddr(strings.TrimSpace(s))
+	if err != nil {
+		return netip.Addr{}, fmt.Errorf("invalid IP %q", s)
+	}
+	if a.Zone() != "" || a.Is4In6() {
+		return netip.Addr{}, fmt.Errorf("IP %q must not carry a zone or be IPv4-mapped", s)
+	}
+	return a, nil
+}
+
+// parsePrefixStrict accepts a CIDR or bare IP and returns its masked prefix.
+func parsePrefixStrict(s string) (netip.Prefix, error) {
+	s = strings.TrimSpace(s)
+	if strings.Contains(s, "/") {
+		p, err := netip.ParsePrefix(s)
+		if err != nil {
+			return netip.Prefix{}, fmt.Errorf("invalid CIDR %q", s)
+		}
+		if p.Addr().Zone() != "" || p.Addr().Is4In6() {
+			return netip.Prefix{}, fmt.Errorf("CIDR %q must not carry a zone or be IPv4-mapped", s)
+		}
+		return p.Masked(), nil
+	}
+	a, err := parseAddrStrict(s)
+	if err != nil {
+		return netip.Prefix{}, err
+	}
+	return netip.PrefixFrom(a, a.BitLen()), nil
+}
+
+func parsePrefixList(field string, in []string) ([]netip.Prefix, error) {
+	out := make([]netip.Prefix, 0, len(in))
+	for _, s := range in {
+		p, err := parsePrefixStrict(s)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", field, err)
+		}
+		out = append(out, p)
+	}
+	sort.Slice(out, func(i, j int) bool { return prefixLess(out[i], out[j]) })
+	return out, nil
+}
+
+func parseIfaces(field string, in []string) ([]string, error) {
+	out := make([]string, 0, len(in))
+	seen := map[string]bool{}
+	for _, s := range in {
+		if !ifaceRe.MatchString(s) {
+			return nil, fmt.Errorf("%s: invalid interface name %q", field, s)
+		}
+		if !seen[s] {
+			seen[s] = true
+			out = append(out, s)
+		}
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
+func prefixLess(a, b netip.Prefix) bool {
+	if a.Addr() != b.Addr() {
+		return a.Addr().Less(b.Addr())
+	}
+	return a.Bits() < b.Bits()
+}
