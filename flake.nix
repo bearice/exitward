@@ -20,7 +20,7 @@
       mkExitward = pkgs:
         pkgs.buildGoModule {
           pname = "exitward";
-          version = "0.5.0";
+          version = "0.6.0";
           src = self;
 
           vendorHash = "sha256-ixjFhCD6ZWK6P2XtGkFfv/nHo+nmVWR2/Uz6PDsWfQU=";
