@@ -105,8 +105,9 @@ func (c *NFTClient) HelperStatus(ctx context.Context) (*protocol.NFTHelperStatus
 	return &st, nil
 }
 
-// Push stages env and commits exactly the ruleset digest the helper rendered.
-func (c *NFTClient) Push(ctx context.Context, env protocol.AgentPolicyEnvelope) (*protocol.NFTHelperStatus, error) {
+// Stage sends env to the helper's /v1/stage and checks the helper staged
+// exactly this bundle. Nothing is applied until Commit.
+func (c *NFTClient) Stage(ctx context.Context, env protocol.AgentPolicyEnvelope) (*protocol.NFTHelperStageResponse, error) {
 	var stage protocol.NFTHelperStageResponse
 	if err := c.do(ctx, http.MethodPost, protocol.NFTHelperStagePath, env, &stage); err != nil {
 		return nil, err
@@ -114,18 +115,33 @@ func (c *NFTClient) Push(ctx context.Context, env protocol.AgentPolicyEnvelope) 
 	if stage.BundleSHA256 != env.SHA256 || stage.StageID == "" || stage.RulesetSHA256 == "" {
 		return nil, errors.New("nft helper stage response does not match pushed bundle")
 	}
+	return &stage, nil
+}
+
+// Commit applies a previously staged ruleset, verifying the helper
+// acknowledged exactly the staged bundle and ruleset digests.
+func (c *NFTClient) Commit(ctx context.Context, stage *protocol.NFTHelperStageResponse) (*protocol.NFTHelperStatus, error) {
 	var st protocol.NFTHelperStatus
 	if err := c.do(ctx, http.MethodPost, protocol.NFTHelperCommitPath,
 		protocol.NFTHelperCommitRequest{StageID: stage.StageID, RulesetSHA256: stage.RulesetSHA256}, &st); err != nil {
 		return nil, err
 	}
-	if st.BundleSHA256 != env.SHA256 || st.RulesetSHA256 != stage.RulesetSHA256 {
+	if st.BundleSHA256 != stage.BundleSHA256 || st.RulesetSHA256 != stage.RulesetSHA256 {
 		return nil, errors.New("nft helper commit acknowledged a different bundle or ruleset")
 	}
 	c.mu.Lock()
 	c.acked = stage.PolicyRevision
 	c.mu.Unlock()
 	return &st, nil
+}
+
+// Push stages env and commits exactly the ruleset digest the helper rendered.
+func (c *NFTClient) Push(ctx context.Context, env protocol.AgentPolicyEnvelope) (*protocol.NFTHelperStatus, error) {
+	stage, err := c.Stage(ctx, env)
+	if err != nil {
+		return nil, err
+	}
+	return c.Commit(ctx, stage)
 }
 
 // Reconcile pushes the current envelope when the helper's applied bundle
@@ -148,6 +164,12 @@ func (c *NFTClient) Reconcile(ctx context.Context, src EnvelopeSource) error {
 			return err
 		}
 	}
+	c.recordApplied(st)
+	return nil
+}
+
+// recordApplied maps a helper status to the nft_helper adapter status.
+func (c *NFTClient) recordApplied(st *protocol.NFTHelperStatus) {
 	switch {
 	case st.Mode == "dry_run":
 		c.record(st, "degraded", errors.New("nft helper in dry_run mode"))
@@ -156,7 +178,6 @@ func (c *NFTClient) Reconcile(ctx context.Context, src EnvelopeSource) error {
 	default:
 		c.record(st, "ok", nil)
 	}
-	return nil
 }
 
 func (c *NFTClient) record(st *protocol.NFTHelperStatus, status string, err error) {

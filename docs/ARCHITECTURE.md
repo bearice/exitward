@@ -594,3 +594,146 @@ overlap, `nft -c` fails at stage time and the previous ruleset stays in
 place, which fails safe. The architecture text above originally listed
 `apply` / `reconcile` verbs; Phase 3B implements them as `stage` / `commit` /
 `status`.
+
+## Phase 3C: unprivileged dual-stack TPROXY TLS-SNI proxy
+
+Package `internal/proxy` implements the transparent TLS-SNI proxy. It runs
+inside `exitward-agent` when the optional `proxy` block is enabled
+(`enabled: false` by default, requires `policy_sync`). It never terminates
+TLS and uses only the Go standard library plus existing module dependencies.
+
+**Listener.** On Linux, `ListenTransparent` sets `SO_REUSEADDR` plus
+`IP_TRANSPARENT`/`IP_FREEBIND` (IPv4) or `IPV6_TRANSPARENT`/`IPV6_FREEBIND`
+(IPv6) on `listen_v4` / `listen_v6` (default `127.0.0.1:15001` and
+`[::1]:15001`, matching the helper's `proxy.tproxy_port`). The client source
+is `RemoteAddr()` and the original destination is `LocalAddr()`, which TPROXY
+populates. Setting `IP_TRANSPARENT` needs `CAP_NET_RAW` or `CAP_NET_ADMIN` as
+an ambient capability; root is not required. Pre-opened socket FD passing is
+not implemented yet. `ListenDirect` plus an injected `OrigDst` function runs
+the same path without TPROXY, which the end-to-end tests use on macOS and
+Linux.
+
+**ClientHello.** `ReadClientHello` reads exactly the handshake records that
+carry the first ClientHello and nothing more. The read is bounded by a
+deadline (`handshake_timeout_sec`), a 16 KiB handshake limit and 64 records,
+and fragmented hellos are reassembled. The proxy replays the raw bytes
+upstream unmodified. It rejects:
+
+- non-TLS input, malformed or truncated records, and trailing bytes;
+- duplicate extensions, or garbage inside `server_name`;
+- a missing SNI or more than one SNI entry;
+- non-LDH, over-long or trailing-dot names;
+- IPv4, IPv6 or dotted-numeric literal SNI.
+
+ECH (`0xfe0d`) is detected. With `ech_policy: allow_approved_outer_sni` (the
+default) the outer SNI must pass normal policy. With `reject_ech` any ECH
+hello is denied. `FuzzParseClientHello` checks that the slice parser and the
+socket reader agree.
+
+**DNS validation.** `DNSValidator` is a dedicated UDP DNS client with a TCP
+retry on truncation. It does not use `net.LookupNetIP`. It queries the
+configured `dns_resolvers` and handles responses as follows:
+
+- It checks the ID, flags and question of every response.
+- It walks at most 8 CNAME links, with cycle detection across responses.
+- Each answer's TTL is clamped to the minimum TTL along its CNAME chain.
+- Cached entries are bounded by remaining TTL (capped at 5 minutes) and by
+  `dns_cache_max_entries`. Expired entries are evicted on access and never
+  served.
+- Zero-TTL answers are valid only for the lookup that fetched them and are
+  never cached.
+
+With `validate_original_dst` (the default), the original destination must be
+in the live A answer set (IPv4) or AAAA answer set (IPv6). A cached answer
+set that does not contain it is re-queried once from the wire, and there is
+never a fallback to the unvalidated original destination. With
+`redial_validated`, the proxy dials a validated literal. It keeps the
+original destination if that address is a live answer; otherwise it uses the
+first answer of the same family, then the other family.
+
+**Pre-dial evaluation.** For every connection the proxy works on one
+snapshot of the active verified bundle. The source must resolve to exactly
+one host: an exact address binding wins, then the longest CIDR binding.
+Ambiguous or unknown sources fail closed. A missing or expired policy also
+fails closed. A whitelist-enforced SNI that no rule could allow is denied
+before any DNS query. After validation the generation is re-checked, then
+this precedence applies:
+
+1. Mandatory denies on the SNI, on every CNAME name walked, and on the final
+   pinned IP.
+2. Prohibited destinations:
+   - loopback, link-local, RFC 1918, CGNAT, ULA, unspecified and multicast
+     addresses, plus broadcast and other reserved IPv4 ranges;
+   - IPv4-mapped (`::ffff:0:0/96`) and IPv4-compatible addresses, and the
+     NAT64, 6to4, Teredo and ORCHID ranges;
+   - the agent's `local_cidrs` and the `prohibited_cidrs` setting.
+3. `override_allow`.
+4. `allow`. Host scope beats role scope, which beats global. Within a scope,
+   an exact domain beats the longest suffix, which beats a CIDR. Temporary
+   grants past `expires_at` are ignored.
+5. Host mode default: `enforce_whitelist` denies; `observe` and `warn`
+   allow.
+
+Each permitted connection gets a fresh `net.Dialer` to the literal `IP:port`.
+There is no `HTTP_PROXY` and no connection reuse, and dial and idle timeouts
+are bounded. The splice propagates half-close (`CloseWrite`), applies an idle
+timeout shared by both directions, and ends on context cancellation.
+
+**Telemetry.** Every accepted or denied connection yields one
+`ConnectionRecord` with these fields: `proxy_connection_id`, `client_src`,
+`orig_dst`, `validated_sni`, `proxy_egress_dst`, `policy_revision`,
+`verdict`, `deny_reason`, `dial_outcome`, `bytes_out`, `bytes_in` and
+`duration_sec`. The agent maps each record onto **existing** wire kinds and
+adds no new fields. This matters because servers re-hash decoded events, so
+any unknown field would break `payload_sha256` on older servers. The mapping
+is:
+
+- an `l7_observation` (when an SNI was validated) and a `flow_summary`, both
+  with `sensor_flow_id = proxy_connection_id`,
+  `sensor_instance_id = <sensor>:tls-proxy` and `capture_point = tls-proxy`;
+- an `external_signal` (`source: exitward_proxy`, scenario
+  `exitward/tls_proxy/<verdict>`, metadata `provenance: exitward`) that
+  carries the full linkage. The server stores Exitward-provenance signals as
+  evidence and never raises them as reviews.
+
+The queue is bounded (`max_queued_events`). Overflow drops whole records and
+marks the adapter degraded.
+
+**Coordinated generation switch.** `GenerationCoordinator` replaces the
+Phase 3B reconcile loop when the proxy is enabled. In each interval:
+
+1. Read the helper status.
+2. If the proxy is not serving, stop: report `tls_proxy: error` and withhold
+   the commit.
+3. Stage the verified envelope on the helper if its bundle differs or it is
+   in `bootstrap`.
+4. Swap the proxy's active bundle. The proxy verifies the envelope with its
+   own pinned key and refuses rollback or equivocation.
+5. Commit the helper only when the staged `bundle_sha256`, the proxy's active
+   digest and the verified envelope digest are identical.
+
+A dead proxy or any digest mismatch leaves the helper on its previous
+ruleset or its strict bootstrap guard. A missing listener also makes
+intercepted connections fail at the TCP level, which is fail-closed. Without
+`enforcement`, the coordinator only keeps the proxy on the current verified
+envelope. `AgentHealth` reports adapter `tls_proxy` (`ok` / `degraded` /
+`error`) next to `nft_helper`.
+
+**Residual notes.**
+
+- The proxy swaps its bundle a few milliseconds before the helper commits, so
+  for that window the proxy evaluates the new generation while the old
+  ruleset decides what is intercepted.
+- In the proxy, `override_allow` never beats a mandatory deny, as §4.3
+  requires. The correlator's dry-run `eval.Evaluate` and the helper's
+  forward chain still check `override_allow` before denies. The proxy is
+  therefore stricter for domain overrides that overlap a deny.
+- The helper's `output` chain constrains `meta skuid <proxy_uid>`, which is
+  the agent's UID. Agent traffic to destinations in `local_cidrs`, including
+  a LAN-hosted Exitward server, is rejected by that chain. `dns_resolvers`
+  should be the helper's `gateway_ips`.
+- Keep the helper's `enable_http80: false`. The HTTP/1.x origin-form proxy is
+  not implemented, so intercepted port-80 traffic is denied as `not_tls`.
+- TI and CrowdSec outbound deny sets are not part of the signed bundle. The
+  proxy enforces the bundle's mandatory denies and the prohibited ranges
+  only.

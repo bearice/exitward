@@ -29,6 +29,7 @@ import (
 	"github.com/bearice/exitward/internal/agent"
 	"github.com/bearice/exitward/internal/config"
 	"github.com/bearice/exitward/internal/protocol"
+	"github.com/bearice/exitward/internal/proxy"
 	"github.com/bearice/exitward/internal/spool"
 )
 
@@ -198,9 +199,34 @@ func main() {
 	var nftClient *agent.NFTClient
 	if cfg.Enforcement.Enabled && policySyncer != nil {
 		nftClient = agent.NewNFTClient(cfg.Enforcement)
+	}
+	// Phase 3C: in-agent TPROXY TLS-SNI proxy. A listener failure keeps the
+	// proxy down; the generation coordinator then withholds nft commits so
+	// the helper stays on its previous ruleset or strict bootstrap guard.
+	var proxyTelemetry *agent.TLSProxyTelemetry
+	var genCoordinator *agent.GenerationCoordinator
+	if cfg.Proxy.Enabled && policySyncer != nil {
+		proxyTelemetry = agent.NewTLSProxyTelemetry(cfg.SensorInstanceID, "tls-proxy-"+uuid.NewString(), cfg.Proxy.MaxQueuedEvents)
+		tlsProxy, err := agent.NewTLSProxy(cfg.Proxy, cfg.PolicySync, cfg.LocalCIDRs, proxyTelemetry)
+		if err != nil {
+			logger.Error("init tls proxy failed", "err", err)
+			os.Exit(1)
+		}
+		if err := tlsProxy.Start(ctx, &wg, proxy.ListenTransparent, logger); err != nil {
+			logger.Error("start tls proxy failed; enforcement generations stay fail-closed", "err", err)
+		} else {
+			logger.Info("tls proxy started", "listen", cfg.Proxy.ListenAddrs(), "dns_validation_mode", cfg.Proxy.DNSValidationMode, "ech_policy", cfg.Proxy.ECHPolicy)
+		}
+		genCoordinator = agent.NewGenerationCoordinator(nftClient, tlsProxy)
+	}
+	if policySyncer != nil && (genCoordinator != nil || nftClient != nil) {
 		interval := time.Duration(cfg.PolicySync.SyncIntervalSec) * time.Second
 		wg.Add(1)
-		go func() { defer wg.Done(); nftClient.Run(ctx, policySyncer, interval, logger) }()
+		if genCoordinator != nil {
+			go func() { defer wg.Done(); genCoordinator.Run(ctx, policySyncer, interval, logger) }()
+		} else {
+			go func() { defer wg.Done(); nftClient.Run(ctx, policySyncer, interval, logger) }()
+		}
 	}
 	if cfg.AlertControl.SyncFromServer {
 		syncer := agent.NewAlertSyncer(httpClient, cfg.ServerURL, token, alertCtl)
@@ -270,6 +296,9 @@ func main() {
 		// dnsEventMaxBytes sizes dnstap Drain requests the same way; DNS
 		// events with many answers are larger, actual bytes are charged.
 		const dnsEventMaxBytes int64 = 4096
+		// proxyEventMaxBytes sizes tls_proxy Drain requests (the verdict
+		// signal with its linkage metadata is the largest of the three).
+		const proxyEventMaxBytes int64 = 2048
 		// Keep staged batch bytes comfortably within spool.max_bytes so normal
 		// collection never exceeds a tight spool budget.
 		collectMaxBytes := cfg.Spool.MaxBatchBytes
@@ -297,6 +326,9 @@ func main() {
 		}
 		if dnstapRecv != nil {
 			fc.sources = append(fc.sources, &fairSource{name: "dnstap", queue: dnstapRecv, estBytes: dnsEventMaxBytes})
+		}
+		if proxyTelemetry != nil {
+			fc.sources = append(fc.sources, &fairSource{name: "tls_proxy", queue: proxyTelemetry, estBytes: proxyEventMaxBytes})
 		}
 		if follower != nil {
 			fc.sources = append(fc.sources, &fairSource{name: "suricata_eve", read: func(maxEvents int, maxBytes int64, allowOversizeFirst bool) ([]protocol.TelemetryEvent, bool, bool) {
@@ -347,6 +379,9 @@ func main() {
 			if nftClient != nil {
 				health.AdapterStatuses = append(health.AdapterStatuses, nftClient.Adapter())
 				health.InstalledRevision, health.AckedRevision = nftClient.Revisions()
+			}
+			if genCoordinator != nil {
+				health.AdapterStatuses = append(health.AdapterStatuses, genCoordinator.ProxyAdapter())
 			}
 			if n := fc.unencodableTotal(); n > 0 {
 				health.AdapterStatuses = append(health.AdapterStatuses, protocol.Adapter{Name: "agent_collector", Status: "degraded",

@@ -147,3 +147,30 @@ enforcement:
   enabled: false
   helper_socket: "/run/exitward/nft-helper.sock"
   timeout_sec: 10
+
+# Optional Phase 3C transparent TLS-SNI proxy (disabled by default). Requires
+# policy_sync.enabled; with enforcement.enabled the agent performs a
+# coordinated two-phase generation switch (stage helper -> swap proxy bundle
+# -> commit helper only when digests match; a dead proxy withholds commits).
+# The listen port must equal exitward-nft-helper proxy.tproxy_port and the
+# agent's UID must equal proxy.proxy_uid. IP_TRANSPARENT needs CAP_NET_RAW (or
+# CAP_NET_ADMIN) as an ambient capability; root is not required.
+proxy:
+  enabled: false
+  listen_v4: "127.0.0.1:15001"
+  listen_v6: "[::1]:15001"        # "off" disables a family
+  # Trusted local resolver(s): literal IP or IP:port. Use the helper's
+  # gateway_ips (its output chain only lets the proxy UID reach gateway DNS).
+  dns_resolvers: ["192.0.2.1"]
+  dns_validation_mode: validate_original_dst  # or redial_validated
+  ech_policy: allow_approved_outer_sni        # or reject_ech
+  # Never dialled, in addition to built-in loopback/link-local/RFC 1918/ULA/
+  # multicast/mapped/NAT64/reserved ranges and the top-level local_cidrs.
+  prohibited_cidrs: []
+  handshake_timeout_sec: 5
+  dial_timeout_sec: 10
+  idle_timeout_sec: 300
+  dns_timeout_ms: 2000
+  dns_cache_max_entries: 4096
+  max_conns: 1024
+  max_queued_events: 8192

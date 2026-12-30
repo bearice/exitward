@@ -404,6 +404,7 @@ type AgentConfig struct {
 	AlertControl     AlertControlConfig `yaml:"alert_control"`
 	PolicySync       PolicySyncConfig   `yaml:"policy_sync"`
 	Enforcement      EnforcementConfig  `yaml:"enforcement"`
+	Proxy            ProxyConfig        `yaml:"proxy"`
 	DNSTap           DNSTapConfig       `yaml:"dnstap"`
 }
 
@@ -950,6 +951,7 @@ func (c *AgentConfig) ApplyDefaults() {
 	}
 	c.PolicySync.ApplyDefaults(c.Spool.Dir)
 	c.Enforcement.ApplyDefaults()
+	c.Proxy.ApplyDefaults()
 	if c.Spool.MaxBytes <= 0 {
 		c.Spool.MaxBytes = 64 << 20
 	}
@@ -1016,6 +1018,9 @@ func (c *AgentConfig) Validate() error {
 		return err
 	}
 	if err := c.Enforcement.Validate(c.PolicySync.Enabled); err != nil {
+		return err
+	}
+	if err := c.Proxy.Validate(c.PolicySync.Enabled); err != nil {
 		return err
 	}
 	if err := c.Suricata.validateEthernet(c.LocalCIDRs); err != nil {
