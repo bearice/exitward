@@ -205,10 +205,10 @@ func (s *Server) phase2Tools(p *authz.Principal) []map[string]any {
 				"protected":      map[string]any{"type": "boolean"},
 				"agent_autonomy": map[string]any{"type": "string", "enum": []string{"none", "suggest_only", "auto_low_risk"}},
 			}), []string{"network_id", "host_id"}))
-		tools = append(tools, toolDef("merge_host", "Merge an auto-created unknown-* or mac-* host (bindings, baselines, reviews, flows, DNS, signals, host-scoped rules) into another host in the same network, then delete it. Audited; protected source hosts are refused.",
+		tools = append(tools, toolDef("merge_host", "Merge an auto-created unknown-*, mac-* or Kubernetes workload k8s-* host (bindings, baselines, reviews, flows, DNS, signals, host-scoped rules) into another host in the same network, then delete it. Audited; protected source hosts are refused.",
 			withWriteProps(map[string]any{
 				"network_id":     map[string]any{"type": "string"},
-				"source_host_id": map[string]any{"type": "string", "description": "unknown-* or mac-* host to fold away"},
+				"source_host_id": map[string]any{"type": "string", "description": "unknown-*, mac-* or k8s-* host to fold away"},
 				"target_host_id": map[string]any{"type": "string"},
 			}), []string{"network_id", "source_host_id", "target_host_id"}))
 		updateProps := profileProps()

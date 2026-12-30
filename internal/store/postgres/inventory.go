@@ -22,11 +22,11 @@ func (s *Store) EnsureObservedHost(ctx context.Context, h store.HostRecord) (boo
 		return false, err
 	}
 	tag, err := tx.Exec(ctx, `
-		INSERT INTO hosts (id, network_id, display_name, role, mode, protected, agent_autonomy, notes, name_source, created_at, updated_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+		INSERT INTO hosts (id, network_id, display_name, role, mode, protected, agent_autonomy, notes, name_source, created_at, updated_at, context_json)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
 		ON CONFLICT (network_id, id) DO NOTHING`,
 		h.ID, h.NetworkID, h.DisplayName, h.Role, h.Mode, h.Protected, h.AgentAutonomy, h.Notes, h.NameSource,
-		h.CreatedAt.UTC(), h.UpdatedAt.UTC())
+		h.CreatedAt.UTC(), h.UpdatedAt.UTC(), store.HostContextText(h.Context))
 	if err != nil {
 		return false, err
 	}
@@ -472,6 +472,62 @@ func (s *Store) CloseHostAddress(ctx context.Context, networkID, ip, hostID stri
 		return false, err
 	}
 	return tag.RowsAffected() > 0, tx.Commit(ctx)
+}
+
+// CloseSourceBinding ends hostID's open binding for ip when its source
+// matches (under the same per-address advisory lock as BindHostAddress).
+func (s *Store) CloseSourceBinding(ctx context.Context, networkID, ip, hostID, source string, at time.Time) (bool, error) {
+	tx, err := s.db(ctx).Begin(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))`, networkID, ip); err != nil {
+		return false, err
+	}
+	if hostID, err = lockWriteHost(ctx, tx, networkID, hostID); err != nil {
+		return false, err
+	}
+	tag, err := tx.Exec(ctx, `
+		UPDATE host_address_bindings SET valid_to = $1
+		WHERE network_id = $2 AND ip = $3 AND host_id = $4 AND source = $5 AND valid_to IS NULL AND valid_from < $1`,
+		at.UTC(), networkID, ip, hostID, source)
+	if err != nil {
+		return false, err
+	}
+	n := tag.RowsAffected()
+	if n == 0 {
+		if tag, err = tx.Exec(ctx, `
+			DELETE FROM host_address_bindings
+			WHERE network_id = $1 AND ip = $2 AND host_id = $3 AND source = $4 AND valid_to IS NULL AND valid_from >= $5`,
+			networkID, ip, hostID, source, at.UTC()); err != nil {
+			return false, err
+		}
+		n = tag.RowsAffected()
+	}
+	return n > 0, tx.Commit(ctx)
+}
+
+// ListActiveBindingsBySource lists networkID's open bindings of one source.
+func (s *Store) ListActiveBindingsBySource(ctx context.Context, networkID, source string) ([]store.AddressBinding, error) {
+	rows, err := s.db(ctx).Query(ctx, `
+		SELECT id, ip, host_id, COALESCE(mac, ''), source, valid_from FROM host_address_bindings
+		WHERE network_id = $1 AND source = $2 AND valid_to IS NULL
+		ORDER BY ip, host_id`, networkID, source)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]store.AddressBinding, 0)
+	for rows.Next() {
+		b := store.AddressBinding{NetworkID: networkID}
+		if err := rows.Scan(&b.ID, &b.IP, &b.HostID, &b.MAC, &b.Source, &b.ValidFrom); err != nil {
+			return nil, err
+		}
+		b.ValidFrom = b.ValidFrom.UTC()
+		out = append(out, b)
+	}
+	return out, rows.Err()
 }
 
 // pruneOrphanHosts pages unknown-* GC candidates oldest-first from a resumable

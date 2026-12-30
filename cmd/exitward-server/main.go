@@ -15,6 +15,7 @@ import (
 	"time"
 
 	crowdseclapi "github.com/bearice/exitward/internal/adapters/crowdsec_lapi"
+	"github.com/bearice/exitward/internal/adapters/k8s"
 	"github.com/bearice/exitward/internal/api"
 	"github.com/bearice/exitward/internal/authz"
 	"github.com/bearice/exitward/internal/config"
@@ -126,6 +127,31 @@ func main() {
 		}()
 		logger.Info("crowdsec lapi decision sync enabled", "network_id", cfg.CrowdSecLAPI.NetworkID,
 			"source_instance", cfg.CrowdSecLAPI.SourceInstance, "poll_interval_sec", cfg.CrowdSecLAPI.PollIntervalSec)
+	}
+
+	// Optional read-only Kubernetes / K3s Pod workload identity adapter
+	// (disabled by default): binds Pod IPs inside pod_cidrs to stable
+	// k8s-<namespace>-<workload> hosts. API outages never block ingest; the
+	// bearer token is never logged.
+	if cfg.Kubernetes.Enabled {
+		watcher, err := k8s.New(cfg.Kubernetes, st, logger)
+		if err != nil {
+			logger.Error("init kubernetes pod adapter failed", "err", err)
+			os.Exit(1)
+		}
+		for _, sh := range cfg.StaticHosts {
+			if sh.NetworkID == cfg.Kubernetes.NetworkID {
+				watcher.ReserveHostIDs(sh.ID)
+			}
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			watcher.Run(ctx)
+		}()
+		logger.Info("kubernetes pod workload adapter enabled", "network_id", cfg.Kubernetes.NetworkID,
+			"cluster", cfg.Kubernetes.ClusterName, "pod_cidrs", strings.Join(cfg.Kubernetes.PodCIDRs, ","),
+			"resync_interval_sec", cfg.Kubernetes.ResyncIntervalSec)
 	}
 
 	dispatcher := notify.NewDispatcher(st, cfg.Notifications)

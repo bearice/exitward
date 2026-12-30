@@ -54,6 +54,15 @@ type Store interface {
 	// CloseHostAddress ends hostID's open binding for ip at `at` (lease
 	// expiry/release). Returns true when a binding was closed.
 	CloseHostAddress(ctx context.Context, networkID, ip, hostID string, at time.Time) (bool, error)
+	// CloseSourceBinding ends hostID's (merge-resolved) open binding for ip
+	// at `at` only when its source equals source (e.g. k8s_pod), so an
+	// operator / static binding of the same host is never closed by an
+	// adapter withdrawal. An open matching binding that starts at/after `at`
+	// is deleted (half-open intervals). Returns true when a row changed.
+	CloseSourceBinding(ctx context.Context, networkID, ip, hostID, source string, at time.Time) (bool, error)
+	// ListActiveBindingsBySource returns every open host_address_bindings
+	// row of networkID whose source equals source (ordered by ip, host_id).
+	ListActiveBindingsBySource(ctx context.Context, networkID, source string) ([]AddressBinding, error)
 
 	// WithBatchTx groups an ingest batch into a single atomic write transaction on
 	// engines where per-event commits cause excessive fsync amplification (e.g. SQLite).

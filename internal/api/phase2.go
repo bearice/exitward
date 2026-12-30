@@ -523,7 +523,7 @@ type hostMergeBody struct {
 	writeMeta
 }
 
-// handleMergeHost folds the path host (an unknown-* / mac-* host) into
+// handleMergeHost folds the path host (an unknown-* / mac-* / k8s-* host) into
 // target_host_id. Requires mode_admin scoped to network_id.
 func (s *Server) handleMergeHost(w http.ResponseWriter, r *http.Request) {
 	p, ok := s.authenticate(w, r)

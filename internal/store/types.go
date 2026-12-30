@@ -700,15 +700,32 @@ var ErrBindingPrecedence = fmt.Errorf("%w: address held by a higher-provenance h
 const (
 	RankProvisional = 0 // unknown-<ip>
 	RankAutoMAC     = 1 // auto-created mac-* (auto/DHCP-named)
-	RankNamed       = 2 // static host (any source), or a claimed/protected/locked observed host
-	RankStatic      = 3 // static_inventory bindings from the server config
+	// RankK8sPod is a Kubernetes Pod IP binding (source k8s_pod) written by
+	// the read-only Kubernetes adapter: it displaces provisional and auto
+	// mac-* holders and other k8s_pod holders (Pod IP recycling), but never
+	// a named/operator-owned or static_inventory binding.
+	RankK8sPod = 2
+	RankNamed  = 3 // static host (any source), or a claimed/protected/locked observed host
+	RankStatic = 4 // static_inventory bindings from the server config
 )
 
+// SourceK8sPod is the host_address_bindings.source of Kubernetes Pod IP
+// bindings (internal/adapters/k8s).
+const SourceK8sPod = "k8s_pod"
+
+// K8sHostPrefix prefixes host IDs auto-created by the Kubernetes adapter.
+const K8sHostPrefix = "k8s-"
+
 // BindingRank computes the provenance rank of a binding owned by hostID.
+// A k8s_pod binding always ranks RankK8sPod, whatever host currently owns it
+// (an operator edit or merge of a k8s-* host does not pin a recyclable Pod
+// IP to it).
 func BindingRank(hostID, source string, protected, modeLocked bool, nameSource string) int {
 	switch {
 	case source == "static_inventory":
 		return RankStatic
+	case source == SourceK8sPod:
+		return RankK8sPod
 	case !IsObservedHostID(hostID):
 		return RankNamed
 	case protected || modeLocked || nameSource == "operator":
@@ -784,6 +801,15 @@ type DeleteHostStats struct {
 // (unknown-<ip> or mac-<hex>) that may be merged, renamed, or garbage-collected.
 func IsObservedHostID(id string) bool {
 	return strings.HasPrefix(id, "unknown-") || strings.HasPrefix(id, "mac-")
+}
+
+// IsMergeableHostID reports whether id may be the source of merge_host: an
+// observed unknown-* / mac-* host or a Kubernetes workload host (k8s-*).
+// k8s-* hosts are NOT observed hosts (never garbage-collected, ranked as
+// named hosts for non-k8s_pod bindings) so static_hosts / create_host may
+// keep using k8s-* ids; merging one is no more destructive than delete_host.
+func IsMergeableHostID(id string) bool {
+	return IsObservedHostID(id) || strings.HasPrefix(id, K8sHostPrefix)
 }
 
 // External decision scopes (canonicalized, lowercase).

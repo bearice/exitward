@@ -577,3 +577,98 @@ func TestMigration0009To0010DynamicHosts(t *testing.T) {
 		t.Fatalf("GetHostSummary after 0010: %+v err=%v", sum, err)
 	}
 }
+
+// openV0010 is a populated database at 0010_dynamic_hosts (0011 not applied).
+func openV0010(t *testing.T) *Store {
+	t.Helper()
+	ctx := context.Background()
+	st := openV0009(t)
+	db := st.writer
+	body, err := store.MigrationsFS.ReadFile("migrations/sqlite/0010_dynamic_hosts.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{`PRAGMA foreign_keys = OFF`, string(body), `PRAGMA foreign_keys = ON`} {
+		if _, err := db.ExecContext(ctx, q); err != nil {
+			t.Fatalf("apply 0010: %v", err)
+		}
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO schema_migrations (version, sha256, applied_at) VALUES (?, ?, ?)`,
+		"0010_dynamic_hosts.sql", store.SHA256Hex(body), store.FormatTime(time.Now().UTC())); err != nil {
+		t.Fatal(err)
+	}
+	return st
+}
+
+// TestMigration0010To0011K8sPodSource upgrades a populated 0010 database to
+// 0011_k8s_pod_source: every binding (ids, intervals, MACs, sources) and host
+// survives the host_address_bindings rebuild, k8s_pod inserts succeed, the
+// source / interval CHECKs, the hosts FK (with cascade) and both indexes are
+// kept, and foreign_keys is ON afterwards.
+func TestMigration0010To0011K8sPodSource(t *testing.T) {
+	ctx := context.Background()
+	st := openV0010(t)
+	db := st.writer
+	ts := "2026-12-10T00:00:00Z"
+	if _, err := db.Exec(`INSERT INTO host_address_bindings (id, network_id, ip, host_id, mac, source, valid_from) VALUES ('k0', 'net-a', '10.42.0.5', 'srv-1', '', 'k8s_pod', ?)`, ts); err == nil {
+		t.Fatal("k8s_pod accepted before 0011")
+	}
+	beforeHosts := dumpHosts(t, db)
+	beforeBindings := dumpStrings(t, db, bindingsDump)
+	if len(beforeBindings) != 3 {
+		t.Fatalf("seed bindings: %v", beforeBindings)
+	}
+	if err := st.Migrate(ctx); err != nil {
+		t.Fatalf("Migrate 0010 -> 0011: %v", err)
+	}
+	var n int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM schema_migrations WHERE version = '0011_k8s_pod_source.sql'`).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("0011 not recorded: n=%d err=%v", n, err)
+	}
+	if got := dumpStrings(t, db, bindingsDump); strings.Join(got, "\n") != strings.Join(beforeBindings, "\n") {
+		t.Fatalf("host_address_bindings changed:\nbefore %v\nafter  %v", beforeBindings, got)
+	}
+	afterHosts := dumpHosts(t, db)
+	if len(afterHosts) != len(beforeHosts) {
+		t.Fatalf("hosts: %d before, %d after", len(beforeHosts), len(afterHosts))
+	}
+	for k, b := range beforeHosts {
+		if afterHosts[k] != b {
+			t.Fatalf("host %s changed", k)
+		}
+	}
+	if got := dumpStrings(t, db, `PRAGMA integrity_check`); len(got) != 1 || got[0] != "ok" {
+		t.Fatalf("integrity_check: %v", got)
+	}
+	if fk := pragmaInt(t, db, "foreign_keys"); fk != 1 {
+		t.Fatalf("PRAGMA foreign_keys = %d after Migrate, want 1", fk)
+	}
+	if got := dumpStrings(t, db, `SELECT "table" || ':' || on_delete FROM pragma_foreign_key_list('host_address_bindings')`); len(got) != 2 || got[0] != "hosts:CASCADE" {
+		t.Fatalf("host_address_bindings foreign keys: %v", got)
+	}
+	if got := dumpStrings(t, db, `SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'host_address_bindings' AND name LIKE 'idx_%' ORDER BY name`); strings.Join(got, ",") != "idx_hab_host,idx_hab_lookup" {
+		t.Fatalf("indexes: %v", got)
+	}
+	if _, err := db.Exec(`INSERT INTO host_address_bindings (id, network_id, ip, host_id, mac, source, valid_from) VALUES ('k1', 'net-a', '10.42.0.5', 'srv-1', '', 'k8s_pod', ?)`, ts); err != nil {
+		t.Fatalf("k8s_pod insert after 0011: %v", err)
+	}
+	for _, bad := range []string{
+		`INSERT INTO host_address_bindings (id, network_id, ip, host_id, mac, source, valid_from) VALUES ('x1', 'net-a', '10.42.0.6', 'srv-1', '', 'bogus', 'a')`,
+		`INSERT INTO host_address_bindings (id, network_id, ip, host_id, mac, source, valid_from) VALUES ('x2', 'net-a', '10.42.0.7', 'nope', '', 'k8s_pod', 'a')`,
+		`INSERT INTO host_address_bindings (id, network_id, ip, host_id, mac, source, valid_from, valid_to) VALUES ('x3', 'net-a', '10.42.0.8', 'srv-1', '', 'k8s_pod', 'b', 'a')`,
+		`INSERT INTO host_address_bindings (id, network_id, ip, host_id, mac, source, valid_from) VALUES ('k1', 'net-a', '10.42.0.9', 'srv-1', '', 'k8s_pod', 'a')`,
+	} {
+		if _, err := db.Exec(bad); err == nil {
+			t.Fatalf("constraint missing after 0011: %s", bad)
+		}
+	}
+	if _, err := db.Exec(`DELETE FROM hosts WHERE network_id = 'net-a' AND id = 'srv-1'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRow(`SELECT COUNT(*) FROM host_address_bindings WHERE host_id = 'srv-1'`).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("cascade after 0011: bindings left=%d err=%v", n, err)
+	}
+	if err := st.Migrate(ctx); err != nil {
+		t.Fatalf("second Migrate: %v", err)
+	}
+}

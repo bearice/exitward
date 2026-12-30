@@ -42,8 +42,8 @@ func (s *Service) planMergeHost(ctx context.Context, tx store.PolicyTx, req Requ
 	if !ok {
 		return fmt.Errorf("%w: host %s", store.ErrNotFound, m.TargetHostID)
 	}
-	if !store.IsObservedHostID(src.ID) {
-		return invalidf("only auto-created unknown-* or mac-* hosts can be merged (got %q)", src.ID)
+	if !store.IsMergeableHostID(src.ID) {
+		return invalidf("only auto-created unknown-*, mac-* or k8s-* hosts can be merged (got %q)", src.ID)
 	}
 	if src.Protected {
 		return ErrProtectedMerge

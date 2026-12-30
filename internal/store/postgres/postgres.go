@@ -423,6 +423,22 @@ func (s *Store) BindHostAddress(ctx context.Context, b store.AddressBinding) err
 			return err
 		}
 	}
+	if b.Source == store.SourceK8sPod && b.ValidTo == nil {
+		// See sqlite.bindAddressTx: Pod IP recycling between k8s_pod holders.
+		if _, err := tx.Exec(ctx, `
+			DELETE FROM host_address_bindings
+			WHERE network_id = $1 AND ip = $2 AND host_id <> $3 AND source = $4 AND valid_from >= $5`,
+			b.NetworkID, b.IP, b.HostID, store.SourceK8sPod, b.ValidFrom.UTC()); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `
+			UPDATE host_address_bindings SET valid_to = $5
+			WHERE network_id = $1 AND ip = $2 AND host_id <> $3 AND source = $4
+			  AND valid_from < $5 AND valid_to IS NOT NULL AND valid_to > $5`,
+			b.NetworkID, b.IP, b.HostID, store.SourceK8sPod, b.ValidFrom.UTC()); err != nil {
+			return err
+		}
+	}
 	if _, err := tx.Exec(ctx, `
 		UPDATE host_address_bindings SET valid_to = $1
 		WHERE network_id = $2 AND ip = $3 AND valid_to IS NULL AND valid_from < $1`,

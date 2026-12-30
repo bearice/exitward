@@ -107,6 +107,11 @@ type Engine struct {
 	// tiNetworks lists networks with a read-only external decision feed
 	// (crowdsec_lapi); ti_hit lookups are skipped entirely elsewhere.
 	tiNetworks map[string]struct{}
+	// k8sPodCIDRs holds the Kubernetes adapter's pod_cidrs allowlist per
+	// network: Pod IPs are owned by k8s_pod bindings (or the cidr_map
+	// fallback), never fanned out into L2/lease per-IP bindings of the node
+	// MAC that forwards them.
+	k8sPodCIDRs map[string][]netip.Prefix
 
 	enricher EnrichmentEnqueuer
 	exporter AnomalyExporter
@@ -171,7 +176,14 @@ func New(st store.Store, cfg *config.ServerConfig) *Engine {
 	if cfg.CrowdSecLAPI.Enabled && strings.TrimSpace(cfg.CrowdSecLAPI.NetworkID) != "" {
 		tiNetworks[cfg.CrowdSecLAPI.NetworkID] = struct{}{}
 	}
+	k8sPodCIDRs := map[string][]netip.Prefix{}
+	if cfg.Kubernetes.Enabled && strings.TrimSpace(cfg.Kubernetes.NetworkID) != "" {
+		if pfx, err := cfg.Kubernetes.ParsePodCIDRs(); err == nil {
+			k8sPodCIDRs[cfg.Kubernetes.NetworkID] = pfx
+		}
+	}
 	return &Engine{
+		k8sPodCIDRs:  k8sPodCIDRs,
 		tiNetworks:   tiNetworks,
 		store:        st,
 		cfg:          cfg,
@@ -183,6 +195,17 @@ func New(st store.Store, cfg *config.ServerConfig) *Engine {
 		triageYAML:   dyntriage.Defaults(cfg.Triage),
 		networkIDs:   nets,
 	}
+}
+
+// inK8sPodCIDR reports whether addr lies inside the Kubernetes adapter's
+// pod_cidrs of networkID.
+func (e *Engine) inK8sPodCIDR(networkID string, addr netip.Addr) bool {
+	for _, p := range e.k8sPodCIDRs[networkID] {
+		if p.Contains(addr) {
+			return true
+		}
+	}
+	return false
 }
 
 // SetEnricher attaches the asynchronous enrichment queue (optional).
@@ -414,6 +437,9 @@ func (e *Engine) processEvent(ctx context.Context, agent *authz.AgentPrincipal, 
 		if _, mapped, err := e.matchCIDRHost(ctx, agent.NetworkID, addr); err != nil {
 			return err
 		} else if mapped {
+			return nil
+		}
+		if e.inK8sPodCIDR(agent.NetworkID, addr) {
 			return nil
 		}
 		if hostID == "" {

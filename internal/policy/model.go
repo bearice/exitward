@@ -118,7 +118,8 @@ type HostPostureSpec struct {
 	AgentAutonomy string `json:"agent_autonomy,omitempty"`
 }
 
-// HostMergeSpec folds an observed (unknown-* / mac-*) host into another host.
+// HostMergeSpec folds an observed (unknown-* / mac-*) or Kubernetes workload
+// (k8s-*) host into another host.
 type HostMergeSpec struct {
 	SourceHostID string `json:"source_host_id"`
 	TargetHostID string `json:"target_host_id"`

@@ -602,6 +602,26 @@ func bindAddressTx(ctx context.Context, tx *sql.Tx, b store.AddressBinding) erro
 			return err
 		}
 	}
+	if b.Source == store.SourceK8sPod && b.ValidTo == nil {
+		// Pod IP recycling (the CNI handed workload A's address to workload
+		// B): another host's k8s_pod binding starting at/after newFrom is
+		// dropped and a closed one straddling newFrom is truncated, keeping
+		// [valid_from, valid_to) intervals disjoint. Open ones starting
+		// earlier are closed at newFrom below (rank preflight passed).
+		if _, err := tx.ExecContext(ctx, `
+			DELETE FROM host_address_bindings
+			WHERE network_id = ? AND ip = ? AND host_id <> ? AND source = ? AND valid_from >= ?`,
+			b.NetworkID, b.IP, b.HostID, store.SourceK8sPod, newFrom); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE host_address_bindings SET valid_to = ?
+			WHERE network_id = ? AND ip = ? AND host_id <> ? AND source = ?
+			  AND valid_from < ? AND valid_to IS NOT NULL AND valid_to > ?`,
+			newFrom, b.NetworkID, b.IP, b.HostID, store.SourceK8sPod, newFrom, newFrom); err != nil {
+			return err
+		}
+	}
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE host_address_bindings
 		SET valid_to = ?
