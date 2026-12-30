@@ -280,6 +280,9 @@ func planCreateHost(ctx context.Context, tx store.PolicyTx, req Request, pl *pla
 	if lower := strings.ToLower(id); strings.HasPrefix(lower, config.UnknownHostPrefix) || strings.HasPrefix(lower, config.MACHostPrefix) {
 		return invalidf("host_id %q uses a reserved prefix (%s / %s)", id, config.UnknownHostPrefix, config.MACHostPrefix)
 	}
+	if config.IsK8sWorkloadHostID(id) {
+		return invalidf("host_id %q has the reserved Kubernetes workload host id form (k8s-<slug>-<12 hex>)", id)
+	}
 	if _, exists := pl.before.host(id); exists {
 		return fmt.Errorf("%w: %s", store.ErrHostExists, id)
 	}

@@ -151,3 +151,28 @@ kubernetes:
 		t.Fatalf("load: %+v %v", cfg, err)
 	}
 }
+
+func TestStaticHostsRejectK8sWorkloadIDForm(t *testing.T) {
+	for id, reserved := range map[string]bool{
+		"k8s-web-frontend-8f2c167aedfa": true,
+		"K8S-ci-8f911731b8ec":           true,
+		"k8s-pods":                      false,
+		"k8s-batch-pods":                false,
+		"k8s-new":                       false,
+		"k8s-web-frontend-8f2c167aedf":  false, // 11 hex
+		"k8s-web-frontend-8f2c167aedfg": false,
+	} {
+		if got := IsK8sWorkloadHostID(id); got != reserved {
+			t.Errorf("IsK8sWorkloadHostID(%q) = %v", id, got)
+		}
+		c := &ServerConfig{Database: DatabaseConfig{Driver: "sqlite", DSN: "x"}, StaticHosts: []StaticHostConfig{{ID: id, NetworkID: "net-a", DisplayName: "x", Role: "container", Mode: "observe", AgentAutonomy: "suggest_only"}}}
+		c.ApplyDefaults()
+		err := c.Validate()
+		if reserved && (err == nil || !strings.Contains(err.Error(), "reserved Kubernetes workload")) {
+			t.Errorf("static_hosts %q accepted: %v", id, err)
+		}
+		if !reserved && err != nil && strings.Contains(err.Error(), "reserved Kubernetes workload") {
+			t.Errorf("static_hosts %q wrongly reserved: %v", id, err)
+		}
+	}
+}

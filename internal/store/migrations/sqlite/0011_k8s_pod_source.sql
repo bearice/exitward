@@ -4,7 +4,10 @@
 -- with the standard CREATE/INSERT SELECT/DROP/RENAME procedure, preserving
 -- every row and column from 0001_init, the (network_id, host_id) -> hosts
 -- ON DELETE CASCADE foreign key, the valid_to > valid_from CHECK and both
--- indexes. No table references host_address_bindings. Store.Migrate disables
+-- indexes. Operator-added triggers / indexes on host_address_bindings (which
+-- DROP TABLE would silently remove) are captured by the Go migration runner
+-- (tableRebuildMigrations) and recreated verbatim in the same transaction.
+-- No table references host_address_bindings. Store.Migrate disables
 -- foreign_keys on the writer connection before this transaction, runs
 -- PRAGMA foreign_key_check before commit and restores foreign_keys = ON.
 CREATE TABLE host_address_bindings_new (

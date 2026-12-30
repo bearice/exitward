@@ -98,7 +98,7 @@ func TestResolveWorkload(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			w := ResolveWorkload(&c.pod, c.rs, agg)
-			if w.Kind != c.kind || w.Name != c.wl || w.HostID != c.hostID || w.DisplayName != c.display {
+			if w.Kind != c.kind || w.Name != c.wl || w.HostID != HostID(w.Namespace, c.kind, c.wl) || !strings.HasPrefix(w.HostID, c.hostID+"-") || w.DisplayName != c.display {
 				t.Fatalf("got %+v, want kind=%s name=%s host=%s display=%s", w, c.kind, c.wl, c.hostID, c.display)
 			}
 		})
@@ -107,37 +107,58 @@ func TestResolveWorkload(t *testing.T) {
 
 var validHostID = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
 
+// hid is the deterministic host ID of a workload (tests).
+func hid(ns, kind, name string) string { return HostID(ns, kind, name) }
+
 func TestHostID(t *testing.T) {
-	if got := HostID("Web_NS", "Front End"); got != "k8s-web_ns-front-end" {
+	digestForm := regexp.MustCompile(`^k8s-[a-z0-9._-]+-[0-9a-f]{12}$`)
+	if got := HostID("Web_NS", KindDeployment, "Front End"); !strings.HasPrefix(got, "k8s-web_ns-front-end-") || !digestForm.MatchString(got) {
 		t.Fatalf("sanitize: %q", got)
 	}
-	if got := HostID("ci", AggregateWorkload); got != "k8s-ci" {
+	if got := HostID("ci", KindNamespace, AggregateWorkload); !strings.HasPrefix(got, "k8s-ci-") || !digestForm.MatchString(got) {
 		t.Fatalf("aggregate: %q", got)
 	}
-	exact := HostID("abcdefghij", strings.Repeat("w", 64-len("k8s-abcdefghij-"))) // exactly 64
-	if len(exact) != 64 || strings.Contains(exact[55:], "-") {
-		t.Fatalf("64-char id must not be hashed: %q", exact)
+	// Separator-ambiguous slugs and same-name different kinds never collide.
+	ids := map[string]string{}
+	for _, tu := range [][3]string{
+		{"a", "StatefulSet", "b-c"}, {"a-b", "StatefulSet", "c"}, {"a-b-c", KindNamespace, AggregateWorkload},
+		{"web", KindDeployment, "x"}, {"web", "StatefulSet", "x"}, {"web", "DaemonSet", "x"}, {"web", KindPod, "x"},
+		{"web", KindNamespace, AggregateWorkload}, {"web-x", KindNamespace, AggregateWorkload},
+	} {
+		id := HostID(tu[0], tu[1], tu[2])
+		if prev, dup := ids[id]; dup {
+			t.Fatalf("%v and %s share host id %s", tu, prev, id)
+		}
+		ids[id] = fmt.Sprint(tu)
+		if !digestForm.MatchString(id) || !validHostID.MatchString(id) || !config.IsK8sWorkloadHostID(id) {
+			t.Fatalf("%v: invalid id %q", tu, id)
+		}
+		if id != HostID(tu[0], tu[1], tu[2]) {
+			t.Fatal("HostID is not deterministic")
+		}
 	}
+	// The digest is over the length-delimited tuple, not a joined string.
+	if IdentityDigest("a", "b", "c") == IdentityDigest("a", "bc", "") || IdentityDigest("a/b", "c", "d") == IdentityDigest("a", "b/c", "d") {
+		t.Fatal("identity digest is not length-delimited")
+	}
+	// Long names: <= 64 chars, slug truncated cleanly, still distinct.
 	ns := "team-" + strings.Repeat("n", 50)
-	a := HostID(ns, "service-"+strings.Repeat("a", 60))
-	b := HostID(ns, "service-"+strings.Repeat("a", 59)+"b")
-	if len(a) > 64 || !validHostID.MatchString(a) || !validHostID.MatchString(b) {
-		t.Fatalf("long ids invalid: %q %q", a, b)
+	a := HostID(ns, KindDeployment, "service-"+strings.Repeat("a", 60))
+	b := HostID(ns, KindDeployment, "service-"+strings.Repeat("a", 59)+"b")
+	if len(a) != 64 || !validHostID.MatchString(a) || !validHostID.MatchString(b) || a == b {
+		t.Fatalf("long ids: %q %q", a, b)
 	}
-	if a == b {
-		t.Fatalf("long ids sharing a 55-char prefix collide: %q", a)
-	}
-	if a != HostID(ns, "service-"+strings.Repeat("a", 60)) {
-		t.Fatal("HostID is not deterministic")
-	}
-	// Suffix is the first 8 hex digits of sha256(ns + "/" + workload).
-	if !regexp.MustCompile(`^k8s-team-n+-[0-9a-f]{8}$`).MatchString(a) || len(a) != 64 {
-		t.Fatalf("hashed form: %q (len %d)", a, len(a))
-	}
-	// Separators are trimmed before the hash suffix.
-	c := HostID(strings.Repeat("x", 50), "-"+strings.Repeat("y", 20))
+	c := HostID(strings.Repeat("x", 50), KindPod, "-"+strings.Repeat("y", 20))
 	if strings.Contains(c, "--") || !validHostID.MatchString(c) {
 		t.Fatalf("trim: %q", c)
+	}
+	// Golden value: the identity scheme must never change silently (it keys
+	// host policy and history across releases).
+	if got := HostID("web", KindDeployment, "frontend"); got != "k8s-web-frontend-8f2c167aedfa" {
+		t.Fatalf("golden workload id changed: %q", got)
+	}
+	if got := HostID("ci", KindNamespace, AggregateWorkload); got != "k8s-ci-8f911731b8ec" {
+		t.Fatalf("golden aggregate id changed: %q", got)
 	}
 }
 
@@ -366,13 +387,13 @@ func TestSafetyFilters(t *testing.T) {
 		}
 	})
 	e.resync()
-	e.wantActive(map[string]string{"10.42.1.5": "k8s-web-dual", "2001:db8:42::1:5": "k8s-web-dual"})
-	for _, id := range []string{"k8s-web-node-agent", "k8s-web-done", "k8s-web-crash", "k8s-kube-system-coredns", "k8s-web-outside", "k8s-web-pending"} {
+	e.wantActive(map[string]string{"10.42.1.5": hid("web", KindDeployment, "dual"), "2001:db8:42::1:5": hid("web", KindDeployment, "dual")})
+	for _, id := range []string{hid("web", "DaemonSet", "node-agent"), hid("web", KindJob, "done"), hid("web", KindJob, "crash"), hid("kube-system", KindDeployment, "coredns"), hid("web", KindDeployment, "outside"), hid("web", KindDeployment, "pending")} {
 		if _, err := e.st.GetHost(context.Background(), testNet, id); !errors.Is(err, store.ErrNotFound) {
 			t.Fatalf("filtered pod created host %s (err %v)", id, err)
 		}
 	}
-	h, err := e.st.GetHost(context.Background(), testNet, "k8s-web-dual")
+	h, err := e.st.GetHost(context.Background(), testNet, hid("web", KindDeployment, "dual"))
 	if err != nil || h.Role != "container" || h.Mode != "observe" || h.AgentAutonomy != "suggest_only" || h.NameSource != "auto" || h.DisplayName != "web/dual" {
 		t.Fatalf("host: %+v %v", h, err)
 	}
@@ -410,7 +431,7 @@ func TestListWatchLifecycle(t *testing.T) {
 	if !e.w.Stats().ReplicaSetLookup {
 		t.Fatal("replicaset lookup should be available")
 	}
-	e.wantActive(map[string]string{"10.42.0.5": "k8s-web-frontend"})
+	e.wantActive(map[string]string{"10.42.0.5": hid("web", KindDeployment, "frontend")})
 
 	pod2 := withRV(mkPod("web", "frontend-6b7c9d8f5c-bbbbb", "Running", deploy("frontend"), "10.42.0.6", "2001:db8:42::6"), "101")
 	pod2mod := withRV(mkPod("web", "frontend-6b7c9d8f5c-bbbbb", "Running", deploy("frontend"), "10.42.0.7", "2001:db8:42::6"), "102")
@@ -426,7 +447,7 @@ func TestListWatchLifecycle(t *testing.T) {
 		t.Fatalf("watch rv=%q err=%v", rv, err)
 	}
 	// pod2's IPv4 changed: the old one closed immediately; pod1 deleted.
-	e.wantActive(map[string]string{"10.42.0.7": "k8s-web-frontend", "2001:db8:42::6": "k8s-web-frontend"})
+	e.wantActive(map[string]string{"10.42.0.7": hid("web", KindDeployment, "frontend"), "2001:db8:42::6": hid("web", KindDeployment, "frontend")})
 	if got := e.api.watchRVs; len(got) != 1 || got[0] != "100" {
 		t.Fatalf("watch resourceVersions %v", got)
 	}
@@ -437,7 +458,7 @@ func TestListWatchLifecycle(t *testing.T) {
 	if rv, err = e.watch(rv); err != nil || rv != "105" {
 		t.Fatalf("watch after malformed: %q %v", rv, err)
 	}
-	e.wantActive(map[string]string{"10.42.0.7": "k8s-web-frontend", "2001:db8:42::6": "k8s-web-frontend", "10.42.3.1": "k8s-db-pg"})
+	e.wantActive(map[string]string{"10.42.0.7": hid("web", KindDeployment, "frontend"), "2001:db8:42::6": hid("web", KindDeployment, "frontend"), "10.42.3.1": hid("db", "StatefulSet", "pg")})
 }
 
 func TestSameWorkloadIPReuseRefcount(t *testing.T) {
@@ -456,7 +477,7 @@ func TestSameWorkloadIPReuseRefcount(t *testing.T) {
 	if _, err := e.watch("100"); err != nil {
 		t.Fatal(err)
 	}
-	e.wantActive(map[string]string{"10.42.0.20": "k8s-web-api"})
+	e.wantActive(map[string]string{"10.42.0.20": hid("web", KindDeployment, "api")})
 }
 
 func TestPodIPRecycling(t *testing.T) {
@@ -473,13 +494,13 @@ func TestPodIPRecycling(t *testing.T) {
 	if _, err := e.watch("100"); err != nil {
 		t.Fatal(err)
 	}
-	e.wantActive(map[string]string{"10.42.0.30": "k8s-jobs-b", "2001:db8:42::30": "k8s-jobs-b"})
+	e.wantActive(map[string]string{"10.42.0.30": hid("jobs", KindDeployment, "b"), "2001:db8:42::30": hid("jobs", KindDeployment, "b")})
 	// A's binding was closed (not deleted) at B's valid_from: history kept.
 	at := time.Date(2026, 1, 2, 3, 4, 1, 500, time.UTC)
-	if h, err := e.st.ResolveHostAt(ctx, testNet, "10.42.0.30", at); err != nil || h.ID != "k8s-web-a" {
+	if h, err := e.st.ResolveHostAt(ctx, testNet, "10.42.0.30", at); err != nil || h.ID != hid("web", KindDeployment, "a") {
 		t.Fatalf("history at %v: %+v %v", at, h, err)
 	}
-	if h, err := e.st.ResolveHostAt(ctx, testNet, "10.42.0.30", at.Add(time.Hour)); err != nil || h.ID != "k8s-jobs-b" {
+	if h, err := e.st.ResolveHostAt(ctx, testNet, "10.42.0.30", at.Add(time.Hour)); err != nil || h.ID != hid("jobs", KindDeployment, "b") {
 		t.Fatalf("now: %+v %v", h, err)
 	}
 	// A resync agrees with the store state (no churn).
@@ -490,7 +511,7 @@ func TestPodIPRecycling(t *testing.T) {
 	if after.Bound != before.Bound || after.Closed != before.Closed {
 		t.Fatalf("idempotent resync changed bindings: %+v -> %+v", before, after)
 	}
-	e.wantActive(map[string]string{"10.42.0.30": "k8s-jobs-b", "2001:db8:42::30": "k8s-jobs-b"})
+	e.wantActive(map[string]string{"10.42.0.30": hid("jobs", KindDeployment, "b"), "2001:db8:42::30": hid("jobs", KindDeployment, "b")})
 }
 
 func TestResyncClosesStaleAndRepairs(t *testing.T) {
@@ -503,27 +524,27 @@ func TestResyncClosesStaleAndRepairs(t *testing.T) {
 		}
 	})
 	e.resync()
-	e.wantActive(map[string]string{"10.42.0.40": "k8s-web-a", "10.42.0.41": "k8s-web-b"})
+	e.wantActive(map[string]string{"10.42.0.40": hid("web", KindDeployment, "a"), "10.42.0.41": hid("web", KindDeployment, "b")})
 	// The DELETED event of b was missed; a binding was also lost.
-	if _, err := e.st.CloseSourceBinding(ctx, testNet, "10.42.0.40", "k8s-web-a", store.SourceK8sPod, time.Date(2026, 1, 2, 3, 4, 1, 500_000_000, time.UTC)); err != nil {
+	if _, err := e.st.CloseSourceBinding(ctx, testNet, "10.42.0.40", hid("web", KindDeployment, "a"), store.SourceK8sPod, time.Date(2026, 1, 2, 3, 4, 1, 500_000_000, time.UTC)); err != nil {
 		t.Fatal(err)
 	}
 	e.api.set(func(m *mockAPI) { m.pods = m.pods[:1]; m.rv = "200" })
 	if rv := e.resync(); rv != "200" {
 		t.Fatalf("rv %q", rv)
 	}
-	e.wantActive(map[string]string{"10.42.0.40": "k8s-web-a"})
+	e.wantActive(map[string]string{"10.42.0.40": hid("web", KindDeployment, "a")})
 	if n := e.w.Stats().TrackedPods; n != 1 {
 		t.Fatalf("tracked pods %d", n)
 	}
 	// A non-k8s binding of the same host is never closed by reconciliation.
-	if err := e.st.BindHostAddress(ctx, store.AddressBinding{NetworkID: testNet, IP: "10.42.9.9", HostID: "k8s-web-a", Source: "static_inventory", ValidFrom: time.Date(2026, 1, 2, 3, 0, 0, 0, time.UTC)}); err != nil {
+	if err := e.st.BindHostAddress(ctx, store.AddressBinding{NetworkID: testNet, IP: "10.42.9.9", HostID: hid("web", KindDeployment, "a"), Source: "static_inventory", ValidFrom: time.Date(2026, 1, 2, 3, 0, 0, 0, time.UTC)}); err != nil {
 		t.Fatal(err)
 	}
 	e.api.set(func(m *mockAPI) { m.pods = nil })
 	e.resync()
 	e.wantActive(map[string]string{})
-	if h, err := e.st.ResolveHostAt(ctx, testNet, "10.42.9.9", time.Now()); err != nil || h.ID != "k8s-web-a" {
+	if h, err := e.st.ResolveHostAt(ctx, testNet, "10.42.9.9", time.Now()); err != nil || h.ID != hid("web", KindDeployment, "a") {
 		t.Fatalf("static binding of a k8s host closed by reconciliation: %+v %v", h, err)
 	}
 }
@@ -552,7 +573,7 @@ func TestPrecedenceAndOperatorEdits(t *testing.T) {
 		m.pods = []Pod{mkPod("web", "a-6b7c9d8f5c-aaaaa", "Running", deploy("a"), "10.42.0.50", "10.42.0.51", "2001:db8:42::50")}
 	})
 	e.resync()
-	e.wantActive(map[string]string{"2001:db8:42::50": "k8s-web-a"})
+	e.wantActive(map[string]string{"2001:db8:42::50": hid("web", KindDeployment, "a")})
 	if st := e.w.Stats(); st.SkippedPrecedence != 2 {
 		t.Fatalf("skipped precedence %d", st.SkippedPrecedence)
 	}
@@ -562,51 +583,114 @@ func TestPrecedenceAndOperatorEdits(t *testing.T) {
 		}
 	}
 	// Operator edits of the k8s host survive resyncs (insert-if-absent).
-	if err := e.st.UpsertHost(ctx, store.HostRecord{ID: "k8s-web-a", NetworkID: testNet, DisplayName: "Shop frontend", Role: "server", Mode: "warn", AgentAutonomy: "suggest_only", Notes: "owned by team x"}); err != nil {
+	if err := e.st.UpsertHost(ctx, store.HostRecord{ID: hid("web", KindDeployment, "a"), NetworkID: testNet, DisplayName: "Shop frontend", Role: "server", Mode: "warn", AgentAutonomy: "suggest_only", Notes: "owned by team x"}); err != nil {
 		t.Fatal(err)
 	}
 	e.resync()
-	h, err := e.st.GetHost(ctx, testNet, "k8s-web-a")
+	h, err := e.st.GetHost(ctx, testNet, hid("web", KindDeployment, "a"))
 	if err != nil || h.DisplayName != "Shop frontend" || h.Role != "server" || h.Mode != "warn" || h.Notes != "owned by team x" {
 		t.Fatalf("operator edit overwritten: %+v %v", h, err)
 	}
 }
 
-func TestCollisionAndReservedIDs(t *testing.T) {
+func TestReservedIDsFailClosed(t *testing.T) {
 	ctx := context.Background()
 	e := newEnv(t, func(c *config.KubernetesConfig) { c.NamespaceAggregation = []string{"pods", "ci"} })
-	e.w.ReserveHostIDs("k8s-ci")
-	if err := e.st.UpsertHost(ctx, store.HostRecord{ID: "k8s-pods", NetworkID: testNet, DisplayName: "Pod network", Role: "container", Mode: "observe", AgentAutonomy: "suggest_only"}); err != nil {
+	ciID := hid("ci", KindNamespace, AggregateWorkload)
+	podsID := hid("pods", KindNamespace, AggregateWorkload)
+	apiID := hid("web", KindDeployment, "api")
+	// A static host reserves the aggregated ci id and the web/api id; a
+	// cidr_map host owns the aggregated pods id. None may be adopted.
+	e.w.ReserveHostIDs(ciID, apiID)
+	if err := e.st.UpsertHost(ctx, store.HostRecord{ID: podsID, NetworkID: testNet, DisplayName: "Pod network", Role: "container", Mode: "observe", AgentAutonomy: "suggest_only"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := e.st.SeedHostCIDRBinding(ctx, store.HostCIDRBinding{NetworkID: testNet, CIDR: "10.42.0.0/16", HostID: "k8s-pods", Source: "static_inventory", CreatedAt: time.Now(), CreatedBy: "test"}); err != nil {
+	if err := e.st.SeedHostCIDRBinding(ctx, store.HostCIDRBinding{NetworkID: testNet, CIDR: "10.42.0.0/16", HostID: podsID, Source: "static_inventory", CreatedAt: time.Now(), CreatedBy: "test"}); err != nil {
 		t.Fatal(err)
 	}
 	e.api.set(func(m *mockAPI) {
 		m.pods = []Pod{
-			mkPod("a-b", "c-0", "Running", []OwnerReference{owner("StatefulSet", "c", true)}, "10.42.5.1"),
-			mkPod("a", "b-c-0", "Running", []OwnerReference{owner("StatefulSet", "b-c", true)}, "10.42.5.2"),
 			mkPod("pods", "x", "Running", nil, "10.42.5.3"),
 			mkPod("ci", "y", "Running", nil, "10.42.5.4"),
+			mkPod("web", "api-6b7c9d8f5c-aaaaa", "Running", deploy("api"), "10.42.5.5"),
+			mkPod("web", "ok-6b7c9d8f5c-aaaaa", "Running", deploy("ok"), "10.42.5.6"),
 		}
 	})
 	e.resync()
-	got := e.active()
-	if got["10.42.5.2"] != "k8s-a-b-c" {
-		t.Fatalf("first claimant (sorted) keeps the plain id: %v", got)
+	e.wantActive(map[string]string{"10.42.5.6": hid("web", KindDeployment, "ok")})
+	if st := e.w.Stats(); st.SkippedReserved != 3 {
+		t.Fatalf("skipped reserved: %+v", st)
 	}
-	if h := got["10.42.5.1"]; h == "k8s-a-b-c" || !strings.HasPrefix(h, "k8s-a-b-c-") || !validHostID.MatchString(h) {
-		t.Fatalf("colliding workload must get a hashed id: %v", got)
-	}
-	for _, ip := range []string{"10.42.5.3", "10.42.5.4"} {
-		if h := got[ip]; h == "k8s-pods" || h == "k8s-ci" || !validHostID.MatchString(h) || h == "" {
-			t.Fatalf("reserved/cidr_map id adopted for %s: %v", ip, got)
+	for _, id := range []string{ciID, apiID} {
+		if _, err := e.st.GetHost(ctx, testNet, id); !errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("reserved id %s created/adopted: %v", id, err)
 		}
 	}
-	// Stable across resyncs.
+	// Watch events fail closed too.
+	p := withRV(mkPod("web", "api-6b7c9d8f5c-bbbbb", "Running", deploy("api"), "10.42.5.7"), "101")
+	e.api.set(func(m *mockAPI) { m.watches = []watchResp{{lines: []string{ev("ADDED", p)}}} })
+	if _, err := e.watch("100"); err != nil {
+		t.Fatal(err)
+	}
+	e.wantActive(map[string]string{"10.42.5.6": hid("web", KindDeployment, "ok")})
+}
+
+// TestHostIDsRestartSafe: host IDs depend only on each workload's own
+// identity — removing a slug-collision peer and restarting the watcher on the
+// same store never moves a host to another workload.
+func TestHostIDsRestartSafe(t *testing.T) {
+	ctx := context.Background()
+	e := newEnv(t, nil)
+	sts := func(ns, name, ip string) Pod {
+		return mkPod(ns, name+"-0", "Running", []OwnerReference{owner("StatefulSet", name, true)}, ip)
+	}
+	dep := func(ns, name, ip string) Pod {
+		return mkPod(ns, name+"-6b7c9d8f5c-aaaaa", "Running", []OwnerReference{owner("ReplicaSet", name+"-6b7c9d8f5c", true)}, ip)
+	}
+	abC, aBC := hid("a-b", "StatefulSet", "c"), hid("a", "StatefulSet", "b-c")
+	webDep, webSts := hid("web", KindDeployment, "x"), hid("web", "StatefulSet", "x")
+	if abC == aBC || webDep == webSts {
+		t.Fatalf("collisions: %s %s %s %s", abC, aBC, webDep, webSts)
+	}
+	all := []Pod{sts("a", "b-c", "10.42.6.1"), sts("a-b", "c", "10.42.6.2"), dep("web", "x", "10.42.6.3"), sts("web", "x", "10.42.6.4")}
+	e.api.set(func(m *mockAPI) { m.pods = all })
 	e.resync()
-	if fmt.Sprint(sortedMap(e.active())) != fmt.Sprint(sortedMap(got)) {
-		t.Fatalf("ids changed across resync: %v vs %v", got, e.active())
+	want := map[string]string{"10.42.6.1": aBC, "10.42.6.2": abC, "10.42.6.3": webDep, "10.42.6.4": webSts}
+	e.wantActive(want)
+
+	for _, drop := range []string{"10.42.6.1", "10.42.6.3"} { // remove a/b-c, then web Deployment x
+		peerless := []Pod{}
+		for _, p := range all {
+			if p.Status.PodIP != drop {
+				peerless = append(peerless, p)
+			}
+		}
+		// Restart: a brand-new watcher (no in-memory state) on the same store,
+		// with the peer gone and pods listed in a different order.
+		for i, j := 0, len(peerless)-1; i < j; i, j = i+1, j-1 {
+			peerless[i], peerless[j] = peerless[j], peerless[i]
+		}
+		e.api.set(func(m *mockAPI) { m.pods = peerless })
+		w2, err := New(testCfg(e.srv.URL), e.st, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w2.SetClock(e.w.now)
+		e.w = w2
+		e.resync()
+		exp := map[string]string{}
+		for ip, h := range want {
+			exp[ip] = h
+		}
+		delete(exp, drop)
+		e.wantActive(exp)
+		all = peerless
+		want = exp
+	}
+	for _, id := range []string{aBC, webDep} {
+		if _, err := e.st.GetHost(ctx, testNet, id); err != nil {
+			t.Fatalf("removed workload's host %s must keep its identity (not be reused): %v", id, err)
+		}
 	}
 }
 
@@ -620,7 +704,7 @@ func TestMergedHostFollowed(t *testing.T) {
 	if err := e.st.UpsertHost(ctx, store.HostRecord{ID: "shop", NetworkID: testNet, DisplayName: "Shop", Role: "server", Mode: "observe", AgentAutonomy: "suggest_only"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := mergeHost(ctx, e.st, "k8s-web-a", "shop"); err != nil {
+	if _, err := mergeHost(ctx, e.st, hid("web", KindDeployment, "a"), "shop"); err != nil {
 		t.Fatal(err)
 	}
 	pod2 := withRV(mkPod("web", "a-6b7c9d8f5c-bbbbb", "Running", deploy("a"), "10.42.0.61"), "101")
@@ -631,7 +715,7 @@ func TestMergedHostFollowed(t *testing.T) {
 	e.wantActive(map[string]string{"10.42.0.60": "shop", "10.42.0.61": "shop"})
 	e.resync()
 	e.wantActive(map[string]string{"10.42.0.60": "shop"}) // pod2 not in LIST
-	if _, err := e.st.GetHost(ctx, testNet, "k8s-web-a"); !errors.Is(err, store.ErrNotFound) {
+	if _, err := e.st.GetHost(ctx, testNet, hid("web", KindDeployment, "a")); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("merged k8s host re-created: %v", err)
 	}
 }
@@ -693,7 +777,7 @@ func TestGoneRelistAndRunLoop(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("Run did not stop on context cancel")
 	}
-	e.wantActive(map[string]string{"10.42.0.71": "k8s-web-b"})
+	e.wantActive(map[string]string{"10.42.0.71": hid("web", KindDeployment, "b")})
 }
 
 func TestListErrorBackoffAndAuth(t *testing.T) {
@@ -720,7 +804,7 @@ func TestReplicaSetDegrade(t *testing.T) {
 	if e.w.Stats().ReplicaSetLookup {
 		t.Fatal("rs lookup should be degraded")
 	}
-	e.wantActive(map[string]string{"10.42.0.80": "k8s-web-api"})
+	e.wantActive(map[string]string{"10.42.0.80": hid("web", KindDeployment, "api")})
 }
 
 func TestMaxResponseBytes(t *testing.T) {

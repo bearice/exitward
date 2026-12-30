@@ -69,6 +69,7 @@ type Stats struct {
 	Closed            int64
 	SkippedPrecedence int64
 	SkippedOverlap    int64
+	SkippedReserved   int64
 	Errors            int64
 	TrackedPods       int
 	ReplicaSetLookup  bool
@@ -105,12 +106,13 @@ type Watcher struct {
 
 	pods      map[string]podEntry // pod UID -> eligible state
 	refs      map[bindKey]int     // live Pods per (workload host, ip)
-	claims    map[string]string   // host ID -> workload claim key
 	hostCache map[string]string   // workload host ID -> merge-resolved host ID
 	rsOwners  map[string]string   // nil: ReplicaSet lookup unavailable
 	reserved  map[string]bool     // operator-declared host IDs (static_hosts) never adopted
 	cidrHosts map[string]bool     // cidr_map host IDs (refreshed every Resync) never adopted
 	rsWarned  bool
+	// reservedWarned de-duplicates the reserved host ID error log.
+	reservedWarned map[string]bool
 
 	mu    sync.Mutex
 	stats Stats
@@ -162,31 +164,31 @@ func New(cfg config.KubernetesConfig, st Store, logger *slog.Logger) (*Watcher, 
 		return m
 	}
 	return &Watcher{
-		cfg:       cfg,
-		st:        st,
-		log:       logger.With("component", "k8s", "network_id", cfg.NetworkID, "cluster", cfg.ClusterName),
-		base:      base,
-		list:      &http.Client{Transport: transport, Timeout: timeout, CheckRedirect: noRedirect},
-		watch:     &http.Client{Transport: transport, CheckRedirect: noRedirect},
-		podCIDRs:  pfx,
-		aggregate: set(cfg.NamespaceAggregation),
-		exclude:   set(cfg.ExcludeNamespaces),
-		now:       func() time.Time { return time.Now().UTC() },
-		minBack:   time.Second,
-		maxBack:   time.Minute,
-		pods:      map[string]podEntry{},
-		refs:      map[bindKey]int{},
-		claims:    map[string]string{},
-		hostCache: map[string]string{},
-		reserved:  map[string]bool{},
-		cidrHosts: map[string]bool{},
+		cfg:            cfg,
+		st:             st,
+		log:            logger.With("component", "k8s", "network_id", cfg.NetworkID, "cluster", cfg.ClusterName),
+		base:           base,
+		list:           &http.Client{Transport: transport, Timeout: timeout, CheckRedirect: noRedirect},
+		watch:          &http.Client{Transport: transport, CheckRedirect: noRedirect},
+		podCIDRs:       pfx,
+		aggregate:      set(cfg.NamespaceAggregation),
+		exclude:        set(cfg.ExcludeNamespaces),
+		now:            func() time.Time { return time.Now().UTC() },
+		minBack:        time.Second,
+		maxBack:        time.Minute,
+		pods:           map[string]podEntry{},
+		refs:           map[bindKey]int{},
+		reservedWarned: map[string]bool{},
+		hostCache:      map[string]string{},
+		reserved:       map[string]bool{},
+		cidrHosts:      map[string]bool{},
 	}, nil
 }
 
 // ReserveHostIDs marks operator-declared host IDs (e.g. static_hosts of the
-// network, which may legitimately use k8s-* ids such as a cidr_map
-// "k8s-pods" host) that a workload must never adopt: a colliding workload
-// gets the hashed host ID form instead. Call before Run.
+// network) that a workload must never adopt: a workload whose deterministic
+// ID is reserved is refused with an error log instead (its Pod IPs keep the
+// cidr_map fallback). Call before Run.
 func (w *Watcher) ReserveHostIDs(ids ...string) {
 	for _, id := range ids {
 		w.reserved[id] = true
@@ -320,25 +322,23 @@ func (w *Watcher) inPodCIDRs(a netip.Addr) bool {
 	return false
 }
 
-// workloadFor resolves p's workload and applies the host ID collision guard:
-// two distinct workloads whose sanitized IDs coincide (e.g. namespace "a-b"
-// workload "c" vs namespace "a" workload "b-c") never share a host — the
-// later claimant gets the hashed form — and a workload never adopts a
-// reserved (static_hosts) or cidr_map host ID.
-func (w *Watcher) workloadFor(p *Pod) Workload {
+// workloadFor resolves p's workload. Host IDs are deterministic (see
+// HostID), so there is no per-process claim state: the same workload maps to
+// the same ID across restarts regardless of which other workloads exist. A
+// workload whose ID is an operator-declared (static_hosts) or cidr_map host
+// ID is refused (fail closed: never adopted, never re-keyed) and reported.
+func (w *Watcher) workloadFor(p *Pod) (Workload, bool) {
 	wl := ResolveWorkload(p, w.rsOwners, w.aggregate)
-	key := wl.claimKey()
-	owner, claimed := w.claims[wl.HostID]
-	if (claimed && owner != key) || w.reserved[wl.HostID] || w.cidrHosts[wl.HostID] {
-		alt := hashedID(wl.HostID, key)
-		if o2, ok := w.claims[alt]; !ok || o2 == key {
-			w.claims[alt] = key
-			wl.HostID = alt
-			return wl
+	if w.reserved[wl.HostID] || w.cidrHosts[wl.HostID] {
+		w.count(func(s *Stats) { s.SkippedReserved++ })
+		if !w.reservedWarned[wl.HostID] {
+			w.reservedWarned[wl.HostID] = true
+			w.log.Error("kubernetes workload host id is reserved by an operator-declared host; workload not attributed",
+				"host_id", wl.HostID, "kind", wl.Kind, "workload", wl.DisplayName)
 		}
+		return Workload{}, false
 	}
-	w.claims[wl.HostID] = key
-	return wl
+	return wl, true
 }
 
 func podKey(p *Pod) string {
@@ -445,7 +445,9 @@ func (w *Watcher) applyPod(ctx context.Context, p *Pod, deleted bool) error {
 	var next podEntry
 	if !deleted {
 		if ips := w.eligibleIPs(p); len(ips) > 0 {
-			next = podEntry{wl: w.workloadFor(p), ips: ips}
+			if wl, ok := w.workloadFor(p); ok {
+				next = podEntry{wl: wl, ips: ips}
+			}
 		}
 	}
 	at := w.now()
@@ -583,23 +585,12 @@ func (w *Watcher) Resync(ctx context.Context) (string, error) {
 		}
 		return pods[i].Metadata.Name < pods[j].Metadata.Name
 	})
-	// Rebuild host ID claims: keep existing claims of workloads still
-	// present (stable IDs), then let new workloads claim in sorted order.
-	present := map[string]bool{}
-	for _, p := range pods {
-		if len(w.eligibleIPs(p)) > 0 {
-			present[ResolveWorkload(p, w.rsOwners, w.aggregate).claimKey()] = true
-		}
-	}
-	for id, key := range w.claims {
-		if !present[key] {
-			delete(w.claims, id)
-		}
-	}
 	entries := map[string]podEntry{}
 	for _, p := range pods {
 		if ips := w.eligibleIPs(p); len(ips) > 0 {
-			entries[podKey(p)] = podEntry{wl: w.workloadFor(p), ips: ips}
+			if wl, ok := w.workloadFor(p); ok {
+				entries[podKey(p)] = podEntry{wl: wl, ips: ips}
+			}
 		}
 	}
 	pickPodsByIP(pods, entries)

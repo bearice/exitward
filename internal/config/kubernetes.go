@@ -16,7 +16,7 @@ import (
 // KubernetesConfig enables the read-only Kubernetes / K3s Pod workload
 // identity adapter (internal/adapters/k8s). It LISTs and WATCHes Pods (and
 // optionally ReplicaSets) and binds each eligible Pod IP inside pod_cidrs to a
-// stable k8s-<namespace>-<workload> host (binding source k8s_pod). It never
+// stable k8s-<namespace>-<workload>-<digest> host (binding source k8s_pod). It never
 // writes to the Kubernetes API and never writes egress policy.
 type KubernetesConfig struct {
 	Enabled     bool   `yaml:"enabled"`
@@ -59,9 +59,18 @@ const (
 )
 
 var (
-	k8sNamespaceRe = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$`)
-	k8sClusterRe   = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$`)
+	// k8sWorkloadHostIDRe matches the deterministic host IDs the Kubernetes
+	// adapter generates ("k8s-<slug>-<12 hex identity digest>"). Operators
+	// may not create hosts in this form (static_hosts / create_host), so a
+	// generated ID can never silently adopt an operator-made host.
+	k8sWorkloadHostIDRe = regexp.MustCompile(`^(?i)k8s-[a-z0-9._-]*-[0-9a-f]{12}$`)
+	k8sNamespaceRe      = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$`)
+	k8sClusterRe        = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$`)
 )
+
+// IsK8sWorkloadHostID reports whether id has the form of a Kubernetes
+// adapter workload host ID ("k8s-<slug>-<12 hex>"), reserved for the adapter.
+func IsK8sWorkloadHostID(id string) bool { return k8sWorkloadHostIDRe.MatchString(id) }
 
 // WithDefaults returns a copy with zero values replaced by adapter defaults.
 func (c KubernetesConfig) WithDefaults() KubernetesConfig {

@@ -672,3 +672,58 @@ func TestMigration0010To0011K8sPodSource(t *testing.T) {
 		t.Fatalf("second Migrate: %v", err)
 	}
 }
+
+// TestMigration0011PreservesCustomTriggersAndIndexes: the 0011 table rebuild
+// keeps operator-added triggers and indexes on host_address_bindings (they
+// still exist and still fire), and the upgrade stays idempotent.
+func TestMigration0011PreservesCustomTriggersAndIndexes(t *testing.T) {
+	ctx := context.Background()
+	st := openV0010(t)
+	db := st.writer
+	for _, q := range []string{
+		`CREATE TABLE binding_audit (id TEXT, source TEXT)`,
+		`CREATE TRIGGER custom_binding_insert AFTER INSERT ON host_address_bindings BEGIN INSERT INTO binding_audit VALUES (NEW.id, NEW.source); END`,
+		`CREATE INDEX custom_hab_mac ON host_address_bindings (mac) WHERE mac <> ''`,
+	} {
+		if _, err := db.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	objects := `SELECT type || ':' || name || ':' || sql FROM sqlite_master WHERE tbl_name = 'host_address_bindings' AND sql IS NOT NULL ORDER BY type, name`
+	before := dumpStrings(t, db, objects)
+	beforeBindings := dumpStrings(t, db, bindingsDump)
+	if err := st.Migrate(ctx); err != nil {
+		t.Fatalf("Migrate 0010 -> 0011: %v", err)
+	}
+	after := dumpStrings(t, db, objects)
+	trim := func(in []string) []string { // the table DDL itself changes; compare triggers + indexes
+		var out []string
+		for _, s := range in {
+			if !strings.HasPrefix(s, "table:") {
+				out = append(out, s)
+			}
+		}
+		return out
+	}
+	if strings.Join(trim(after), "\n") != strings.Join(trim(before), "\n") {
+		t.Fatalf("triggers/indexes changed:\nbefore %v\nafter  %v", trim(before), trim(after))
+	}
+	if got := dumpStrings(t, db, bindingsDump); strings.Join(got, "\n") != strings.Join(beforeBindings, "\n") {
+		t.Fatalf("bindings changed: %v", got)
+	}
+	if _, err := db.Exec(`INSERT INTO host_address_bindings (id, network_id, ip, host_id, mac, source, valid_from) VALUES ('k1', 'net-a', '10.42.0.5', 'srv-1', '', 'k8s_pod', '2026-12-10T00:00:00Z')`); err != nil {
+		t.Fatalf("k8s_pod insert after 0011: %v", err)
+	}
+	if got := dumpStrings(t, db, `SELECT id || ':' || source FROM binding_audit`); strings.Join(got, ",") != "k1:k8s_pod" {
+		t.Fatalf("custom trigger did not fire after 0011: %v", got)
+	}
+	if got := dumpStrings(t, db, `PRAGMA integrity_check`); len(got) != 1 || got[0] != "ok" {
+		t.Fatalf("integrity_check: %v", got)
+	}
+	if err := st.Migrate(ctx); err != nil {
+		t.Fatalf("second Migrate: %v", err)
+	}
+	if got := dumpStrings(t, db, objects); strings.Join(trim(got), "\n") != strings.Join(trim(before), "\n") {
+		t.Fatalf("second Migrate changed triggers/indexes: %v", got)
+	}
+}

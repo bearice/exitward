@@ -217,7 +217,7 @@ func (s *Server) phase2Tools(p *authz.Principal) []map[string]any {
 			withWriteProps(updateProps), []string{"network_id", "host_id"}))
 		createProps := createHostProps()
 		createProps["network_id"] = map[string]any{"type": "string"}
-		tools = append(tools, toolDef("create_host", "Create an operator-managed host with optional static ips, MAC ownership (macs) and CIDR-mapped prefixes (cidrs, e.g. a pod network: every address inside is attributed to this host, longest prefix wins). Rejects duplicate ids, reserved unknown-*/mac-* ids, and IPs/MACs/CIDRs owned by (or CIDRs overlapping those of) another host. Creating a protected host requires two-step confirmation.",
+		tools = append(tools, toolDef("create_host", "Create an operator-managed host with optional static ips, MAC ownership (macs) and CIDR-mapped prefixes (cidrs, e.g. a pod network: every address inside is attributed to this host, longest prefix wins). Rejects duplicate ids, reserved unknown-*/mac-* ids, Kubernetes-adapter workload ids (k8s-<slug>-<12 hex>), and IPs/MACs/CIDRs owned by (or CIDRs overlapping those of) another host. Creating a protected host requires two-step confirmation.",
 			withWriteProps(createProps), []string{"network_id", "host_id"}))
 		bindProps := bindingsProps()
 		bindProps["network_id"] = map[string]any{"type": "string"}

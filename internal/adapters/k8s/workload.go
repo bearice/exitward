@@ -2,8 +2,8 @@
 // identity adapter. It LISTs and WATCHes Pods (and optionally ReplicaSets)
 // over the API server's REST interface and binds each eligible Pod IP inside
 // the configured pod_cidrs allowlist to a stable logical-workload host
-// (k8s-<namespace>-<workload>, role container) through host_address_bindings
-// rows with source k8s_pod.
+// (k8s-<namespace>-<workload>-<12 hex identity digest>, role container)
+// through host_address_bindings rows with source k8s_pod.
 //
 // Safety: hostNetwork Pods (node IPs), Succeeded/Failed Pods, excluded
 // namespaces and IPs outside pod_cidrs are never bound; k8s_pod bindings rank
@@ -14,6 +14,7 @@ package k8s
 
 import (
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -39,9 +40,14 @@ const (
 	// AggregateWorkload is the workload name of an aggregated namespace.
 	AggregateWorkload = "*"
 
-	maxHostIDLen      = 64
-	hashedPrefixLen   = 55
+	maxHostIDLen = 64
+	// HostIDDigestHex is the length of the identity digest suffix of every
+	// workload host ID.
+	HostIDDigestHex   = 12
 	maxDisplayNameLen = 128
+	// identityDomain separates workload identity digests from any other
+	// SHA-256 use (bump the version to deliberately re-key every host).
+	identityDomain = "exitward/k8s-workload-identity/v1"
 )
 
 var (
@@ -56,7 +62,6 @@ var (
 	// name: <ephemeral-runner-set>-runner-<random>.
 	ephemeralRunnerRe = regexp.MustCompile(`^(.+)-runner-[0-9a-z]{4,10}$`)
 	kindRe            = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9]{0,62}$`)
-	hostIDRe          = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
 )
 
 // Workload is the stable logical identity a Pod is attributed to.
@@ -67,9 +72,6 @@ type Workload struct {
 	HostID      string
 	DisplayName string
 }
-
-// claimKey identifies a workload for host ID collision detection.
-func (w Workload) claimKey() string { return w.Namespace + "/" + w.Kind + "/" + w.Name }
 
 // OwnerReference is metadata.ownerReferences[].
 type OwnerReference struct {
@@ -229,7 +231,7 @@ func newWorkload(ns, kind, name string) Workload {
 	if len(display) > maxDisplayNameLen {
 		display = truncateUTF8(display, maxDisplayNameLen)
 	}
-	return Workload{Namespace: ns, Kind: kind, Name: name, HostID: HostID(ns, name), DisplayName: display}
+	return Workload{Namespace: ns, Kind: kind, Name: name, HostID: HostID(ns, kind, name), DisplayName: display}
 }
 
 // Sanitize lowercases s and replaces every character outside [a-z0-9._-]
@@ -248,30 +250,45 @@ func Sanitize(s string) string {
 	return b.String()
 }
 
-// HostID returns the deterministic host ID of a workload:
-// k8s-<ns>-<workload> (k8s-<ns> for an aggregated namespace), sanitized; an
-// ID longer than 64 characters keeps its first 55 characters and appends
-// "-" + the first 8 hex digits of sha256(namespace + "/" + workload).
-func HostID(namespace, workload string) string {
-	id := store.K8sHostPrefix + Sanitize(namespace)
-	if workload != AggregateWorkload {
-		id += "-" + Sanitize(workload)
+// IdentityDigest returns the first HostIDDigestHex hex digits of a
+// domain-separated SHA-256 over the canonical, length-delimited workload
+// identity tuple (namespace, kind, name). Every field is prefixed with its
+// 8-byte big-endian length, so no two distinct tuples share an encoding
+// (unlike "namespace-name", where "a"/"b-c" and "a-b"/"c" coincide).
+func IdentityDigest(namespace, kind, name string) string {
+	h := sha256.New()
+	var l [8]byte
+	for _, f := range []string{identityDomain, namespace, kind, name} {
+		binary.BigEndian.PutUint64(l[:], uint64(len(f)))
+		h.Write(l[:])
+		h.Write([]byte(f))
 	}
-	if len(id) <= maxHostIDLen && hostIDRe.MatchString(id) {
-		return id
-	}
-	return hashedID(id, namespace+"/"+workload)
+	return hex.EncodeToString(h.Sum(nil))[:HostIDDigestHex]
 }
 
-// hashedID truncates id to 55 characters (dropping trailing separators) and
-// appends "-<8 hex of sha256(seed)>".
-func hashedID(id, seed string) string {
-	sum := sha256.Sum256([]byte(seed))
-	if len(id) > hashedPrefixLen {
-		id = id[:hashedPrefixLen]
+// HostID returns the deterministic, observation-order-independent host ID of
+// a workload: "k8s-" + a readable sanitized slug ("<ns>-<name>", or "<ns>"
+// for an aggregated namespace; truncated to fit 64 characters) + "-" +
+// IdentityDigest(namespace, kind, name). The slug is cosmetic: identity comes
+// only from the digest suffix, so workloads whose slugs coincide (a/b-c vs
+// a-b/c, or a Deployment and a StatefulSet named alike) always get distinct
+// IDs, and the ID never depends on which other workloads exist or on
+// process restarts. An aggregated namespace hashes the tuple
+// (namespace, "Namespace", "*"); "*" is not a valid Kubernetes object name,
+// so it is disjoint from every real workload tuple.
+func HostID(namespace, kind, workload string) string {
+	slug := Sanitize(namespace)
+	if workload != AggregateWorkload {
+		slug += "-" + Sanitize(workload)
 	}
-	id = strings.TrimRight(id, "-._")
-	return id + "-" + hex.EncodeToString(sum[:])[:8]
+	if max := maxHostIDLen - len(store.K8sHostPrefix) - 1 - HostIDDigestHex; len(slug) > max {
+		slug = slug[:max]
+	}
+	slug = strings.Trim(slug, "-._")
+	if slug == "" {
+		slug = "w"
+	}
+	return store.K8sHostPrefix + slug + "-" + IdentityDigest(namespace, kind, workload)
 }
 
 func truncateUTF8(s string, n int) string {

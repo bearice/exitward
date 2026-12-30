@@ -115,13 +115,17 @@ func gatePod(ns, name, rsHash string, hostNet bool, ips ...string) k8s.Pod {
 	return p
 }
 
+var (
+	webHost  = k8s.HostID("web", k8s.KindDeployment, "frontend")
+	jobHost  = k8s.HostID("jobs", k8s.KindDeployment, "worker")
+	edgeHost = k8s.HostID("edge", k8s.KindDeployment, "proxy")
+)
+
 const (
-	podV4   = "198.18.1.10"
-	podV6   = "2001:db8:1:0:42::10"
-	nodeIP  = "198.19.0.50"
-	k8sTok  = "gate-k8s-token"
-	webHost = "k8s-web-frontend"
-	jobHost = "k8s-jobs-worker"
+	podV4  = "198.18.1.10"
+	podV6  = "2001:db8:1:0:42::10"
+	nodeIP = "198.19.0.50"
+	k8sTok = "gate-k8s-token"
 	// k8sNodeMAC is node-1's NIC: un-NATted Pod traffic is forwarded with it.
 	k8sNodeMAC = "02:00:5e:00:21:01"
 	podNodeV4  = "198.19.0.60" // pod_cidrs address NOT covered by any cidr_map host
@@ -247,7 +251,7 @@ func runK8sPodGate(t *testing.T, sr storeWithRaw) {
 	if got := openFor(nodeIP); strings.Join(got, ",") != "node-1/static_inventory" {
 		t.Fatalf("node IP bindings: %v", got)
 	}
-	if _, err := st.GetHost(ctx, dhNet, "k8s-mon-node-exporter"); err == nil {
+	if n := raw.count(t, `SELECT COUNT(*) FROM hosts WHERE network_id = ? AND id LIKE 'k8s-mon-%'`, dhNet); n != 0 {
 		t.Fatal("hostNetwork pod created a host")
 	}
 	if got := ownerOf(nodeIP, 3); got != "node-1" {
@@ -266,10 +270,10 @@ func runK8sPodGate(t *testing.T, sr storeWithRaw) {
 	watch(3)
 	e.send(t, protocol.TelemetryEvent{Kind: protocol.EventKindHostBinding, EventID: "k8s-l2-1", ObservedAt: at(4),
 		HostBinding: &protocol.HostBindingObservation{IP: podNodeV4, MAC: k8sNodeMAC}})
-	if got := openFor(podNodeV4); strings.Join(got, ",") != "k8s-edge-proxy/k8s_pod" {
+	if got := openFor(podNodeV4); strings.Join(got, ",") != edgeHost+"/k8s_pod" {
 		t.Fatalf("node MAC sighting displaced the pod binding: %v", got)
 	}
-	if got := ownerOf(podNodeV4, 4); got != "k8s-edge-proxy" {
+	if got := ownerOf(podNodeV4, 4); got != edgeHost {
 		t.Fatalf("pod behind node MAC owner %s", got)
 	}
 
@@ -327,6 +331,13 @@ func runK8sPodGate(t *testing.T, sr storeWithRaw) {
 	}
 	if got := openFor("198.18.7.8"); strings.Join(got, ",") != jobHost+"/static_inventory" {
 		t.Fatalf("static binding of a k8s host: %v", got)
+	}
+
+	// Operators cannot create a host in the adapter's generated id form, so a
+	// workload can never adopt an operator-made host.
+	if code, _, out := e.hc.do("POST", "admin-secret", "/api/v1/hosts", "", map[string]any{"network_id": dhNet,
+		"host_id": k8s.HostID("web", k8s.KindDeployment, "spoof"), "display_name": "Spoof", "role": "server", "reason": "spoof"}); code != http.StatusBadRequest {
+		t.Fatalf("create_host with generated k8s id form: %d %v", code, out)
 	}
 
 	// ---------------------------------------------------------------- operator edits survive resyncs
@@ -400,14 +411,10 @@ func runK8sPodGate(t *testing.T, sr storeWithRaw) {
 	}
 }
 
-// TestK8sPodSourceMigrationPostgres upgrades a populated PostgreSQL schema
-// from 0010 to 0011_k8s_pod_source: every binding survives unchanged and
-// k8s_pod inserts succeed while other unknown sources stay rejected.
-func TestK8sPodSourceMigrationPostgres(t *testing.T) {
-	pgDSN := os.Getenv("EXITWARD_TEST_PG_DSN")
-	if pgDSN == "" {
-		t.Skip("EXITWARD_TEST_PG_DSN not set")
-	}
+// pgSchemaAt0010 creates a fresh schema migrated (via the embedded SQL) up
+// to 0010 and returns its scoped DSN and a connection to it.
+func pgSchemaAt0010(t *testing.T, pgDSN string) (string, *pgx.Conn) {
+	t.Helper()
 	ctx := context.Background()
 	schema := "exitward_mig11_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:16]
 	admin, err := pgx.Connect(ctx, pgDSN)
@@ -429,7 +436,7 @@ func TestK8sPodSourceMigrationPostgres(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer conn.Close(ctx)
+	t.Cleanup(func() { _ = conn.Close(context.Background()) })
 	if _, err := conn.Exec(ctx, `CREATE TABLE schema_migrations (version TEXT PRIMARY KEY, sha256 TEXT NOT NULL, applied_at TIMESTAMPTZ NOT NULL)`); err != nil {
 		t.Fatal(err)
 	}
@@ -453,6 +460,40 @@ func TestK8sPodSourceMigrationPostgres(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	return scoped, conn
+}
+
+func pgConstraints(t *testing.T, conn *pgx.Conn) string {
+	t.Helper()
+	rows, err := conn.Query(context.Background(), `SELECT conname || '=' || pg_get_constraintdef(oid) FROM pg_constraint
+		WHERE conrelid = 'host_address_bindings'::regclass AND contype = 'c' ORDER BY conname`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var s string
+		if err := rows.Scan(&s); err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, s)
+	}
+	return strings.Join(out, "\n")
+}
+
+// TestK8sPodSourceMigrationPostgres upgrades a populated PostgreSQL schema
+// from 0010 to 0011_k8s_pod_source: every binding survives unchanged, k8s_pod
+// inserts succeed while other unknown sources stay rejected, an unrelated
+// site-specific CHECK on source survives, and a missing or duplicated
+// original constraint makes the migration fail closed.
+func TestK8sPodSourceMigrationPostgres(t *testing.T) {
+	pgDSN := os.Getenv("EXITWARD_TEST_PG_DSN")
+	if pgDSN == "" {
+		t.Skip("EXITWARD_TEST_PG_DSN not set")
+	}
+	ctx := context.Background()
+	scoped, conn := pgSchemaAt0010(t, pgDSN)
 	at := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
 	for _, s := range []string{
 		`INSERT INTO hosts (id, network_id, display_name, role, mode, protected, agent_autonomy, notes, created_at, updated_at, name_source)
@@ -463,6 +504,10 @@ func TestK8sPodSourceMigrationPostgres(t *testing.T) {
 		if _, err := conn.Exec(ctx, s, at); err != nil {
 			t.Fatalf("seed: %v\n%s", err, s)
 		}
+	}
+	// A site-specific, unrelated CHECK on the same column must survive.
+	if _, err := conn.Exec(ctx, `ALTER TABLE host_address_bindings ADD CONSTRAINT site_no_cidr_map CHECK (source <> 'cidr_map')`); err != nil {
+		t.Fatal(err)
 	}
 	if _, err := conn.Exec(ctx, `INSERT INTO host_address_bindings (id, network_id, ip, host_id, mac, source, valid_from) VALUES ('k0', 'net-a', '10.42.0.5', 'ws-1', '', 'k8s_pod', now())`); err == nil {
 		t.Fatal("k8s_pod accepted before 0011")
@@ -498,14 +543,47 @@ func TestK8sPodSourceMigrationPostgres(t *testing.T) {
 	if after := dump(); after != before {
 		t.Fatalf("bindings changed:\nbefore %s\nafter  %s", before, after)
 	}
+	cons := pgConstraints(t, conn)
+	if !strings.Contains(cons, "site_no_cidr_map=CHECK ((source <> 'cidr_map'::text))") ||
+		!strings.Contains(cons, "host_address_bindings_source_check=CHECK ((source = ANY (ARRAY['static_inventory'::text, 'cidr_map'::text, 'observed'::text, 'k8s_pod'::text])))") ||
+		strings.Count(cons, "source = ANY") != 1 {
+		t.Fatalf("constraints after 0011:\n%s", cons)
+	}
 	if err := st.BindHostAddress(ctx, store.AddressBinding{NetworkID: "net-a", IP: "10.42.0.5", HostID: "ws-1", Source: store.SourceK8sPod, ValidFrom: at}); err != nil {
 		t.Fatalf("k8s_pod binding after 0011: %v", err)
 	}
-	if _, err := conn.Exec(ctx, `INSERT INTO host_address_bindings (id, network_id, ip, host_id, mac, source, valid_from) VALUES ('x1', 'net-a', '10.42.0.6', 'ws-1', '', 'bogus', now())`); err == nil {
-		t.Fatal("bogus source accepted after 0011")
+	for _, bad := range []string{"bogus", "cidr_map"} {
+		if _, err := conn.Exec(ctx, `INSERT INTO host_address_bindings (id, network_id, ip, host_id, mac, source, valid_from) VALUES ('x-'||$1, 'net-a', '10.42.0.6', 'ws-1', '', $1, now())`, bad); err == nil {
+			t.Fatalf("source %q accepted after 0011", bad)
+		}
 	}
-	var n int
-	if err := conn.QueryRow(ctx, `SELECT COUNT(*) FROM pg_constraint WHERE conrelid = 'host_address_bindings'::regclass AND contype = 'c' AND conname = 'host_address_bindings_source_check'`).Scan(&n); err != nil || n != 1 {
-		t.Fatalf("source check constraint: %d %v", n, err)
+
+	// Fail closed: the original constraint missing, or present twice.
+	for name, prep := range map[string]string{
+		"missing":   `ALTER TABLE host_address_bindings DROP CONSTRAINT host_address_bindings_source_check`,
+		"duplicate": `ALTER TABLE host_address_bindings ADD CONSTRAINT dup_source CHECK (source IN ('static_inventory', 'cidr_map', 'observed'))`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			scoped, conn := pgSchemaAt0010(t, pgDSN)
+			if _, err := conn.Exec(ctx, prep); err != nil {
+				t.Fatal(err)
+			}
+			beforeCons := pgConstraints(t, conn)
+			st, err := factory.Open(ctx, config.DatabaseConfig{Driver: "postgres", DSN: scoped, MaxOpenConns: 2})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer st.Close()
+			if err := st.Migrate(ctx); err == nil || !strings.Contains(err.Error(), "expected exactly one") {
+				t.Fatalf("0011 must fail closed (%s): %v", name, err)
+			}
+			if got := pgConstraints(t, conn); got != beforeCons {
+				t.Fatalf("failed migration changed constraints:\n%s\nvs\n%s", got, beforeCons)
+			}
+			var n int
+			if err := conn.QueryRow(ctx, `SELECT COUNT(*) FROM schema_migrations WHERE version = '0011_k8s_pod_source.sql'`).Scan(&n); err != nil || n != 0 {
+				t.Fatalf("0011 recorded after failure: %d %v", n, err)
+			}
+		})
 	}
 }

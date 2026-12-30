@@ -293,7 +293,16 @@ func (s *Store) migrateOnConn(ctx context.Context, conn *sql.Conn, entries []str
 		if !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
+		var preserved []schemaObject
+		if table, ok := tableRebuildMigrations[version]; ok {
+			if preserved, err = captureTableObjects(ctx, tx, table); err != nil {
+				return fmt.Errorf("apply sqlite migration %s: %w", version, err)
+			}
+		}
 		if _, err := tx.ExecContext(ctx, string(body)); err != nil {
+			return fmt.Errorf("apply sqlite migration %s: %w", version, err)
+		}
+		if err := restoreTableObjects(ctx, tx, preserved); err != nil {
 			return fmt.Errorf("apply sqlite migration %s: %w", version, err)
 		}
 		if _, err := tx.ExecContext(ctx,
@@ -307,6 +316,55 @@ func (s *Store) migrateOnConn(ctx context.Context, conn *sql.Conn, entries []str
 		return err
 	}
 	return tx.Commit()
+}
+
+// tableRebuildMigrations maps migrations that rebuild a table (CREATE x_new /
+// INSERT SELECT / DROP x / RENAME x_new TO x) to that table. DROP TABLE also
+// drops every trigger and index attached to it; the migration recreates only
+// the stock indexes, so any other (operator-added) trigger or index is
+// captured from sqlite_master before the migration and recreated verbatim
+// afterwards in the same transaction. If one cannot be recreated the whole
+// migration rolls back (fail closed).
+var tableRebuildMigrations = map[string]string{
+	"0011_k8s_pod_source.sql": "host_address_bindings",
+}
+
+type schemaObject struct{ typ, name, sql string }
+
+func captureTableObjects(ctx context.Context, tx *sql.Tx, table string) ([]schemaObject, error) {
+	rows, err := tx.QueryContext(ctx, `
+		SELECT type, name, sql FROM sqlite_master
+		WHERE tbl_name = ? AND type IN ('index', 'trigger') AND sql IS NOT NULL
+		ORDER BY CASE type WHEN 'index' THEN 0 ELSE 1 END, name`, table)
+	if err != nil {
+		return nil, fmt.Errorf("capture %s triggers/indexes: %w", table, err)
+	}
+	defer rows.Close()
+	var out []schemaObject
+	for rows.Next() {
+		var o schemaObject
+		if err := rows.Scan(&o.typ, &o.name, &o.sql); err != nil {
+			return nil, err
+		}
+		out = append(out, o)
+	}
+	return out, rows.Err()
+}
+
+func restoreTableObjects(ctx context.Context, tx *sql.Tx, objs []schemaObject) error {
+	for _, o := range objs {
+		var n int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type = ? AND name = ?`, o.typ, o.name).Scan(&n); err != nil {
+			return err
+		}
+		if n > 0 {
+			continue // recreated by the migration itself (stock index)
+		}
+		if _, err := tx.ExecContext(ctx, o.sql); err != nil {
+			return fmt.Errorf("recreate %s %s after table rebuild: %w", o.typ, o.name, err)
+		}
+	}
+	return nil
 }
 
 // checkForeignKeys fails when PRAGMA foreign_key_check reports any violation.

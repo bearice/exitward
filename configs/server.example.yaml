@@ -312,7 +312,7 @@ crowdsec_lapi:
 
 # Optional read-only Kubernetes / K3s Pod workload identity adapter (disabled
 # by default; docs/ARCHITECTURE.md §5.6). LISTs + WATCHes Pods and binds each
-# Pod IP inside pod_cidrs to a stable k8s-<namespace>-<workload> host (role
+# Pod IP inside pod_cidrs to a stable k8s-<namespace>-<workload>-<digest> host (role
 # container), overriding the cidr_map fallback above (keep a cidr_map host such
 # as k8s-pods covering pod_cidrs so unwatched / short-lived Pod IPs never create
 # unknown-* hosts). hostNetwork Pods, Succeeded/Failed Pods, excluded
@@ -331,7 +331,7 @@ kubernetes:
   pod_cidrs:                           # hard allowlist: only these Pod IPs are ever bound
     - "198.51.100.0/24"
     - "2001:db8:42::/64"
-  namespace_aggregation: []            # e.g. ["ci"]: all Pods -> one k8s-ci host ("ci/*")
+  namespace_aggregation: []            # e.g. ["ci"]: all Pods -> one k8s-ci-<digest> host ("ci/*")
   exclude_namespaces: []               # e.g. ["kube-system"]: left to cidr_map
   resync_interval_sec: 300             # full LIST reconciliation (min 30)
   timeout_sec: 30                      # LIST request timeout

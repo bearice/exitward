@@ -1083,6 +1083,9 @@ func (c *ServerConfig) validateStaticHosts(knownNets map[string]struct{}) error 
 		if strings.HasPrefix(id, UnknownHostPrefix) || strings.HasPrefix(id, MACHostPrefix) {
 			return fmt.Errorf("static_hosts[%d] id %q uses a reserved prefix (%s / %s)", i, id, UnknownHostPrefix, MACHostPrefix)
 		}
+		if IsK8sWorkloadHostID(id) {
+			return fmt.Errorf("static_hosts[%d] id %q has the reserved Kubernetes workload host id form (k8s-<slug>-<12 hex>)", i, id)
+		}
 		if len(knownNets) > 0 {
 			if _, ok := knownNets[sh.NetworkID]; !ok {
 				return fmt.Errorf("static_hosts[%d] references unknown network_id %q", i, sh.NetworkID)

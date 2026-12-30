@@ -131,7 +131,7 @@ func main() {
 
 	// Optional read-only Kubernetes / K3s Pod workload identity adapter
 	// (disabled by default): binds Pod IPs inside pod_cidrs to stable
-	// k8s-<namespace>-<workload> hosts. API outages never block ingest; the
+	// k8s-<namespace>-<workload>-<digest> hosts. API outages never block ingest; the
 	// bearer token is never logged.
 	if cfg.Kubernetes.Enabled {
 		watcher, err := k8s.New(cfg.Kubernetes, st, logger)
