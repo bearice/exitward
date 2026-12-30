@@ -20,13 +20,14 @@ import (
 )
 
 type Server struct {
-	cfg        *config.ServerConfig
-	store      store.Store
-	auth       *authz.Authorizer
-	correlator *correlator.Engine
-	mcpHandler http.Handler
-	policy     *policy.Service
-	enricher   Enqueuer
+	cfg           *config.ServerConfig
+	store         store.Store
+	auth          *authz.Authorizer
+	correlator    *correlator.Engine
+	mcpHandler    http.Handler
+	policy        *policy.Service
+	agentPolicies agentPolicyCache
+	enricher      Enqueuer
 }
 
 // Enqueuer is the enrichment queue surface used by the triage endpoint.

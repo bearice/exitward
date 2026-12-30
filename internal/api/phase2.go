@@ -19,12 +19,14 @@ const maxWriteBody = 64 << 10
 func (s *Server) registerPhase2(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/whoami", s.handleWhoAmI)
 	mux.HandleFunc("GET /api/v1/revisions/latest", s.handleLatestRevision)
+	mux.HandleFunc("GET /api/v1/agent/policy", s.handleAgentPolicy)
 	mux.HandleFunc("POST /api/v1/policies/preview", s.handlePreview)
 	mux.HandleFunc("POST /api/v1/policies", s.handleCreatePolicy)
 	mux.HandleFunc("DELETE /api/v1/policies/{id}", s.handleRevokePolicy)
 	mux.HandleFunc("POST /api/v1/reviews/{id}/resolve", s.handleResolveReview)
 	mux.HandleFunc("POST /api/v1/reviews/{id}/triage", s.handleTriageReview)
 	mux.HandleFunc("POST /api/v1/hosts/{network_id}/{host_id}/mode", s.handleSetHostMode)
+	mux.HandleFunc("POST /api/v1/hosts/{network_id}/{host_id}/bootstrap-allowlist", s.handleBootstrapAllowlist)
 	s.registerSuppressions(mux)
 	s.registerDynamicTriage(mux)
 	mux.HandleFunc("POST /api/v1/hosts/{network_id}/{host_id}/merge", s.handleMergeHost)
@@ -144,7 +146,7 @@ func writePolicyError(w http.ResponseWriter, err error) {
 		writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"error": err.Error(), "code": "renewal_cap"})
 	case errors.Is(err, store.ErrIdempotencyConflict), errors.Is(err, store.ErrStaleReview), errors.Is(err, store.ErrStateConflict),
 		errors.Is(err, policy.ErrConfirmationInvalid), errors.Is(err, store.ErrNonceReused), errors.Is(err, policy.ErrDenyShadow),
-		errors.Is(err, policy.ErrHostChanged), errors.Is(err, policy.ErrSelectionChanged),
+		errors.Is(err, policy.ErrHostChanged), errors.Is(err, policy.ErrSelectionChanged), errors.Is(err, policy.ErrCandidateDrift),
 		errors.Is(err, store.ErrBindingConflict), errors.Is(err, store.ErrHostExists), errors.Is(err, policy.ErrHostInUse):
 		writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error(), "code": errCode(err)})
 	default:
@@ -254,16 +256,17 @@ func (s *Server) handleLatestRevision(w http.ResponseWriter, r *http.Request) {
 	}
 	signer := s.policy.Signer()
 	resp := map[string]any{
-		"network_id": netID,
-		"algorithm":  "ed25519",
-		"key_id":     signer.KeyID(),
-		"public_key": signer.PublicKeyBase64(),
-		"note":       policy.DesiredOnlyNote,
+		"network_id":     netID,
+		"algorithm":      "ed25519",
+		"key_id":         signer.KeyID(),
+		"public_key_b64": signer.PublicKeyBase64(),
+		"public_key":     signer.PublicKeyBase64(),
+		"note":           policy.DesiredOnlyNote,
 	}
 	rev, err := s.policy.LatestRevision(r.Context(), netID)
 	switch {
 	case errors.Is(err, store.ErrNotFound):
-		resp["revision"] = nil
+		resp["revision"] = 0
 	case err != nil:
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return

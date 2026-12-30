@@ -19,6 +19,7 @@ import (
 // confirmation returns code -32010 with the preview (incl. token) as data.
 func toolError(err error) *rpcError {
 	var cre *policy.ConfirmationRequiredError
+	var bootstrapConfirm *policy.BootstrapConfirmationRequiredError
 	var typeErr *json.UnmarshalTypeError
 	var syntaxErr *json.SyntaxError
 	switch {
@@ -27,11 +28,14 @@ func toolError(err error) *rpcError {
 		return &rpcError{Code: -32602, Message: "invalid params: " + err.Error()}
 	case errors.As(err, &cre):
 		return &rpcError{Code: -32010, Message: confirmationMessage(err, cre.Preview), Data: cre.Preview}
+	case errors.As(err, &bootstrapConfirm):
+		v := bootstrapConfirm.Result
+		return &rpcError{Code: -32010, Message: fmt.Sprintf("confirmation required: confirmation_token=%s expires_at=%s operation_digest=%s", v.ConfirmationToken, v.ConfirmationExpiresAt.UTC().Format(time.RFC3339), v.OperationDigest), Data: v}
 	case errors.Is(err, authz.ErrForbidden), errors.Is(err, authz.ErrUnauthenticated), errors.Is(err, policy.ErrProtectedHost), errors.Is(err, policy.ErrProtectedMerge):
 		return &rpcError{Code: -32003, Message: err.Error()}
 	case errors.Is(err, store.ErrIdempotencyConflict), errors.Is(err, store.ErrStaleReview), errors.Is(err, store.ErrStateConflict),
 		errors.Is(err, policy.ErrConfirmationInvalid), errors.Is(err, store.ErrNonceReused), errors.Is(err, policy.ErrDenyShadow),
-		errors.Is(err, policy.ErrHostChanged), errors.Is(err, policy.ErrSelectionChanged),
+		errors.Is(err, policy.ErrHostChanged), errors.Is(err, policy.ErrSelectionChanged), errors.Is(err, policy.ErrCandidateDrift),
 		errors.Is(err, store.ErrBindingConflict), errors.Is(err, store.ErrHostExists), errors.Is(err, policy.ErrHostInUse):
 		return &rpcError{Code: -32009, Message: err.Error()}
 	case errors.Is(err, policy.ErrInvalid), errors.Is(err, policy.ErrRenewalCap), errors.Is(err, errInvalidArgs), errors.Is(err, hostctx.ErrInvalid),

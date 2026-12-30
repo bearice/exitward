@@ -401,6 +401,7 @@ type AgentConfig struct {
 	Leases           LeasesConfig       `yaml:"leases"`
 	Conntrack        ConntrackConfig    `yaml:"conntrack"`
 	AlertControl     AlertControlConfig `yaml:"alert_control"`
+	PolicySync       PolicySyncConfig   `yaml:"policy_sync"`
 	DNSTap           DNSTapConfig       `yaml:"dnstap"`
 }
 
@@ -941,6 +942,7 @@ func (c *AgentConfig) ApplyDefaults() {
 	if c.Spool.Dir == "" {
 		c.Spool.Dir = "./exitward-spool"
 	}
+	c.PolicySync.ApplyDefaults(c.Spool.Dir)
 	if c.Spool.MaxBytes <= 0 {
 		c.Spool.MaxBytes = 64 << 20
 	}
@@ -1001,6 +1003,9 @@ func (c *AgentConfig) Validate() error {
 		}
 	}
 	if err := c.AlertControl.Validate(); err != nil {
+		return err
+	}
+	if err := c.PolicySync.Validate(); err != nil {
 		return err
 	}
 	if err := c.Suricata.validateEthernet(c.LocalCIDRs); err != nil {

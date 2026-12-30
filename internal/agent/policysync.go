@@ -1,0 +1,396 @@
+package agent
+
+import (
+	"context"
+	"crypto/ed25519"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/bearice/exitward/internal/config"
+	"github.com/bearice/exitward/internal/protocol"
+)
+
+const maxPolicyBody = 16 << 20
+
+type policyHighWater struct {
+	AgentID              string `json:"agent_id"`
+	NetworkID            string `json:"network_id"`
+	PolicyRevision       int64  `json:"policy_revision"`
+	PolicyRevisionSHA256 string `json:"policy_revision_sha256"`
+	StateVersion         int64  `json:"state_version"`
+	IssuedAt             string `json:"issued_at"`
+	BundleSHA256         string `json:"bundle_sha256"`
+}
+type policyCacheFile struct {
+	Envelope  protocol.AgentPolicyEnvelope `json:"envelope"`
+	HighWater policyHighWater              `json:"high_water"`
+}
+
+type PolicySyncer struct {
+	mu             sync.RWMutex
+	client         *http.Client
+	endpoint       string
+	token          string
+	pub            ed25519.PublicKey
+	cfg            config.PolicySyncConfig
+	now            func() time.Time
+	current        *protocol.AgentPolicyBundle
+	hwm            policyHighWater
+	etag           string
+	status         string
+	lastError      string
+	requireFresher bool
+	blocked        bool
+}
+
+func NewPolicySyncer(client *http.Client, serverURL, token string, cfg config.PolicySyncConfig) (*PolicySyncer, error) {
+	pub, err := cfg.ParsePublicKey()
+	if err != nil {
+		return nil, err
+	}
+	return &PolicySyncer{client: client, endpoint: strings.TrimRight(serverURL, "/") + "/api/v1/agent/policy", token: token, pub: pub, cfg: cfg, now: func() time.Time { return time.Now().UTC() }, status: "degraded"}, nil
+}
+func (s *PolicySyncer) SetClock(now func() time.Time) { s.mu.Lock(); defer s.mu.Unlock(); s.now = now }
+func (s *PolicySyncer) Status() protocol.Adapter {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return protocol.Adapter{Name: "policy_sync", Status: s.status, LastError: s.lastError}
+}
+func (s *PolicySyncer) Snapshot() (*protocol.AgentPolicyBundle, string) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.current == nil {
+		return nil, ""
+	}
+	copy := *s.current
+	return &copy, s.hwm.BundleSHA256
+}
+func (s *PolicySyncer) setError(err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.status = "error"
+	s.lastError = err.Error()
+}
+
+// The sidecar contains a signed envelope, not a bare high-water mark. A
+// corrupted cache can therefore be recovered without trusting attacker-edited
+// revision numbers. Losing both signed copies fails closed.
+func (s *PolicySyncer) highWaterPath() string { return s.cfg.CachePath + ".hwm" }
+
+func (s *PolicySyncer) verifyStored(env protocol.AgentPolicyEnvelope) (*protocol.AgentPolicyBundle, policyHighWater, bool, error) {
+	var issued struct {
+		IssuedAt string `json:"issued_at"`
+	}
+	if err := json.Unmarshal(env.PayloadJSON, &issued); err != nil {
+		return nil, policyHighWater{}, false, err
+	}
+	at, err := time.Parse(time.RFC3339Nano, issued.IssuedAt)
+	if err != nil {
+		return nil, policyHighWater{}, false, err
+	}
+	b, err := protocol.VerifyAgentPolicyEnvelope(s.pub, env, at, time.Duration(s.cfg.MaxClockSkewSec)*time.Second)
+	if err != nil {
+		return nil, policyHighWater{}, false, err
+	}
+	if at.After(s.now().Add(time.Duration(s.cfg.MaxClockSkewSec) * time.Second)) {
+		return nil, policyHighWater{}, false, errors.New("cached policy issue time exceeds clock skew")
+	}
+	until, err := time.Parse(time.RFC3339Nano, b.ValidUntil)
+	if err != nil {
+		return nil, policyHighWater{}, false, err
+	}
+	h := policyHighWater{AgentID: b.AgentID, NetworkID: b.NetworkID, PolicyRevision: b.PolicyRevision, PolicyRevisionSHA256: b.PolicyRevisionSHA256, StateVersion: b.StateVersion, IssuedAt: b.IssuedAt, BundleSHA256: env.SHA256}
+	return b, h, !until.After(s.now()), nil
+}
+
+func sameHighWater(a, b policyHighWater) bool { return a == b }
+
+func highWaterPrecedes(old, next policyHighWater) bool {
+	if old.AgentID != next.AgentID || old.NetworkID != next.NetworkID ||
+		old.PolicyRevision > next.PolicyRevision || old.StateVersion > next.StateVersion {
+		return false
+	}
+	oldIssued, oldErr := time.Parse(time.RFC3339Nano, old.IssuedAt)
+	nextIssued, nextErr := time.Parse(time.RFC3339Nano, next.IssuedAt)
+	if oldErr != nil || nextErr != nil || nextIssued.Before(oldIssued) {
+		return false
+	}
+	if old.PolicyRevision == next.PolicyRevision && old.PolicyRevisionSHA256 != next.PolicyRevisionSHA256 {
+		return false
+	}
+	if old.PolicyRevision == next.PolicyRevision && old.StateVersion == next.StateVersion && old.IssuedAt == next.IssuedAt && old.BundleSHA256 != next.BundleSHA256 {
+		return false
+	}
+	return !sameHighWater(old, next)
+}
+
+func (s *PolicySyncer) LoadCache() error {
+	sideRaw, sideErr := os.ReadFile(s.highWaterPath())
+	cacheRaw, cacheErr := os.ReadFile(s.cfg.CachePath)
+	if errors.Is(sideErr, os.ErrNotExist) && errors.Is(cacheErr, os.ErrNotExist) {
+		return nil
+	}
+	var sideEnv protocol.AgentPolicyEnvelope
+	var sideH policyHighWater
+	sideValid := false
+	if sideErr == nil && json.Unmarshal(sideRaw, &sideEnv) == nil {
+		_, h, _, err := s.verifyStored(sideEnv)
+		if err == nil {
+			sideH, sideValid = h, true
+		}
+	}
+	var saved policyCacheFile
+	var cacheBundle *protocol.AgentPolicyBundle
+	var cacheH policyHighWater
+	var cacheExpired bool
+	cacheValid := false
+	if cacheErr == nil && json.Unmarshal(cacheRaw, &saved) == nil {
+		b, h, expired, err := s.verifyStored(saved.Envelope)
+		if err == nil && sameHighWater(saved.HighWater, h) {
+			cacheBundle, cacheH, cacheExpired, cacheValid = b, h, expired, true
+		}
+	}
+	if !sideValid && !cacheValid {
+		err := errors.New("policy cache and signed high-water mark unavailable or invalid; manual reset required")
+		s.mu.Lock()
+		s.requireFresher = true
+		s.blocked = true
+		s.mu.Unlock()
+		s.setError(err)
+		return err
+	}
+	if !sideValid {
+		// Upgrade legacy cache files, or repair a damaged sidecar, only from
+		// a fully verified signed envelope and matching embedded HWM.
+		if err := savePolicyEnvelope(s.highWaterPath(), saved.Envelope); err != nil {
+			s.setError(err)
+			return err
+		}
+		sideH, sideValid = cacheH, true
+	}
+	if cacheValid && highWaterPrecedes(sideH, cacheH) {
+		// The cache itself is a newer signed copy. Repair a stale sidecar before
+		// accepting it as the durable high-water mark.
+		if err := savePolicyEnvelope(s.highWaterPath(), saved.Envelope); err != nil {
+			s.setError(err)
+			return err
+		}
+		sideH = cacheH
+	}
+	s.mu.Lock()
+	s.hwm = sideH
+	s.mu.Unlock()
+	if !cacheValid || !sameHighWater(cacheH, sideH) {
+		err := errors.New("policy cache invalid or older than signed high-water mark; fresh bundle required")
+		s.mu.Lock()
+		s.requireFresher = true
+		s.mu.Unlock()
+		s.setError(err)
+		return err
+	}
+	if cacheExpired {
+		err := errors.New("cached policy expired")
+		s.mu.Lock()
+		s.status = "degraded"
+		s.lastError = err.Error()
+		s.mu.Unlock()
+		return err
+	}
+	s.mu.Lock()
+	s.current = cacheBundle
+	s.etag = "\"" + saved.Envelope.SHA256 + "\""
+	s.status = "ok"
+	s.lastError = ""
+	s.mu.Unlock()
+	return nil
+}
+func (s *PolicySyncer) SyncOnce(ctx context.Context) (bool, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.endpoint, nil)
+	if err != nil {
+		return false, err
+	}
+	req.Header.Set("Authorization", "Bearer "+s.token)
+	req.Header.Set("Accept", "application/json")
+	s.mu.RLock()
+	etag := s.etag
+	s.mu.RUnlock()
+	if etag != "" {
+		req.Header.Set("If-None-Match", etag)
+	}
+	resp, err := s.client.Do(req)
+	if err != nil {
+		s.setError(err)
+		return false, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotModified {
+		s.mu.Lock()
+		if s.current == nil {
+			err = errors.New("304 without a cached policy")
+		} else if until, parseErr := time.Parse(time.RFC3339Nano, s.current.ValidUntil); parseErr != nil || !until.After(s.now()) {
+			err = errors.New("cached policy expired after 304")
+		}
+		if err != nil {
+			s.status = "degraded"
+			s.lastError = err.Error()
+		} else {
+			s.status = "ok"
+			s.lastError = ""
+		}
+		s.mu.Unlock()
+		return false, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		err = fmt.Errorf("agent policy pull: HTTP %d", resp.StatusCode)
+		s.setError(err)
+		return false, err
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxPolicyBody+1))
+	if err != nil {
+		s.setError(err)
+		return false, err
+	}
+	if len(raw) > maxPolicyBody {
+		err = errors.New("agent policy response too large")
+		s.setError(err)
+		return false, err
+	}
+	var env protocol.AgentPolicyEnvelope
+	if err = json.Unmarshal(raw, &env); err != nil {
+		s.setError(err)
+		return false, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := s.now()
+	b, err := protocol.VerifyAgentPolicyEnvelope(s.pub, env, now, time.Duration(s.cfg.MaxClockSkewSec)*time.Second)
+	if err != nil {
+		s.status = "error"
+		s.lastError = err.Error()
+		return false, err
+	}
+	if resp.Header.Get("ETag") != "\""+env.SHA256+"\"" {
+		err = errors.New("agent policy ETag mismatch")
+	}
+	h := s.hwm
+	if err == nil && s.blocked {
+		err = errors.New("signed policy high-water mark unavailable; manual reset required")
+	}
+	if err == nil && h.AgentID != "" && (b.AgentID != h.AgentID || b.NetworkID != h.NetworkID) {
+		err = errors.New("agent policy identity mismatch")
+	}
+	issued, parseErr := time.Parse(time.RFC3339Nano, b.IssuedAt)
+	if err == nil && parseErr != nil {
+		err = parseErr
+	}
+	oldIssued, _ := time.Parse(time.RFC3339Nano, h.IssuedAt)
+	if err == nil && (b.PolicyRevision < h.PolicyRevision || b.StateVersion < h.StateVersion || (!oldIssued.IsZero() && issued.Before(oldIssued))) {
+		err = errors.New("agent policy rollback rejected")
+	}
+	if err == nil && b.PolicyRevision > 0 && b.PolicyRevision == h.PolicyRevision && h.PolicyRevisionSHA256 != "" && b.PolicyRevisionSHA256 != h.PolicyRevisionSHA256 {
+		err = errors.New("policy revision equivocation rejected")
+	}
+	if err == nil && b.PolicyRevision == h.PolicyRevision && b.StateVersion == h.StateVersion && b.IssuedAt == h.IssuedAt && h.BundleSHA256 != "" && env.SHA256 != h.BundleSHA256 {
+		err = errors.New("agent policy bundle equivocation rejected")
+	}
+	// A damaged cache can be restored from the exact bundle already pinned by
+	// the verified sidecar. Older or different same-timestamp bundles remain
+	// subject to the rollback and equivocation checks above.
+	if err == nil && s.requireFresher && !oldIssued.IsZero() && !issued.After(oldIssued) && env.SHA256 != h.BundleSHA256 {
+		err = errors.New("fresh agent policy required after invalid cache")
+	}
+	if err != nil {
+		s.status = "error"
+		s.lastError = err.Error()
+		return false, err
+	}
+	next := policyHighWater{AgentID: b.AgentID, NetworkID: b.NetworkID, PolicyRevision: b.PolicyRevision, PolicyRevisionSHA256: b.PolicyRevisionSHA256, StateVersion: b.StateVersion, IssuedAt: b.IssuedAt, BundleSHA256: env.SHA256}
+	if err = savePolicyEnvelope(s.highWaterPath(), env); err != nil {
+		s.status = "error"
+		s.lastError = err.Error()
+		return false, err
+	}
+	s.hwm = next // The durable high-water mark advances even if cache writing fails.
+	if err = savePolicyCache(s.cfg.CachePath, policyCacheFile{Envelope: env, HighWater: next}); err != nil {
+		s.status = "error"
+		s.lastError = err.Error()
+		return false, err
+	}
+	changed := s.current == nil || s.etag != "\""+env.SHA256+"\""
+	s.current = b
+	s.hwm = next
+	s.etag = "\"" + env.SHA256 + "\""
+	s.status = "ok"
+	s.lastError = ""
+	s.requireFresher = false
+	return changed, nil
+}
+func savePolicyEnvelope(path string, v protocol.AgentPolicyEnvelope) error {
+	return saveAtomicPolicyJSON(path, v)
+}
+func savePolicyCache(path string, v policyCacheFile) error { return saveAtomicPolicyJSON(path, v) }
+func saveAtomicPolicyJSON(path string, v any) error {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	dir := filepath.Dir(path)
+	if err = os.MkdirAll(dir, 0700); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(dir, ".policy-cache-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	if err = f.Chmod(0600); err != nil {
+		f.Close()
+		return err
+	}
+	if _, err = f.Write(raw); err != nil {
+		f.Close()
+		return err
+	}
+	if err = f.Sync(); err != nil {
+		f.Close()
+		return err
+	}
+	if err = f.Close(); err != nil {
+		return err
+	}
+	if err = os.Rename(f.Name(), path); err != nil {
+		return err
+	}
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	return d.Sync()
+}
+func (s *PolicySyncer) Run(ctx context.Context, logger *slog.Logger) {
+	tick := time.NewTicker(time.Duration(s.cfg.SyncIntervalSec) * time.Second)
+	defer tick.Stop()
+	for {
+		changed, err := s.SyncOnce(ctx)
+		if err != nil && ctx.Err() == nil {
+			logger.Warn("agent policy sync failed", "err", err)
+		} else if changed {
+			logger.Info("agent policy updated")
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+		}
+	}
+}

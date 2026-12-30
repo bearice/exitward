@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -16,6 +17,7 @@ import (
 	"github.com/bearice/exitward/internal/config"
 	"github.com/bearice/exitward/internal/domain"
 	"github.com/bearice/exitward/internal/dyntriage"
+	"github.com/bearice/exitward/internal/eval"
 	"github.com/bearice/exitward/internal/hostctx"
 	"github.com/bearice/exitward/internal/protocol"
 	"github.com/bearice/exitward/internal/store"
@@ -1228,21 +1230,30 @@ func (e *Engine) finalizeRawIPFlow(ctx context.Context, host *store.HostRecord, 
 	if err != nil {
 		return err
 	}
-	if ts.SuppressZeroReplyRawIP && isRejectedTCPProbe(fl) {
-		// Unanswered SYN retries and firewall-rejected (single RST) TCP attempts never
-		// complete a handshake and cannot carry SNI; skip high-risk raw_ip reviews.
-		return nil
-	}
-	if ts.IsLowRiskRawIPPort(fl.L4Proto, fl.DstPort) {
-		// Infrastructure protocols like NTP (udp/123) or ICMP ping are recorded in baselines
-		// without escalating to raw_ip or first_seen alerts.
-		return e.recordObservation(ctx, host, "raw_ip", dstAddr.String(), fl.L4Proto, fl.DstPort, "flow_only", deltaOut, deltaIn, fl.DurationSec, flowStart, false, true, nil)
-	}
 	risk := 75
 	sev := "high"
 	if host.Protected || host.Role == "server" || host.Role == "infra" || host.Role == "iot" {
 		risk = 90
 		sev = "critical"
+	}
+	// A deny is actionable even when the flow would otherwise be suppressed as
+	// an unanswered probe or a low-risk infrastructure protocol.
+	rules, err := e.activeEvalRules(ctx, host.NetworkID)
+	if err != nil {
+		return err
+	}
+	q := observationQuery(host, "raw_ip", dstAddr.String(), fl.L4Proto, fl.DstPort)
+	dec := eval.Evaluate(q, rules)
+	denied := dec.Verdict == "deny" && dec.MatchedRuleID != ""
+	if !denied && ts.SuppressZeroReplyRawIP && isRejectedTCPProbe(fl) {
+		// Unanswered SYN retries and firewall-rejected (single RST) TCP attempts never
+		// complete a handshake and cannot carry SNI; skip high-risk raw_ip reviews.
+		return nil
+	}
+	if !denied && ts.IsLowRiskRawIPPort(fl.L4Proto, fl.DstPort) {
+		// Infrastructure protocols like NTP (udp/123) or ICMP ping are recorded in baselines
+		// without escalating to raw_ip or first_seen alerts.
+		return e.recordObservation(ctx, host, "raw_ip", dstAddr.String(), fl.L4Proto, fl.DstPort, "flow_only", deltaOut, deltaIn, fl.DurationSec, flowStart, false, true, nil)
 	}
 	if err := e.recordObservation(ctx, host, "raw_ip", dstAddr.String(), fl.L4Proto, fl.DstPort, "flow_only", deltaOut, deltaIn, fl.DurationSec, flowStart, true, false, &anomalyTrigger{
 		reasons:  []string{"raw_ip"},
@@ -1487,6 +1498,15 @@ func (e *Engine) recordObservation(ctx context.Context, host *store.HostRecord, 
 			return err
 		}
 		if recentNew >= e.cfg.Limits.MaxNewBaselinesPerHostHour {
+			if !suppressReview && !isExemptSighting(ctx) && !(signalSource == "dns" && proto == "udp" && port == 53) {
+				rules, err := e.activeEvalRules(ctx, host.NetworkID)
+				if err != nil {
+					return err
+				}
+				if denied := policyDenyTrigger(eval.Evaluate(observationQuery(host, targetType, target, proto, port), rules), trig, signalSource, observationETLD(targetType, target)); denied != nil {
+					return e.raiseReviewAndAlert(ctx, host, targetType, target, proto, port, denied, obsAt)
+				}
+			}
 			if forceReview && trig != nil && trig.severity == "critical" {
 				// Still surface critical anomalies even under cardinality cap.
 				return e.raiseReviewAndAlert(ctx, host, targetType, target, proto, port, trig, obsAt)
@@ -1495,10 +1515,7 @@ func (e *Engine) recordObservation(ctx context.Context, host *store.HostRecord, 
 		}
 	}
 
-	etld := ""
-	if targetType == "domain" {
-		etld = domain.ETLDPlusOne(target)
-	}
+	etld := observationETLD(targetType, target)
 	isNew, err := e.store.UpsertBaseline(ctx, store.BaselineRecord{
 		NetworkID:          host.NetworkID,
 		HostID:             host.ID,
@@ -1530,6 +1547,57 @@ func (e *Engine) recordObservation(ctx context.Context, host *store.HostRecord, 
 		// bounded and non-blocking and its cache is keyed by registrable
 		// domain, so hot bursts drop instead of stalling ingest.
 		e.enqueueEnrichment(ctx, targetType, target)
+	}
+	if !isExemptSighting(ctx) && !(signalSource == "dns" && proto == "udp" && port == 53) {
+		rules, err := e.activeEvalRules(ctx, host.NetworkID)
+		if err != nil {
+			return err
+		}
+		q := observationQuery(host, targetType, target, proto, port)
+		dec := eval.Evaluate(q, rules)
+		if denied := policyDenyTrigger(dec, trig, signalSource, etld); denied != nil {
+			return e.raiseReviewAndAlert(ctx, host, targetType, target, proto, port, denied, obsAt)
+		}
+		if host.Mode == "warn" || host.Mode == "enforce_whitelist" {
+			q.Host.Mode = "enforce_whitelist"
+			strict := eval.Evaluate(q, rules)
+			if strict.Verdict == "allow" {
+				if forceReview && trig != nil {
+					return e.raiseReviewAndAlert(ctx, host, targetType, target, proto, port, trig, obsAt)
+				}
+				return nil
+			}
+			if forceReview && trig != nil {
+				trig.reasons = appendReason(trig.reasons, "unapproved_egress")
+				if trig.evidence == nil {
+					trig.evidence = map[string]any{}
+				}
+				trig.evidence["would_block"] = true
+				return e.raiseReviewAndAlert(ctx, host, targetType, target, proto, port, trig, obsAt)
+			}
+			stateVersion, err := e.policyStateVersion(ctx, host.NetworkID)
+			if err != nil {
+				return err
+			}
+			if !isNew {
+				quiet, err := e.unapprovedReviewAlreadyHandled(ctx, host, targetType, target, proto, port, stateVersion)
+				if err != nil {
+					return err
+				}
+				if quiet {
+					return nil
+				}
+			}
+			reasons := []string{"unapproved_egress"}
+			if isNew {
+				reasons = append(reasons, "first_seen")
+			}
+			risk, sev := 65, "medium"
+			if host.Protected || host.Role == "infra" || host.Role == "iot" {
+				risk, sev = 75, "high"
+			}
+			return e.raiseReviewAndAlert(ctx, host, targetType, target, proto, port, &anomalyTrigger{reasons: reasons, risk: risk, severity: sev, evidence: map[string]any{"would_block": true, "policy_verdict": "deny", "host_mode": host.Mode, "signal": signalSource, "etld_plus_one": etld, "policy_state_version": stateVersion}}, obsAt)
+		}
 	}
 	if forceReview && trig != nil {
 		return e.raiseReviewAndAlert(ctx, host, targetType, target, proto, port, trig, obsAt)
@@ -1563,6 +1631,55 @@ func (e *Engine) recordObservation(ctx context.Context, host *store.HostRecord, 
 	return nil
 }
 
+func appendReason(reasons []string, reason string) []string {
+	for _, r := range reasons {
+		if r == reason {
+			return reasons
+		}
+	}
+	return append(reasons, reason)
+}
+
+func observationETLD(targetType, target string) string {
+	if targetType == "domain" {
+		return domain.ETLDPlusOne(target)
+	}
+	return ""
+}
+
+func observationQuery(host *store.HostRecord, targetType, target, proto string, port int) eval.Query {
+	return eval.Query{Host: eval.HostContext{ID: host.ID, NetworkID: host.NetworkID, Role: host.Role, Mode: host.Mode, Protected: host.Protected}, TargetType: targetType, Target: target, L4Proto: proto, DstPort: port, Now: time.Now().UTC()}
+}
+
+func policyDenyTrigger(dec eval.Decision, trig *anomalyTrigger, signalSource, etld string) *anomalyTrigger {
+	if dec.Verdict != "deny" || dec.MatchedRuleID == "" {
+		return nil
+	}
+	if trig == nil {
+		trig = &anomalyTrigger{}
+	}
+	trig.reasons = appendReason(trig.reasons, "policy_denied")
+	if trig.risk < 90 {
+		trig.risk = 90
+	}
+	if severityRank(trig.severity) < severityRank("high") {
+		trig.severity = "high"
+	}
+	if trig.evidence == nil {
+		trig.evidence = map[string]any{}
+	}
+	trig.evidence["matched_rule_id"] = dec.MatchedRuleID
+	trig.evidence["matched_scope"] = dec.MatchedScope
+	trig.evidence["policy_verdict"] = "deny"
+	if _, ok := trig.evidence["signal"]; !ok {
+		trig.evidence["signal"] = signalSource
+	}
+	if _, ok := trig.evidence["etld_plus_one"]; !ok {
+		trig.evidence["etld_plus_one"] = etld
+	}
+	return trig
+}
+
 func (e *Engine) recordOverflow(ctx context.Context, host *store.HostRecord, sampleTarget string, obsAt time.Time) error {
 	return e.raiseReviewAndAlert(ctx, host, "domain", "__cardinality_overflow__", "any", 0, &anomalyTrigger{
 		reasons:  []string{"cardinality_overflow"},
@@ -1573,7 +1690,7 @@ func (e *Engine) recordOverflow(ctx context.Context, host *store.HostRecord, sam
 }
 
 func (e *Engine) raiseReviewAndAlert(ctx context.Context, host *store.HostRecord, targetType, target, proto string, port int, trig *anomalyTrigger, obsAt time.Time) error {
-	if target != "__cardinality_overflow__" && trig.severity != "critical" {
+	if target != "__cardinality_overflow__" && trig.severity != "critical" && !slices.Contains(trig.reasons, "policy_denied") {
 		activeCnt, err := e.store.CountActiveReviews(ctx, host.NetworkID, host.ID)
 		if err != nil {
 			return err
@@ -1635,6 +1752,30 @@ func (e *Engine) activeReviewExists(ctx context.Context, host *store.HostRecord,
 		}
 	}
 	return false, nil
+}
+
+// A dismissed unapproved destination remains quiet until the desired policy
+// changes. Explicit deny and forced anomaly reviews are handled separately.
+func (e *Engine) unapprovedReviewAlreadyHandled(ctx context.Context, host *store.HostRecord, targetType, target, proto string, port int, stateVersion int64) (bool, error) {
+	items, err := e.store.ListReviewItems(ctx, store.ReviewQuery{NetworkIDs: []string{host.NetworkID}, HostID: host.ID,
+		Target: target, TargetType: targetType, L4Proto: &proto, DstPort: &port, Order: store.ReviewOrderNewest, Limit: 1})
+	if err != nil || len(items) == 0 {
+		return false, err
+	}
+	item := items[0]
+	if store.IsActiveReviewStatus(item.Status) {
+		return true, nil
+	}
+	if !slices.Contains(item.TriggerReasons, "unapproved_egress") {
+		return false, nil
+	}
+	var evidence struct {
+		PolicyStateVersion *int64 `json:"policy_state_version"`
+	}
+	if json.Unmarshal([]byte(item.EvidenceJSON), &evidence) != nil || evidence.PolicyStateVersion == nil {
+		return true, nil // older reviews cannot safely be associated with a policy version
+	}
+	return *evidence.PolicyStateVersion == stateVersion, nil
 }
 
 // enqueueReviewAlert queues the (deduplicated) notification for a review

@@ -75,7 +75,7 @@ func main() {
 	}
 	policySvc := policy.NewService(st, signer, cfg.Policy)
 	policySvc.SetTriageDefaults(cfg.Triage)
-	logger.Info("policy signer ready", "key_id", signer.KeyID(), "note", policy.DesiredOnlyNote)
+	logger.Info("policy signer ready", "key_id", signer.KeyID(), "public_key_b64", signer.PublicKeyBase64(), "note", policy.DesiredOnlyNote)
 
 	var wg sync.WaitGroup
 

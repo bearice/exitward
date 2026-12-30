@@ -182,6 +182,19 @@ func main() {
 	endpoint := strings.TrimRight(cfg.ServerURL, "/") + "/api/v1/ingest"
 
 	var wg sync.WaitGroup
+	var policySyncer *agent.PolicySyncer
+	if cfg.PolicySync.Enabled {
+		policySyncer, err = agent.NewPolicySyncer(httpClient, cfg.ServerURL, token, cfg.PolicySync)
+		if err != nil {
+			logger.Error("init policy sync failed", "err", err)
+			os.Exit(1)
+		}
+		if err := policySyncer.LoadCache(); err != nil {
+			logger.Warn("load policy cache failed", "err", err)
+		}
+		wg.Add(1)
+		go func() { defer wg.Done(); policySyncer.Run(ctx, logger) }()
+	}
 	if cfg.AlertControl.SyncFromServer {
 		syncer := agent.NewAlertSyncer(httpClient, cfg.ServerURL, token, alertCtl)
 		wg.Add(1)
@@ -311,6 +324,19 @@ func main() {
 				return
 			}
 			health := buildHealth(sp, follower, lastReadErr, neighWatcher, leaseWatcher, dnstapRecv, conntrackWatcher, alertCtl)
+			if policySyncer != nil {
+				status := policySyncer.Status()
+				health.AdapterStatuses = append(health.AdapterStatuses, status)
+				health.PolicyStatus = status.Status
+				if bundle, sha := policySyncer.Snapshot(); bundle != nil {
+					health.PolicyRevision = bundle.PolicyRevision
+					health.PolicyStateVersion = bundle.StateVersion
+					health.PolicyBundleSHA256 = sha
+					if until, err := time.Parse(time.RFC3339Nano, bundle.ValidUntil); err == nil {
+						health.PolicyValidUntil = &until
+					}
+				}
+			}
 			if n := fc.unencodableTotal(); n > 0 {
 				health.AdapterStatuses = append(health.AdapterStatuses, protocol.Adapter{Name: "agent_collector", Status: "degraded",
 					LastError: fmt.Sprintf("unencodable_events=%d", n)})

@@ -432,3 +432,36 @@ Status of the Phase 2 slice. Every approval/grant produces **desired policy only
 - [x] **Orphan GC:** `PruneRetention` deletes `unknown-*` hosts not updated for `max(flow_days, 7)` days that are not protected, posture-locked or operator-claimed, hold no active binding and are referenced by no baseline, flow, review, external signal, DNS observation, or host-scoped policy rule (history included); closed bindings cascade. The scan is bounded: pages of 500 candidates oldest-first (`updated_at, network_id, id` cursor, resumed across runs), at most 4 pages / 2 s per run. On PostgreSQL each page locks its candidates `FOR UPDATE SKIP LOCKED` (hosts key-shared by in-flight evidence writers or locked by a merge are skipped) and re-verifies every reference check in the `DELETE`. Reported as `orphan_hosts_deleted`.
 
 **Release gate evidence:** `internal/inventory_gate_test.go` (SQLite + PostgreSQL) and `internal/adapters/leases/leases_test.go`.
+
+## Phase 3A: signed agent policy and allowlist bootstrap
+
+`GET /api/v1/agent/policy` authenticates an agent bearer token and returns an
+`exitward.agent_policy.v1` Ed25519 envelope scoped to that agent and network.
+The signed content includes hosts, active address and CIDR bindings, active
+rules, and an explicit mandatory-deny projection. `policy_revision_sha256`
+identifies the immutable policy revision, while `content_sha256` covers the
+live agent bundle. This distinction allows newly observed `mac-*` hosts to
+appear between policy revisions without false equivocation. The server serves
+conditional ETags and renews the signature before half its validity elapses.
+The public key is exposed as `public_key_b64` by the latest-revision REST
+endpoint and MCP `get_latest_revision` tool.
+
+An opt-in agent `PolicySyncer` pins that key, verifies the envelope, rejects
+revision/state/timestamp rollback and equivocation, and atomically persists a
+0600 cache. It reports the current revision, bundle digest, validity and sync
+status in agent health. The bundle is desired policy only; data-plane
+enforcement is not enabled by Phase 3A.
+
+The agent also keeps a signed high-water copy at `<cache_path>.hwm`. If both
+the cache and this copy are corrupted, policy sync fails closed. To reset it,
+stop the agent, delete both `<cache_path>` and `<cache_path>.hwm`, then restart
+the agent so it can fetch and verify a fresh bundle.
+
+`bootstrap_host_allowlist` and the host detail Bootstrap Allowlist dialog
+preview eligible observed baselines, apply deterministic safety filters, and
+create selected host allow rules in one audited transaction and signed
+revision. Protected hosts and raw IP inclusion require two-step confirmation.
+The correlator evaluates active policy in dry-run mode once per ingest batch:
+explicit denies raise `policy_denied` reviews in every host mode, while warn
+and enforce-whitelist hosts raise `unapproved_egress` for destinations that a
+strict allowlist would block. This evaluation never blocks traffic.

@@ -45,11 +45,16 @@ type AgentHealth struct {
 	CaptureDrops   int64  `json:"capture_drops"`
 	CollectorLagMs int64  `json:"collector_lag_ms"`
 	// Cumulative (since agent start) L2 alert control counters.
-	DroppedAlerts    int64     `json:"dropped_alerts,omitempty"`
-	CoalescedAlerts  int64     `json:"coalesced_alerts,omitempty"`
-	EvictedAlertKeys int64     `json:"evicted_alert_keys,omitempty"`
-	AdapterStatuses  []Adapter `json:"adapters,omitempty"`
-	ReportedAt       time.Time `json:"reported_at"`
+	DroppedAlerts      int64      `json:"dropped_alerts,omitempty"`
+	CoalescedAlerts    int64      `json:"coalesced_alerts,omitempty"`
+	EvictedAlertKeys   int64      `json:"evicted_alert_keys,omitempty"`
+	AdapterStatuses    []Adapter  `json:"adapters,omitempty"`
+	PolicyRevision     int64      `json:"policy_revision,omitempty"`
+	PolicyStateVersion int64      `json:"policy_state_version,omitempty"`
+	PolicyBundleSHA256 string     `json:"policy_bundle_sha256,omitempty"`
+	PolicyValidUntil   *time.Time `json:"policy_valid_until,omitempty"`
+	PolicyStatus       string     `json:"policy_status,omitempty"`
+	ReportedAt         time.Time  `json:"reported_at"`
 }
 
 type Adapter struct {
