@@ -63,30 +63,22 @@ func (s *Store) correlatedSignals(ctx context.Context, r store.ReviewItemRecord,
 	base := `SELECT ` + sqliteSignalCols + ` FROM external_signals
 		WHERE network_id = ? AND host_id = ? AND suppressed_by = '' AND observed_at >= ? AND observed_at <= ? AND `
 	args := []any{r.NetworkID, r.HostID, store.FormatTime(from), store.FormatTime(to)}
-	if target := store.ReviewSignalTarget(r); target != "" {
-		sigs, err := s.querySignals(ctx, base+`(LOWER(TRIM(indicator)) = ? OR LOWER(TRIM(domain)) = ?
+	target := store.ReviewSignalTarget(r)
+	flowID := store.ReviewSensorFlowID(r)
+	if target == "" && flowID == "" {
+		return []store.ExternalSignalRecord{}, store.SignalMatchNone, nil
+	}
+	sigs, err := s.querySignals(ctx, base+`(
+		(? <> '' AND (LOWER(TRIM(indicator)) = ? OR LOWER(TRIM(domain)) = ?
 			OR LOWER(TRIM(COALESCE(CASE WHEN json_valid(raw_summary_json) THEN json_extract(raw_summary_json, '$.dst_ip') END, ''))) = ?
-			OR LOWER(TRIM(COALESCE(CASE WHEN json_valid(raw_summary_json) THEN json_extract(raw_summary_json, '$.domain') END, ''))) = ?)
-			ORDER BY observed_at DESC, id DESC LIMIT ?`, append(args, target, target, target, target, limit)...)
-		if err != nil {
-			return nil, "", err
-		}
-		if sigs = store.FilterSignals(r, sigs, store.SignalMatchesTarget); len(sigs) > 0 {
-			return sigs, store.SignalMatchTarget, nil
-		}
+			OR LOWER(TRIM(COALESCE(CASE WHEN json_valid(raw_summary_json) THEN json_extract(raw_summary_json, '$.domain') END, ''))) = ?))
+		OR (? <> '' AND sensor_flow_id = ?))
+		ORDER BY observed_at DESC, id DESC LIMIT ?`, append(args, target, target, target, target, target, flowID, flowID, limit)...)
+	if err != nil {
+		return nil, "", err
 	}
-	if proto := store.ReviewSignalProto(r); proto != "" && r.DstPort > 0 {
-		sigs, err := s.querySignals(ctx, base+`(CASE WHEN json_valid(raw_summary_json) THEN CASE WHEN json_type(raw_summary_json, '$.dst_port') = 'integer' THEN json_extract(raw_summary_json, '$.dst_port') END END) = ?
-			AND LOWER(TRIM(COALESCE(CASE WHEN json_valid(raw_summary_json) THEN json_extract(raw_summary_json, '$.l4_proto') END, ''))) = ?
-			ORDER BY observed_at DESC, id DESC LIMIT ?`, append(args, r.DstPort, proto, limit)...)
-		if err != nil {
-			return nil, "", err
-		}
-		if sigs = store.FilterSignals(r, sigs, store.SignalMatchesPort); len(sigs) > 0 {
-			return sigs, store.SignalMatchPort, nil
-		}
-	}
-	return []store.ExternalSignalRecord{}, store.SignalMatchNone, nil
+	sigs = store.FilterSignals(r, sigs, store.SignalMatchesReview)
+	return sigs, store.SignalMatchTier(r, sigs), nil
 }
 
 func (s *Store) querySignals(ctx context.Context, q string, args ...any) ([]store.ExternalSignalRecord, error) {

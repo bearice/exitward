@@ -3,8 +3,9 @@
 // notification creation for matching external signals; it never creates,
 // alters, or bypasses egress policy rules or signed policy revisions.
 //
-// Matching is intentionally regex-free: exact numeric SID or exact scenario
-// string, plus strict DNS-label-boundary suffix matching for domains.
+// Matching is intentionally regex-free: exact numeric SID, exact scenario
+// string, or a case-insensitive literal signature prefix (rotating-SID
+// families), plus strict DNS-label-boundary suffix matching for domains.
 package suppression
 
 import (
@@ -22,7 +23,14 @@ import (
 const (
 	MatchSID           = "sid"
 	MatchScenarioExact = "scenario_exact"
+	// MatchSignaturePrefix is a case-insensitive literal prefix of
+	// signature_or_scenario (a leading "SID:<n> " is ignored), so a family
+	// such as "ET TOR Known Tor Relay" is silenced across rotating SIDs.
+	MatchSignaturePrefix = "signature_prefix"
 )
+
+// MinSignaturePrefixLen bounds how broad a signature_prefix may be.
+const MinSignaturePrefixLen = 4
 
 // Scope types.
 const (
@@ -99,8 +107,12 @@ func Normalize(sp *Spec, networkID string) error {
 		if sp.MatchValue == "" || len(sp.MatchValue) > 512 {
 			return invalidf("scenario_exact match_value must be 1..512 characters")
 		}
+	case MatchSignaturePrefix:
+		if n := len([]rune(sp.MatchValue)); n < MinSignaturePrefixLen || len(sp.MatchValue) > 512 {
+			return invalidf("signature_prefix match_value must be %d..512 characters", MinSignaturePrefixLen)
+		}
 	default:
-		return invalidf("match_kind must be sid or scenario_exact")
+		return invalidf("match_kind must be sid, scenario_exact, or signature_prefix")
 	}
 
 	switch sp.ScopeType {
@@ -224,6 +236,44 @@ func DomainSuffixMatch(name, suffix string) bool {
 	return name == suffix || strings.HasSuffix(name, "."+suffix)
 }
 
+// SignaturePrefixMatch reports whether signature (or signature without a
+// leading "SID:<n> " tag, as the Suricata adapter formats it) starts with
+// prefix, case-insensitively. Prefixes shorter than MinSignaturePrefixLen
+// never match.
+func SignaturePrefixMatch(signature, prefix string) bool {
+	prefix = strings.TrimSpace(prefix)
+	if len([]rune(prefix)) < MinSignaturePrefixLen {
+		return false
+	}
+	sig := strings.TrimSpace(signature)
+	if hasFoldPrefix(sig, prefix) {
+		return true
+	}
+	if rest, ok := stripSIDTag(sig); ok {
+		return hasFoldPrefix(rest, prefix)
+	}
+	return false
+}
+
+func hasFoldPrefix(s, prefix string) bool {
+	return len(s) >= len(prefix) && strings.EqualFold(s[:len(prefix)], prefix)
+}
+
+// stripSIDTag removes a leading "SID:<digits>" tag and following spaces.
+func stripSIDTag(s string) (string, bool) {
+	if len(s) < 4 || !strings.EqualFold(s[:4], "SID:") {
+		return "", false
+	}
+	i := 4
+	for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+		i++
+	}
+	if i == 4 {
+		return "", false
+	}
+	return strings.TrimLeft(s[i:], " \t"), true
+}
+
 // Candidate is the correlated view of one external signal.
 type Candidate struct {
 	Source    string
@@ -250,6 +300,10 @@ func Matches(sup store.SignalSuppressionRecord, c Candidate) bool {
 		}
 	case MatchScenarioExact:
 		if strings.TrimSpace(c.Scenario) != sup.MatchValue {
+			return false
+		}
+	case MatchSignaturePrefix:
+		if !SignaturePrefixMatch(c.Scenario, sup.MatchValue) {
 			return false
 		}
 	default:

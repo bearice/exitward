@@ -16,8 +16,8 @@ func suppressionSpecProps() map[string]any {
 	return map[string]any{
 		"network_id":         map[string]any{"type": "string"},
 		"source":             map[string]any{"type": "string", "enum": []string{"suricata", "crowdsec", "generic"}},
-		"match_kind":         map[string]any{"type": "string", "enum": []string{suppression.MatchSID, suppression.MatchScenarioExact}},
-		"match_value":        map[string]any{"type": "string", "description": "Positive integer SID, or the exact scenario/signature string (no regex)."},
+		"match_kind":         map[string]any{"type": "string", "enum": []string{suppression.MatchSID, suppression.MatchScenarioExact, suppression.MatchSignaturePrefix}},
+		"match_value":        map[string]any{"type": "string", "description": "Positive integer SID; the exact scenario/signature string; or, for signature_prefix, a case-insensitive literal signature prefix of at least 4 characters (a leading \"SID:<n> \" on the signal is ignored; no regex), e.g. \"ET TOR Known Tor Relay\" to cover a rotating-SID family."},
 		"scope_type":         map[string]any{"type": "string", "enum": []string{suppression.ScopeHost, suppression.ScopeRole, suppression.ScopeNetwork}},
 		"scope_id":           map[string]any{"type": "string"},
 		"target_type":        map[string]any{"type": "string", "enum": []string{suppression.TargetDomainExact, suppression.TargetDomainSuffix, suppression.TargetIP, suppression.TargetAny}},
@@ -50,7 +50,7 @@ func (s *Server) suppressionTools(p *authz.Principal) []map[string]any {
 		return tools
 	}
 	tools = append(tools, toolDef("create_signal_suppression",
-		"Suppress review/alert creation for an exact SID or scenario. triage: host scope with domain_exact/domain_suffix/ip target only; policy_admin: any scope/target. Protected hosts, network scope, and infra/iot/server role scopes require two-step confirmation. Suppressed signals are still recorded; egress policy is never changed.",
+		"Suppress review/alert creation for an exact SID, an exact scenario, or a signature prefix (rotating-SID families). triage: host scope with domain_exact/domain_suffix/ip target only; policy_admin: any scope/target. Protected hosts, network scope, and infra/iot/server role scopes require two-step confirmation. Suppressed signals are still recorded; egress policy is never changed.",
 		suppressionSpecProps(), []string{"network_id", "source", "match_kind", "match_value", "scope_type", "scope_id", "target_type", "reason"}))
 	tools = append(tools, toolDef("revoke_signal_suppression",
 		"Revoke an active signal suppression (same capability and protected-scope confirmation rules as creation).",

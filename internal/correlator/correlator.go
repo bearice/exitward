@@ -565,6 +565,7 @@ func (e *Engine) processEvent(ctx context.Context, agent *authz.AgentPrincipal, 
 		if err != nil {
 			return err
 		}
+		ctx = withReviewOrigin(ctx, reviewOrigin{srcIP: srcAddr.String(), srcPort: ev.L7.SrcPort, sensorFlowID: ev.SensorFlowID})
 		l4 := config.NormalizeL4Proto(ev.L7.L4Proto)
 		exempt, skipBase, err := e.matchExemptFlow(ctx, agent.NetworkID, host, l4, ev.L7.SrcPort, ev.L7.DstPort)
 		if err != nil {
@@ -742,6 +743,7 @@ func (e *Engine) processEvent(ctx context.Context, agent *authz.AgentPrincipal, 
 		if flowID == "" {
 			flowID = ev.EventID
 		}
+		ctx = withReviewOrigin(ctx, reviewOrigin{srcIP: srcAddr.String(), srcPort: ev.Flow.SrcPort, sensorFlowID: flowID})
 		// Phase 3D: 5-tuple / time correlation with other flow sources.
 		flowEnd := ev.Flow.EndedAt
 		if flowEnd.IsZero() {
@@ -856,7 +858,12 @@ func (e *Engine) processEvent(ctx context.Context, agent *authz.AgentPrincipal, 
 				return nil
 			}
 		}
-		host := e.resolveSignalHost(ctx, agent.NetworkID, ev.Signal.SrcIP, ev.Signal.DstIP, obsAt)
+		// Normalize to the client -> server view: response-direction alerts
+		// (src remote, dst local) key reviews and match suppressions on the
+		// remote server (ip, port), never on the client's ephemeral port.
+		view := e.orientSignal(agent.NetworkID, ev.Signal)
+		host := e.resolveSignalHost(ctx, agent.NetworkID, view.clientIP, view.remoteIP, obsAt)
+		ctx = withReviewOrigin(ctx, reviewOrigin{srcIP: view.clientIP, srcPort: view.clientPort, sensorFlowID: ev.SensorFlowID})
 		hostID := ""
 		if host != nil {
 			hostID = host.ID
@@ -928,7 +935,7 @@ func (e *Engine) processEvent(ctx context.Context, agent *authz.AgentPrincipal, 
 			}
 			if len(sups) > 0 {
 				var ips []string
-				for _, raw := range []string{ev.Signal.Indicator, ev.Signal.DstIP} {
+				for _, raw := range []string{ev.Signal.Indicator, view.remoteIP} {
 					if a, ok := domain.CanonicalIP(raw); ok {
 						ips = append(ips, a.String())
 					}
@@ -936,7 +943,7 @@ func (e *Engine) processEvent(ctx context.Context, agent *authz.AgentPrincipal, 
 				matchedSup = suppression.FirstMatch(sups, suppression.Candidate{
 					Source: ev.Signal.Source, SID: sid, HasSID: hasSID, Scenario: ev.Signal.SignatureOrScenario,
 					NetworkID: agent.NetworkID, Host: host, Domain: resolvedDomain, IPs: ips,
-					L4Proto: ev.Signal.L4Proto, DstPort: ev.Signal.DstPort,
+					L4Proto: ev.Signal.L4Proto, DstPort: view.remotePort,
 				})
 				if matchedSup != nil {
 					suppressedBy = matchedSup.ID
@@ -1005,6 +1012,26 @@ func (e *Engine) processEvent(ctx context.Context, agent *authz.AgentPrincipal, 
 			// Lets summarize_reviews group IDS reviews by exact SID.
 			evidence["sid"] = sid
 		}
+		// Oriented client -> server tuple (evidence only; the dedup key is
+		// the review target + remote port).
+		if view.clientIP != "" {
+			evidence["src_ip"] = view.clientIP
+		}
+		if view.clientPort > 0 {
+			evidence["src_port"] = view.clientPort
+		}
+		if view.remoteIP != "" {
+			evidence["dst_ip"] = view.remoteIP
+		}
+		if view.remotePort > 0 {
+			evidence["dst_port"] = view.remotePort
+		}
+		if view.responseNormalized {
+			evidence["direction"] = SignalDirectionResponseNormalized
+		}
+		if ev.SensorFlowID != "" {
+			evidence["sensor_flow_id"] = ev.SensorFlowID
+		}
 		targetType := "raw_ip"
 		target := ev.Signal.Indicator
 		if resolvedDomain != "" {
@@ -1014,11 +1041,8 @@ func (e *Engine) processEvent(ctx context.Context, agent *authz.AgentPrincipal, 
 			if ev.Signal.Indicator != "" {
 				evidence["indicator"] = ev.Signal.Indicator
 			}
-			if ev.Signal.DstIP != "" {
-				evidence["dst_ip"] = ev.Signal.DstIP
-			}
 		}
-		return e.raiseReviewAndAlert(ctx, host, targetType, target, ev.Signal.L4Proto, ev.Signal.DstPort, &anomalyTrigger{
+		return e.raiseReviewAndAlert(ctx, host, targetType, target, ev.Signal.L4Proto, view.remotePort, &anomalyTrigger{
 			reasons:  []string{"ids_alert"},
 			risk:     risk,
 			severity: ev.Signal.Severity,
@@ -1216,6 +1240,7 @@ func (e *Engine) reconcileOne(txCtx context.Context, p pendingRawFlow) error {
 	if a, ok := domain.CanonicalIP(srcIP); ok {
 		srcIP = a.String()
 	}
+	txCtx = withReviewOrigin(txCtx, reviewOrigin{srcIP: srcIP, srcPort: p.flow.SrcPort, sensorFlowID: p.sensorFlowID})
 	peer, err := e.correlatePeers(txCtx, flowIdentity{network: p.networkID, agent: p.agentID, sensor: p.sensorInstanceID, run: p.sensorRunID, flow: p.sensorFlowID},
 		srcIP, p.flow.SrcPort, dstAddr.String(), p.flow.DstPort, p.flow.L4Proto, p.flowStartAt, flowEnd)
 	if err != nil {
@@ -1785,6 +1810,11 @@ func (e *Engine) raiseReviewAndAlert(ctx context.Context, host *store.HostRecord
 				return e.recordOverflow(ctx, host, target, obsAt)
 			}
 		}
+	}
+	if target != "__cardinality_overflow__" {
+		// src_ip / src_port / sensor_flow_id of the originating connection
+		// (evidence only; never part of the dedup key).
+		trig.evidence = originEvidence(ctx, trig.evidence)
 	}
 	evBytes, _ := json.Marshal(trig.evidence)
 	digest := store.SHA256Hex(evBytes)

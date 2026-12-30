@@ -192,33 +192,33 @@ func runSignalCorrelation(t *testing.T, st store.Store) {
 		t.Fatalf("target cap/order: match=%s n=%d", m, len(ds))
 	}
 
-	// 2. Port tier requires both protocols non-empty and equal.
+	// 2. No port-only tier (#26): same-proto/port alerts for other targets of
+	//    the host are unrelated noise and are never attached.
 	portR := review("198.51.100.251", "tcp", 7777)
-	sig("192.0.2.250", "", 7777, at.Add(time.Minute))    // signal proto empty
-	sig("192.0.2.251", "udp", 7777, at.Add(time.Minute)) // protocol mismatch
+	sig("192.0.2.250", "", 7777, at.Add(time.Minute))
+	sig("192.0.2.251", "udp", 7777, at.Add(time.Minute))
+	sig("192.0.2.252", "TCP", 7777, at.Add(time.Minute))
 	if m, ds := detail(portR.ID); m != "none" || len(ds) != 0 {
-		t.Fatalf("empty/mismatched proto must not port-match: match=%s %v", m, ds)
+		t.Fatalf("same proto/port must not port-match: match=%s %v", m, ds)
 	}
-	ok := sig("192.0.2.252", "TCP", 7777, at.Add(time.Minute))
-	if m, ds := detail(portR.ID); m != "port" || len(ds) != 1 || ds[0].(map[string]any)["source_event_id"] != ok {
-		t.Fatalf("same proto/port must port-match: match=%s %v", m, ds)
-	}
-	anyR := review("198.51.100.252", "any", 7777) // review without a concrete protocol
-	if m, ds := detail(anyR.ID); m != "none" || len(ds) != 0 {
-		t.Fatalf("review proto any must not port-match: match=%s %v", m, ds)
-	}
-	// Go-side matcher agrees.
-	r := store.ReviewItemRecord{L4Proto: "tcp", DstPort: 7777}
+	// Go-side matcher agrees: only exact target / sensor_flow_id match.
+	r := store.ReviewItemRecord{Target: "198.51.100.251", L4Proto: "tcp", DstPort: 7777, EvidenceJSON: `{"sensor_flow_id":"f-77"}`}
 	for _, c := range []struct {
-		raw  string
+		sg   store.ExternalSignalRecord
 		want bool
-	}{{`{"dst_port":7777,"l4_proto":"tcp"}`, true}, {`{"dst_port":7777}`, false}, {`{"dst_port":7777,"l4_proto":"udp"}`, false}, {`{"dst_port":"7777","l4_proto":"tcp"}`, false}} {
-		if got := store.SignalMatchesPort(r, store.ExternalSignalRecord{RawSummaryJSON: c.raw}); got != c.want {
-			t.Fatalf("SignalMatchesPort(%s) = %v", c.raw, got)
+	}{
+		{store.ExternalSignalRecord{RawSummaryJSON: `{"dst_port":7777,"l4_proto":"tcp"}`}, false},
+		{store.ExternalSignalRecord{Indicator: "198.51.100.251"}, true},
+		{store.ExternalSignalRecord{RawSummaryJSON: `{"dst_ip":"198.51.100.251"}`}, true},
+		{store.ExternalSignalRecord{SensorFlowID: "f-77"}, true},
+		{store.ExternalSignalRecord{SensorFlowID: "f-78"}, false},
+	} {
+		if got := store.SignalMatchesReview(r, c.sg); got != c.want {
+			t.Fatalf("SignalMatchesReview(%+v) = %v", c.sg, got)
 		}
 	}
-	if store.SignalMatchesPort(store.ReviewItemRecord{DstPort: 7777}, store.ExternalSignalRecord{RawSummaryJSON: `{"dst_port":7777}`}) {
-		t.Fatal("empty review and signal proto must not match")
+	if store.SignalMatchesSensorFlowID(store.ReviewItemRecord{EvidenceJSON: `{}`}, store.ExternalSignalRecord{}) {
+		t.Fatal("empty sensor_flow_id must never match")
 	}
 }
 

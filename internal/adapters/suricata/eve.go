@@ -831,6 +831,7 @@ func buildEveEvent(line []byte, rawp *rawEveRecord, sensorInstanceID, sensorRunI
 			Source:              "suricata",
 			SignalType:          "ids_alert",
 			SrcIP:               srcAddr.String(),
+			SrcPort:             raw.SrcPort,
 			DstIP:               dstAddr.String(),
 			DstPort:             raw.DestPort,
 			L4Proto:             proto,

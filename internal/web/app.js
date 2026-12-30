@@ -919,7 +919,7 @@
         badge(`${m.kind || 'indicator'}: ${m.indicator}`, 'b-crit', m.feed ? 'feed ' + m.feed : null)))) : null,
       signals.length ? h('div', { class: 'evidence-sub' }, h('h5', null, `External signals (${signals.length})`),
         d.external_signals_match && d.external_signals_match !== 'none'
-          ? h('div', { class: 'muted small' }, `Correlated by ${d.external_signals_match === 'target' ? 'review target' : 'protocol/port'} within the review window.`) : null,
+          ? h('div', { class: 'muted small' }, `Correlated by ${d.external_signals_match === 'target' ? 'review target' : 'sensor flow'} within the review window.`) : null,
         h('div', { style: { display: 'grid', gap: '10px' } }, signals.map(signalCard))) : null,
       assessments.length ? h('div', { class: 'evidence-sub' }, h('h5', null, `Assessments (${assessments.length})`),
         h('div', { style: { display: 'grid', gap: '10px' } }, assessments.map(a => h('div', { class: 'assessment' },

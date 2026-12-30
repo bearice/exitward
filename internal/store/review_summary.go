@@ -216,10 +216,12 @@ func ReviewSignalWindow(r ReviewItemRecord) (time.Time, time.Time) {
 const ReviewSignalLimit = 20
 
 // Signal correlation tiers reported as ReviewDetail.ExternalSignalsMatch.
+// There is deliberately no protocol/port-only tier: same-port alerts for
+// other targets of the host are unrelated noise, not review evidence.
 const (
-	SignalMatchTarget = "target"
-	SignalMatchPort   = "port"
-	SignalMatchNone   = "none"
+	SignalMatchTarget       = "target"
+	SignalMatchSensorFlowID = "sensor_flow_id"
+	SignalMatchNone         = "none"
 )
 
 // ReviewSignalTarget is the canonical (trimmed, lowercased) review target
@@ -228,21 +230,24 @@ func ReviewSignalTarget(r ReviewItemRecord) string {
 	return strings.ToLower(strings.TrimSpace(r.Target))
 }
 
-// ReviewSignalProto is the canonical review protocol for the port tier;
-// "" disables the port tier (an unknown protocol never wildcards).
-func ReviewSignalProto(r ReviewItemRecord) string {
-	p := strings.ToLower(strings.TrimSpace(r.L4Proto))
-	if p == "any" {
+// ReviewSensorFlowID returns the sensor_flow_id recorded in r's evidence
+// (the connection that last raised or updated the review), or "".
+func ReviewSensorFlowID(r ReviewItemRecord) string {
+	var ev struct {
+		SensorFlowID any `json:"sensor_flow_id"`
+	}
+	if json.Unmarshal([]byte(r.EvidenceJSON), &ev) != nil {
 		return ""
 	}
-	return p
+	if s, ok := ev.SensorFlowID.(string); ok {
+		return strings.TrimSpace(s)
+	}
+	return ""
 }
 
 type rawSignalSummary struct {
-	DstIP   string `json:"dst_ip"`
-	DstPort int    `json:"dst_port"`
-	L4Proto string `json:"l4_proto"`
-	Domain  string `json:"domain"`
+	DstIP  string `json:"dst_ip"`
+	Domain string `json:"domain"`
 }
 
 // SignalMatchesTarget reports whether sg's indicator, domain, raw dst_ip or
@@ -263,17 +268,31 @@ func SignalMatchesTarget(r ReviewItemRecord, sg ExternalSignalRecord) bool {
 	return false
 }
 
-// SignalMatchesPort reports whether sg shares r's (l4_proto, dst_port): the
-// port must be > 0 and BOTH protocols must be known and equal.
-func SignalMatchesPort(r ReviewItemRecord, sg ExternalSignalRecord) bool {
-	want := ReviewSignalProto(r)
-	if r.DstPort <= 0 || want == "" {
-		return false
+// SignalMatchesSensorFlowID reports whether sg was raised on the exact
+// sensor flow recorded in r's evidence.
+func SignalMatchesSensorFlowID(r ReviewItemRecord, sg ExternalSignalRecord) bool {
+	id := ReviewSensorFlowID(r)
+	return id != "" && sg.SensorFlowID == id
+}
+
+// SignalMatchesReview is the full correlation predicate (exact target or
+// exact sensor_flow_id).
+func SignalMatchesReview(r ReviewItemRecord, sg ExternalSignalRecord) bool {
+	return SignalMatchesTarget(r, sg) || SignalMatchesSensorFlowID(r, sg)
+}
+
+// SignalMatchTier labels correlated signals: "target" when any matches the
+// review target, else "sensor_flow_id", else "none".
+func SignalMatchTier(r ReviewItemRecord, signals []ExternalSignalRecord) string {
+	if len(signals) == 0 {
+		return SignalMatchNone
 	}
-	var raw rawSignalSummary
-	_ = json.Unmarshal([]byte(sg.RawSummaryJSON), &raw)
-	got := strings.ToLower(strings.TrimSpace(raw.L4Proto))
-	return raw.DstPort == r.DstPort && got != "" && got == want
+	for _, sg := range signals {
+		if SignalMatchesTarget(r, sg) {
+			return SignalMatchTarget
+		}
+	}
+	return SignalMatchSensorFlowID
 }
 
 // FilterSignals keeps the signals satisfying match (defensive re-check of the

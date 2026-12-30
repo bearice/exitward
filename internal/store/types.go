@@ -208,7 +208,7 @@ type SignalSuppressionRecord struct {
 	ID          string     `json:"id"`
 	NetworkID   string     `json:"network_id"`
 	Source      string     `json:"source"`
-	MatchKind   string     `json:"match_kind"` // "sid" | "scenario_exact"
+	MatchKind   string     `json:"match_kind"` // "sid" | "scenario_exact" | "signature_prefix"
 	MatchValue  string     `json:"match_value"`
 	ScopeType   string     `json:"scope_type"` // "host" | "role" | "network"
 	ScopeID     string     `json:"scope_id"`
@@ -327,9 +327,10 @@ type ReviewDetail struct {
 	ExternalSignals []ExternalSignalRecord `json:"external_signals"`
 	Enrichment      *EnrichmentRecord      `json:"enrichment,omitempty"`
 	// ExternalSignalsMatch records how ExternalSignals were correlated to
-	// the review item: "target" (indicator/domain/dst_ip equals the review
-	// target), "port" (same l4_proto/dst_port) inside the review window, or
-	// "none" (no correlated signal; unrelated host-wide signals are omitted).
+	// the review item inside the review window: "target" (indicator/domain/
+	// dst_ip equals the review target), "sensor_flow_id" (same sensor flow as
+	// the review evidence's sensor_flow_id), or "none" (no correlated
+	// signal; unrelated host-wide or same-port signals are omitted).
 	ExternalSignalsMatch string `json:"external_signals_match"`
 }
 

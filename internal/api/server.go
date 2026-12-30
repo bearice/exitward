@@ -70,7 +70,7 @@ func (s *Server) Handler() http.Handler {
 		mux.Handle("/mcp", s.mcpHandler)
 	}
 	mux.Handle("/", web.Handler())
-	return mux
+	return slowRequests(mux, SlowRequestThreshold)
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
@@ -247,13 +247,17 @@ func (s *Server) handleListFlows(w http.ResponseWriter, r *http.Request) {
 		}
 		nets = []string{qNet}
 	}
-	flows, err := s.store.ListFlowTimeline(r.Context(), store.FlowTimelineQuery{
+	flows, err := store.ListFlowTimelineBounded(r.Context(), s.store, store.FlowTimelineQuery{
 		NetworkIDs: nets,
 		HostID:     r.URL.Query().Get("host_id"),
 		Target:     r.URL.Query().Get("target"),
 		Limit:      parseIntParam(r, "limit", 50),
 		Offset:     parseIntParam(r, "offset", 0),
-	})
+	}, store.FlowTimelineReadTimeout)
+	if errors.Is(err, store.ErrReadTimeout) {
+		writeError(w, http.StatusGatewayTimeout, err.Error())
+		return
+	}
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
