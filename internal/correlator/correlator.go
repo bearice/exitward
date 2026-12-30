@@ -567,7 +567,7 @@ func (e *Engine) processEvent(ctx context.Context, agent *authz.AgentPrincipal, 
 		}
 		ctx = withReviewOrigin(ctx, reviewOrigin{srcIP: srcAddr.String(), srcPort: ev.L7.SrcPort, sensorFlowID: ev.SensorFlowID})
 		l4 := config.NormalizeL4Proto(ev.L7.L4Proto)
-		exempt, skipBase, err := e.matchExemptFlow(ctx, agent.NetworkID, host, l4, ev.L7.SrcPort, ev.L7.DstPort)
+		exempt, skipBase, err := e.matchExemptFlow(ctx, agent.NetworkID, host, l4, dstAddr, ev.L7.SrcPort, ev.L7.DstPort)
 		if err != nil {
 			return err
 		}
@@ -719,7 +719,7 @@ func (e *Engine) processEvent(ctx context.Context, agent *authz.AgentPrincipal, 
 
 		fl := *ev.Flow
 		fl.L4Proto = config.NormalizeL4Proto(fl.L4Proto)
-		exempt, skipBase, err := e.matchExemptFlow(ctx, agent.NetworkID, host, fl.L4Proto, fl.SrcPort, fl.DstPort)
+		exempt, skipBase, err := e.matchExemptFlow(ctx, agent.NetworkID, host, fl.L4Proto, dstAddr, fl.SrcPort, fl.DstPort)
 		if err != nil {
 			return err
 		}
@@ -1379,15 +1379,17 @@ func (e *Engine) finalizeRawIPFlow(ctx context.Context, host *store.HostRecord, 
 
 // matchExemptFlow combines static YAML triage.exempt_flows (first) with the
 // network's active DB flow_exemptions (loaded at most once per batch).
-func (e *Engine) matchExemptFlow(ctx context.Context, networkID string, host *store.HostRecord, proto string, srcPort, dstPort int) (bool, bool, error) {
-	if ce, ok := dyntriage.FirstMatch(e.exempt, networkID, host, proto, srcPort, dstPort); ok {
+// dstIP is the zero Addr when the destination IP is unknown; dst_cidrs-scoped
+// exemptions then never match.
+func (e *Engine) matchExemptFlow(ctx context.Context, networkID string, host *store.HostRecord, proto string, dstIP netip.Addr, srcPort, dstPort int) (bool, bool, error) {
+	if ce, ok := dyntriage.FirstMatch(e.exempt, networkID, host, proto, dstIP, srcPort, dstPort); ok {
 		return true, ce.SkipBaseline, nil
 	}
 	dbRules, err := e.activeExemptions(ctx, networkID)
 	if err != nil {
 		return false, false, err
 	}
-	if ce, ok := dyntriage.FirstMatch(dbRules, networkID, host, proto, srcPort, dstPort); ok {
+	if ce, ok := dyntriage.FirstMatch(dbRules, networkID, host, proto, dstIP, srcPort, dstPort); ok {
 		return true, ce.SkipBaseline, nil
 	}
 	return false, false, nil

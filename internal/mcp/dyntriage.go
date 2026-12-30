@@ -56,6 +56,7 @@ func (s *Server) dynamicTriageTools(p *authz.Principal) []map[string]any {
 				"dst_ports":          intList(),
 				"src_port_ranges":    strList(),
 				"dst_port_ranges":    strList(),
+				"dst_cidrs":          map[string]any{"type": "array", "maxItems": 64, "items": map[string]any{"type": "string"}, "description": "optional destination IP prefixes (e.g. 203.0.113.0/24); the flow dst_ip must fall in one. Empty = any destination IP. Ports are still required."},
 				"skip_baseline":      map[string]any{"type": "boolean", "description": "default true: matching flows are not baselined at all"},
 				"ttl_sec":            map[string]any{"type": "integer", "minimum": 0, "description": "0 = permanent"},
 				"reason":             map[string]any{"type": "string", "maxLength": 1000},

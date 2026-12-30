@@ -90,8 +90,19 @@ func (e *Engine) scoreBeacon(ctx context.Context, host *store.HostRecord, target
 		proto = "tcp"
 	}
 	longTunnel := targetType == "raw_ip" && durSec >= bc.LongTunnelSec && (inserted || prevDurSec < bc.LongTunnelSec)
+	if !inserted && !longTunnel {
+		return nil
+	}
+	// Dismissal cooldown: after an operator dismissed beacon_suspected for
+	// this exact key, samples at or before resolved_at never re-raise it and
+	// the periodic accumulator restarts with the first later flow.
+	cutoff, err := e.beaconDismissalCutoff(ctx, host, targetType, target, proto, port)
+	if err != nil {
+		return err
+	}
+	historical := !cutoff.IsZero() && !flowStart.UTC().Truncate(time.Microsecond).After(cutoff)
 	if !inserted {
-		if !longTunnel {
+		if historical {
 			return nil
 		}
 		// Duration transition on an already-sampled flow: no new periodic
@@ -104,7 +115,7 @@ func (e *Engine) scoreBeacon(ctx context.Context, host *store.HostRecord, target
 	prevScore := 0.0
 	st, err := e.store.UpdateBeaconStats(ctx, store.BaselineKey{
 		NetworkID: host.NetworkID, HostID: host.ID, TargetType: targetType, Target: target, L4Proto: proto, DstPort: port,
-	}, flowStart, bc.MinIntervalSec, func(st store.BeaconStats) float64 {
+	}, flowStart, bc.MinIntervalSec, cutoff, func(st store.BeaconStats) float64 {
 		prevScore = st.BeaconScore
 		sc := PeriodicityScore(st, bc)
 		if longTunnel {
@@ -117,6 +128,9 @@ func (e *Engine) scoreBeacon(ctx context.Context, host *store.HostRecord, target
 	}
 	if err != nil {
 		return err
+	}
+	if historical {
+		return nil // a pre-dismissal sample never re-raises a dismissed beacon
 	}
 	periodic := PeriodicityScore(st, bc)
 	crossed := periodic >= bc.ScoreThreshold && prevScore < bc.ScoreThreshold
@@ -146,6 +160,30 @@ func (e *Engine) scoreBeacon(ctx context.Context, host *store.HostRecord, target
 		reasons: []string{"beacon_suspected"}, risk: risk, severity: sev, evidence: ev,
 	}, flowStart)
 }
+
+// beaconDismissalCutoff returns the resolved_at of the newest review for the
+// exact (host, target_type, target, l4_proto, dst_port) key carrying
+// beacon_suspected when an operator dismissed it (status suppressed,
+// resolution dismiss), else the zero time. An active, approved, denied or
+// host-merged newest review imposes no cooldown.
+func (e *Engine) beaconDismissalCutoff(ctx context.Context, host *store.HostRecord, targetType, target, proto string, port int) (time.Time, error) {
+	items, err := e.store.ListReviewItems(ctx, store.ReviewQuery{NetworkIDs: []string{host.NetworkID}, HostID: host.ID,
+		Target: target, TargetType: targetType, L4Proto: &proto, DstPort: &port, TriggerReason: "beacon_suspected",
+		Order: store.ReviewOrderNewest, Limit: 1})
+	if err != nil || len(items) == 0 {
+		return time.Time{}, err
+	}
+	it := items[0]
+	if it.HostID != host.ID || it.Target != target || it.TargetType != targetType || it.L4Proto != proto || it.DstPort != port ||
+		it.Status != "suppressed" || it.Resolution != beaconDismissResolution || it.ResolvedAt == nil {
+		return time.Time{}, nil
+	}
+	return it.ResolvedAt.UTC().Truncate(time.Microsecond), nil
+}
+
+// beaconDismissResolution is policy.ResolveDismiss (not imported: policy
+// depends on the store, the correlator must not depend on policy).
+const beaconDismissResolution = "dismiss"
 
 // afterReviewCreated runs best-effort side hooks for a newly opened review.
 func (e *Engine) afterReviewCreated(ctx context.Context, host *store.HostRecord, targetType, target, proto string, port int, trig *anomalyTrigger, item *store.ReviewItemRecord, obsAt time.Time) {
@@ -636,8 +674,10 @@ func (e *Engine) ApplyEnrichment(ctx context.Context, target string, rec *store.
 			if err != nil {
 				continue
 			}
-			// Re-check current exemptions (created after the sighting).
-			exempt, _, err := e.matchExemptFlow(ctx, b.NetworkID, host, b.L4Proto, 0, b.DstPort)
+			// Re-check current exemptions (created after the sighting). The
+			// aggregate domain baseline has no destination IP, so a
+			// dst_cidrs-scoped exemption cannot be proven to apply here.
+			exempt, _, err := e.matchExemptFlow(ctx, b.NetworkID, host, b.L4Proto, netip.Addr{}, 0, b.DstPort)
 			if err != nil {
 				return err
 			}

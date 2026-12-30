@@ -241,6 +241,7 @@ func (p *policyTx) MergeHost(ctx context.Context, networkID, sourceID, targetID 
 				occurrence_count = t.occurrence_count + s.occurrence_count,
 				risk_score = GREATEST(t.risk_score, s.risk_score),
 				created_at = LEAST(t.created_at, s.created_at),
+				last_occurrence_at = GREATEST(t.last_occurrence_at, s.last_occurrence_at),
 				version = t.version + 1,
 				updated_at = $2
 			FROM review_items s

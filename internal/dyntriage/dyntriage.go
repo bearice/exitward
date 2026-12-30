@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/netip"
 	"sort"
 	"strings"
 
@@ -51,8 +52,12 @@ type ExemptionSpec struct {
 	DstPorts      []int    `json:"dst_ports,omitempty"`
 	SrcPortRanges []string `json:"src_port_ranges,omitempty"`
 	DstPortRanges []string `json:"dst_port_ranges,omitempty"`
-	SkipBaseline  *bool    `json:"skip_baseline,omitempty"` // nil defaults to true (same as YAML exempt_flows)
-	TTLSec        int      `json:"ttl_sec,omitempty"`
+	// DstCIDRs optionally narrows the exemption to destination IPs inside at
+	// least one prefix; empty = any destination IP. It never replaces the
+	// port narrowing requirement.
+	DstCIDRs     []string `json:"dst_cidrs,omitempty"`
+	SkipBaseline *bool    `json:"skip_baseline,omitempty"` // nil defaults to true (same as YAML exempt_flows)
+	TTLSec       int      `json:"ttl_sec,omitempty"`
 }
 
 // ShouldSkipBaseline resolves the nil default.
@@ -86,6 +91,9 @@ func NormalizeExemption(sp *ExemptionSpec, networkID string) error {
 	if sp.DstPortRanges, err = normalizeRanges("dst_port_ranges", sp.DstPortRanges); err != nil {
 		return err
 	}
+	if sp.DstCIDRs, err = NormalizeDstCIDRs(sp.DstCIDRs); err != nil {
+		return err
+	}
 	if len(sp.SrcPorts)+len(sp.DstPorts)+len(sp.SrcPortRanges)+len(sp.DstPortRanges) == 0 {
 		// Same discipline as YAML exempt_flows, but stricter: a DB exemption
 		// must narrow by port; a proto-only rule would blind a whole scope.
@@ -95,6 +103,30 @@ func NormalizeExemption(sp *ExemptionSpec, networkID string) error {
 		return invalidf("ttl_sec must be 0 (permanent) .. %d", MaxTTLSec)
 	}
 	return nil
+}
+
+// NormalizeDstCIDRs validates and canonicalizes exemption destination
+// prefixes (masked, deduplicated, deterministically sorted). Malformed,
+// IPv4-mapped, zoned and /0 prefixes are rejected; nil/empty stays empty.
+func NormalizeDstCIDRs(raws []string) ([]string, error) {
+	if len(raws) > maxCIDRsPerFilter {
+		return nil, invalidf("dst_cidrs: at most %d prefixes", maxCIDRsPerFilter)
+	}
+	seen := map[string]bool{}
+	out := make([]string, 0, len(raws))
+	for _, raw := range raws {
+		p, err := store.NormalizeCIDR(raw)
+		if err != nil {
+			return nil, invalidf("dst_cidrs: %v", err)
+		}
+		c := p.String()
+		if !seen[c] {
+			seen[c] = true
+			out = append(out, c)
+		}
+	}
+	store.SortCIDRs(out)
+	return out, nil
 }
 
 func normalizeScope(scopeType, scopeID *string, networkID string) error {
@@ -172,6 +204,7 @@ type CompiledExemption struct {
 	DstPorts     []int
 	SrcRanges    []config.PortRange
 	DstRanges    []config.PortRange
+	DstPrefixes  []netip.Prefix // empty = any destination IP
 	SkipBaseline bool
 }
 
@@ -204,13 +237,34 @@ func CompileRecords(recs []store.FlowExemptionRecord) []CompiledExemption {
 		if ce.DstRanges, err = config.ParsePortRanges(r.DstPortRanges); err != nil {
 			continue
 		}
+		if ce.DstPrefixes, err = parseStoredPrefixes(r.DstCIDRs); err != nil {
+			continue // defensive: a malformed dst_cidrs row must not become match-any-IP
+		}
 		out = append(out, ce)
 	}
 	return out
 }
 
+func parseStoredPrefixes(raws []string) ([]netip.Prefix, error) {
+	if len(raws) == 0 {
+		return nil, nil
+	}
+	out := make([]netip.Prefix, 0, len(raws))
+	for _, raw := range raws {
+		p, err := store.NormalizeCIDR(raw)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	return out, nil
+}
+
 // Matches reports whether the flow (proto already normalized) is exempt.
-func (ce CompiledExemption) Matches(networkID string, host *store.HostRecord, proto string, srcPort, dstPort int) bool {
+// dstIP may be the zero Addr when the destination IP is unknown (e.g. an
+// aggregate domain baseline); an exemption narrowed by DstPrefixes then
+// never matches, so an unknown destination is never silently exempted.
+func (ce CompiledExemption) Matches(networkID string, host *store.HostRecord, proto string, dstIP netip.Addr, srcPort, dstPort int) bool {
 	if ce.NetworkID != "" && ce.NetworkID != networkID {
 		return false
 	}
@@ -234,7 +288,26 @@ func (ce CompiledExemption) Matches(networkID string, host *store.HostRecord, pr
 	if ce.Proto != "" && ce.Proto != "any" && ce.Proto != proto {
 		return false
 	}
-	return portMatches(ce.SrcPorts, ce.SrcRanges, srcPort) && portMatches(ce.DstPorts, ce.DstRanges, dstPort)
+	if !portMatches(ce.SrcPorts, ce.SrcRanges, srcPort) || !portMatches(ce.DstPorts, ce.DstRanges, dstPort) {
+		return false
+	}
+	return prefixMatches(ce.DstPrefixes, dstIP)
+}
+
+func prefixMatches(prefixes []netip.Prefix, addr netip.Addr) bool {
+	if len(prefixes) == 0 {
+		return true
+	}
+	if !addr.IsValid() {
+		return false
+	}
+	addr = addr.Unmap().WithZone("")
+	for _, p := range prefixes {
+		if p.Contains(addr) {
+			return true
+		}
+	}
+	return false
 }
 
 func portMatches(list []int, ranges []config.PortRange, port int) bool {
@@ -256,10 +329,10 @@ func portMatches(list []int, ranges []config.PortRange, port int) bool {
 
 // FirstMatch returns the first matching exemption (static YAML first, then DB
 // oldest first) and whether one matched.
-func FirstMatch(rules []CompiledExemption, networkID string, host *store.HostRecord, proto string, srcPort, dstPort int) (*CompiledExemption, bool) {
+func FirstMatch(rules []CompiledExemption, networkID string, host *store.HostRecord, proto string, dstIP netip.Addr, srcPort, dstPort int) (*CompiledExemption, bool) {
 	proto = config.NormalizeL4Proto(proto)
 	for i := range rules {
-		if rules[i].Matches(networkID, host, proto, srcPort, dstPort) {
+		if rules[i].Matches(networkID, host, proto, dstIP, srcPort, dstPort) {
 			return &rules[i], true
 		}
 	}

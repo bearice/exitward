@@ -115,6 +115,23 @@ func NormalizeLimit(limit, def, max int) int {
 	return limit
 }
 
+// ResetBeaconAfterDismissal restarts a beacon accumulator after an operator
+// dismissed beacon_suspected at cutoff: when flowStart is strictly after
+// cutoff and the newest accumulated sample is at or before it, the stats
+// (and score) are discarded so only post-dismissal samples count toward a
+// re-raise. A zero cutoff, an empty accumulator, an accumulator already
+// restarted after cutoff, or a historical flowStart leave st unchanged.
+func ResetBeaconAfterDismissal(st BeaconStats, flowStart, cutoff time.Time) BeaconStats {
+	if cutoff.IsZero() || st.LastStart == nil {
+		return st
+	}
+	fs := flowStart.UTC().Truncate(time.Microsecond)
+	if !fs.After(cutoff) || st.LastStart.After(cutoff) {
+		return st
+	}
+	return BeaconStats{}
+}
+
 // AccumulateBeacon folds one flow start into the Welford inter-arrival
 // accumulator. Out-of-order starts are ignored; starts closer than
 // minIntervalSec to the previous one are treated as a burst of parallel

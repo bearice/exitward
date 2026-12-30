@@ -270,13 +270,13 @@ func (p *policyTx) MarkExpiredRules(ctx context.Context, networkID string, now t
 func (p *policyTx) GetReview(ctx context.Context, networkID, id string) (*store.ReviewItemRecord, error) {
 	var r store.ReviewItemRecord
 	var reasonsRaw, cAt, uAt string
-	var resAt sql.NullString
+	var resAt, lastOcc sql.NullString
 	err := p.tx.QueryRowContext(ctx, `
-		SELECT id, network_id, host_id, target_type, target, l4_proto, dst_port, trigger_reasons_json, status, risk_score, version, evidence_digest, evidence_json, occurrence_count, created_at, updated_at, resolved_at, resolved_by, resolution, resolution_note
+		SELECT id, network_id, host_id, target_type, target, l4_proto, dst_port, trigger_reasons_json, status, risk_score, version, evidence_digest, evidence_json, occurrence_count, created_at, updated_at, resolved_at, resolved_by, resolution, resolution_note, last_occurrence_at
 		FROM review_items WHERE network_id = ? AND id = ?`, networkID, id).
 		Scan(&r.ID, &r.NetworkID, &r.HostID, &r.TargetType, &r.Target, &r.L4Proto, &r.DstPort,
 			&reasonsRaw, &r.Status, &r.RiskScore, &r.Version, &r.EvidenceDigest, &r.EvidenceJSON,
-			&r.OccurrenceCount, &cAt, &uAt, &resAt, &r.ResolvedBy, &r.Resolution, &r.ResolutionNote)
+			&r.OccurrenceCount, &cAt, &uAt, &resAt, &r.ResolvedBy, &r.Resolution, &r.ResolutionNote, &lastOcc)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, store.ErrNotFound
 	}
@@ -290,6 +290,7 @@ func (p *policyTx) GetReview(ctx context.Context, networkID, id string) (*store.
 		t := store.ParseTime(resAt.String)
 		r.ResolvedAt = &t
 	}
+	r.LastOccurrenceAt = parseNullTime(lastOcc)
 	return &r, nil
 }
 
@@ -441,7 +442,7 @@ func (s *Store) MarkPolicyOutboxPublished(ctx context.Context, id string, at tim
 	})
 }
 
-func (s *Store) UpdateBeaconStats(ctx context.Context, key store.BaselineKey, flowStart time.Time, minIntervalSec int, score func(store.BeaconStats) float64) (store.BeaconStats, error) {
+func (s *Store) UpdateBeaconStats(ctx context.Context, key store.BaselineKey, flowStart time.Time, minIntervalSec int, resetAtOrBefore time.Time, score func(store.BeaconStats) float64) (store.BeaconStats, error) {
 	var out store.BeaconStats
 	err := s.withWriteTx(ctx, func(tx *sql.Tx) error {
 		var id string
@@ -466,7 +467,7 @@ func (s *Store) UpdateBeaconStats(ctx context.Context, key store.BaselineKey, fl
 			t := store.ParseTime(last.String)
 			st.LastStart = &t
 		}
-		st = store.AccumulateBeacon(st, flowStart, minIntervalSec)
+		st = store.AccumulateBeacon(store.ResetBeaconAfterDismissal(st, flowStart, resetAtOrBefore), flowStart, minIntervalSec)
 		if score != nil {
 			st.BeaconScore = score(st)
 		}
@@ -702,7 +703,7 @@ func (p *policyTx) SelectActiveReviews(ctx context.Context, f store.ActiveReview
 		return []store.ReviewItemRecord{}, total, nil
 	}
 	rows, err := p.tx.QueryContext(ctx, `
-		SELECT id, network_id, host_id, target_type, target, l4_proto, dst_port, trigger_reasons_json, status, risk_score, version, evidence_digest, evidence_json, occurrence_count, created_at, updated_at, resolved_at, resolved_by, resolution, resolution_note
+		SELECT id, network_id, host_id, target_type, target, l4_proto, dst_port, trigger_reasons_json, status, risk_score, version, evidence_digest, evidence_json, occurrence_count, created_at, updated_at, resolved_at, resolved_by, resolution, resolution_note, last_occurrence_at
 		FROM review_items WHERE `+cond+` ORDER BY updated_at ASC, id ASC LIMIT ?`, append(args, limit)...)
 	if err != nil {
 		return nil, 0, err
@@ -712,10 +713,10 @@ func (p *policyTx) SelectActiveReviews(ctx context.Context, f store.ActiveReview
 	for rows.Next() {
 		var r store.ReviewItemRecord
 		var reasonsRaw, cAt, uAt string
-		var resAt sql.NullString
+		var resAt, lastOcc sql.NullString
 		if err := rows.Scan(&r.ID, &r.NetworkID, &r.HostID, &r.TargetType, &r.Target, &r.L4Proto, &r.DstPort,
 			&reasonsRaw, &r.Status, &r.RiskScore, &r.Version, &r.EvidenceDigest, &r.EvidenceJSON,
-			&r.OccurrenceCount, &cAt, &uAt, &resAt, &r.ResolvedBy, &r.Resolution, &r.ResolutionNote); err != nil {
+			&r.OccurrenceCount, &cAt, &uAt, &resAt, &r.ResolvedBy, &r.Resolution, &r.ResolutionNote, &lastOcc); err != nil {
 			return nil, 0, err
 		}
 		r.TriggerReasons = store.UnmarshalStringSlice(reasonsRaw)
@@ -725,6 +726,7 @@ func (p *policyTx) SelectActiveReviews(ctx context.Context, f store.ActiveReview
 			t := store.ParseTime(resAt.String)
 			r.ResolvedAt = &t
 		}
+		r.LastOccurrenceAt = parseNullTime(lastOcc)
 		out = append(out, r)
 	}
 	return out, total, rows.Err()

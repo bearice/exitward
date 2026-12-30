@@ -14,17 +14,20 @@ import (
 
 // ---------------------------------------------------------------- flow exemptions
 
-const pgExemptionCols = "id, network_id, scope_type, scope_id, proto, src_ports_json, dst_ports_json, src_port_ranges_json, dst_port_ranges_json, skip_baseline, reason, created_by, created_at, expires_at, revoked_at, revoked_by"
+const pgExemptionCols = "id, network_id, scope_type, scope_id, proto, src_ports_json, dst_ports_json, src_port_ranges_json, dst_port_ranges_json, skip_baseline, reason, created_by, created_at, expires_at, revoked_at, revoked_by, dst_cidrs_json"
 
 func scanPGExemption(sc interface{ Scan(...any) error }) (*store.FlowExemptionRecord, error) {
 	var r store.FlowExemptionRecord
-	var sp, dp, spr, dpr string
+	var sp, dp, spr, dpr, dc string
 	if err := sc.Scan(&r.ID, &r.NetworkID, &r.ScopeType, &r.ScopeID, &r.Proto, &sp, &dp, &spr, &dpr, &r.SkipBaseline,
-		&r.Reason, &r.CreatedBy, &r.CreatedAt, &r.ExpiresAt, &r.RevokedAt, &r.RevokedBy); err != nil {
+		&r.Reason, &r.CreatedBy, &r.CreatedAt, &r.ExpiresAt, &r.RevokedAt, &r.RevokedBy, &dc); err != nil {
 		return nil, err
 	}
 	r.SrcPorts, r.DstPorts = store.UnmarshalIntSlice(sp), store.UnmarshalIntSlice(dp)
 	r.SrcPortRanges, r.DstPortRanges = store.UnmarshalStringList(spr), store.UnmarshalStringList(dpr)
+	if cidrs := store.UnmarshalStringList(dc); len(cidrs) > 0 {
+		r.DstCIDRs = cidrs
+	}
 	r.CreatedAt = r.CreatedAt.UTC()
 	r.ExpiresAt, r.RevokedAt = utcPtr(r.ExpiresAt), utcPtr(r.RevokedAt)
 	return &r, nil
@@ -107,10 +110,10 @@ func (p *policyTx) InsertFlowExemption(ctx context.Context, r store.FlowExemptio
 	}
 	_, err := p.tx.Exec(ctx, `
 		INSERT INTO flow_exemptions (`+pgExemptionCols+`)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, NULL, '')`,
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, NULL, '', $15)`,
 		r.ID, r.NetworkID, r.ScopeType, r.ScopeID, r.Proto, store.MarshalIntSlice(r.SrcPorts), store.MarshalIntSlice(r.DstPorts),
 		store.MarshalStringList(r.SrcPortRanges), store.MarshalStringList(r.DstPortRanges), r.SkipBaseline, r.Reason, r.CreatedBy,
-		r.CreatedAt.UTC(), utcPtr(r.ExpiresAt))
+		r.CreatedAt.UTC(), utcPtr(r.ExpiresAt), store.MarshalStringList(r.DstCIDRs))
 	return err
 }
 

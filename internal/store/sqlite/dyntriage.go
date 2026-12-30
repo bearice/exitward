@@ -12,19 +12,22 @@ import (
 
 // ---------------------------------------------------------------- flow exemptions
 
-const sqliteExemptionCols = "id, network_id, scope_type, scope_id, proto, src_ports_json, dst_ports_json, src_port_ranges_json, dst_port_ranges_json, skip_baseline, reason, created_by, created_at, expires_at, revoked_at, revoked_by"
+const sqliteExemptionCols = "id, network_id, scope_type, scope_id, proto, src_ports_json, dst_ports_json, src_port_ranges_json, dst_port_ranges_json, skip_baseline, reason, created_by, created_at, expires_at, revoked_at, revoked_by, dst_cidrs_json"
 
 func scanSQLiteExemption(sc interface{ Scan(...any) error }) (*store.FlowExemptionRecord, error) {
 	var r store.FlowExemptionRecord
-	var sp, dp, spr, dpr, cAt string
+	var sp, dp, spr, dpr, cAt, dc string
 	var skip int
 	var expAt, revAt sql.NullString
 	if err := sc.Scan(&r.ID, &r.NetworkID, &r.ScopeType, &r.ScopeID, &r.Proto, &sp, &dp, &spr, &dpr, &skip,
-		&r.Reason, &r.CreatedBy, &cAt, &expAt, &revAt, &r.RevokedBy); err != nil {
+		&r.Reason, &r.CreatedBy, &cAt, &expAt, &revAt, &r.RevokedBy, &dc); err != nil {
 		return nil, err
 	}
 	r.SrcPorts, r.DstPorts = store.UnmarshalIntSlice(sp), store.UnmarshalIntSlice(dp)
 	r.SrcPortRanges, r.DstPortRanges = store.UnmarshalStringList(spr), store.UnmarshalStringList(dpr)
+	if cidrs := store.UnmarshalStringList(dc); len(cidrs) > 0 {
+		r.DstCIDRs = cidrs
+	}
 	r.SkipBaseline = skip != 0
 	r.CreatedAt = store.ParseTime(cAt)
 	r.ExpiresAt = parseNullTime(expAt)
@@ -113,10 +116,10 @@ func (p *policyTx) InsertFlowExemption(ctx context.Context, r store.FlowExemptio
 	}
 	_, err := p.tx.ExecContext(ctx, `
 		INSERT INTO flow_exemptions (`+sqliteExemptionCols+`)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, '')`,
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, '', ?)`,
 		r.ID, r.NetworkID, r.ScopeType, r.ScopeID, r.Proto, store.MarshalIntSlice(r.SrcPorts), store.MarshalIntSlice(r.DstPorts),
 		store.MarshalStringList(r.SrcPortRanges), store.MarshalStringList(r.DstPortRanges), skip, r.Reason, r.CreatedBy,
-		store.FormatTime(r.CreatedAt), nullTime(r.ExpiresAt))
+		store.FormatTime(r.CreatedAt), nullTime(r.ExpiresAt), store.MarshalStringList(r.DstCIDRs))
 	return err
 }
 

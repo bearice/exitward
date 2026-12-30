@@ -289,6 +289,10 @@ type ReviewItemRecord struct {
 	ResolvedBy      string     `json:"resolved_by,omitempty"`
 	Resolution      string     `json:"resolution,omitempty"`
 	ResolutionNote  string     `json:"resolution_note,omitempty"`
+	// LastOccurrenceAt is the event time of the newest real sighting: set on
+	// creation and advanced only when occurrence_count increments (never by
+	// enrichment refreshes or triage/status updates, which move updated_at).
+	LastOccurrenceAt *time.Time `json:"last_occurrence_at,omitempty"`
 }
 
 // ActiveReviewStatuses are the non-terminal review states covered by the partial unique index.
@@ -332,6 +336,10 @@ type ReviewDetail struct {
 	// the review evidence's sensor_flow_id), or "none" (no correlated
 	// signal; unrelated host-wide or same-port signals are omitted).
 	ExternalSignalsMatch string `json:"external_signals_match"`
+	// ResolvedDomains (raw_ip reviews only) lists distinct qnames that any
+	// host of the review's network resolved to the target IP within
+	// ReverseDNSWindow, newest first, at most ReverseDNSMaxDomains.
+	ResolvedDomains []string `json:"resolved_domains,omitempty"`
 }
 
 type PolicyRuleRecord struct {
@@ -872,6 +880,7 @@ type FlowExemptionRecord struct {
 	DstPorts      []int      `json:"dst_ports"`
 	SrcPortRanges []string   `json:"src_port_ranges"`
 	DstPortRanges []string   `json:"dst_port_ranges"`
+	DstCIDRs      []string   `json:"dst_cidrs,omitempty"` // empty = any destination IP
 	SkipBaseline  bool       `json:"skip_baseline"`
 	Reason        string     `json:"reason"`
 	CreatedBy     string     `json:"created_by"`

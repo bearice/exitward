@@ -1129,12 +1129,12 @@ func (s *Store) UpsertActiveReview(ctx context.Context, r store.ReviewItemRecord
 		existingID, existingReasons string
 		finalRisk                   int
 		finalVer, finalOcc          int64
-		finalUpdated                time.Time
+		finalUpdated, finalLastOcc  time.Time
 		created                     bool
 	)
 	err = tx.QueryRow(ctx, `
-		INSERT INTO review_items (id, network_id, host_id, target_type, target, l4_proto, dst_port, trigger_reasons_json, status, risk_score, version, evidence_digest, evidence_json, occurrence_count, created_at, updated_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, $10, 1, $11, $12::jsonb, 1, $13, $14)
+		INSERT INTO review_items (id, network_id, host_id, target_type, target, l4_proto, dst_port, trigger_reasons_json, status, risk_score, version, evidence_digest, evidence_json, occurrence_count, created_at, updated_at, last_occurrence_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, $10, 1, $11, $12::jsonb, 1, $13, $14, $14)
 		ON CONFLICT (network_id, host_id, target_type, target, l4_proto, dst_port)
 		WHERE status IN ('new', 'enriching', 'agent_triaged', 'needs_human')
 		DO UPDATE SET
@@ -1145,12 +1145,15 @@ func (s *Store) UpsertActiveReview(ctx context.Context, r store.ReviewItemRecord
 			occurrence_count = review_items.occurrence_count + 1,
 			-- Event-time semantics (same as SQLite): the supplied activity
 			-- time, never moving backwards for out-of-order observations.
-			updated_at = GREATEST(review_items.updated_at, EXCLUDED.updated_at)
-		RETURNING id, trigger_reasons_json::text, risk_score, version, occurrence_count, updated_at, (xmax = 0) AS inserted`,
+			updated_at = GREATEST(review_items.updated_at, EXCLUDED.updated_at),
+			-- Every upsert is a real sighting (occurrence_count + 1).
+			-- GREATEST ignores a NULL (pre-0013) value.
+			last_occurrence_at = GREATEST(review_items.last_occurrence_at, EXCLUDED.last_occurrence_at)
+		RETURNING id, trigger_reasons_json::text, risk_score, version, occurrence_count, updated_at, last_occurrence_at, (xmax = 0) AS inserted`,
 		r.ID, r.NetworkID, r.HostID, r.TargetType, r.Target, r.L4Proto, r.DstPort,
 		store.MarshalStringSlice(r.TriggerReasons), r.Status, r.RiskScore, r.EvidenceDigest, r.EvidenceJSON,
 		r.CreatedAt.UTC(), r.UpdatedAt.UTC()).
-		Scan(&existingID, &existingReasons, &finalRisk, &finalVer, &finalOcc, &finalUpdated, &created)
+		Scan(&existingID, &existingReasons, &finalRisk, &finalVer, &finalOcc, &finalUpdated, &finalLastOcc, &created)
 	if err != nil {
 		return false, nil, err
 	}
@@ -1174,6 +1177,8 @@ func (s *Store) UpsertActiveReview(ctx context.Context, r store.ReviewItemRecord
 	out.Version = finalVer
 	out.OccurrenceCount = finalOcc
 	out.UpdatedAt = finalUpdated.UTC()
+	lo := finalLastOcc.UTC()
+	out.LastOccurrenceAt = &lo
 	return created, &out, nil
 }
 
@@ -1321,7 +1326,7 @@ func (s *Store) ListReviewItems(ctx context.Context, q store.ReviewQuery) ([]sto
 // evidenceCol is the SQL expression read into EvidenceJSON.
 func (s *Store) streamReviews(ctx context.Context, where []string, args []any, order, evidenceCol, tail string, fn func(r store.ReviewItemRecord, name, role string) bool) error {
 	rows, err := s.db(ctx).Query(ctx, `
-		SELECT id, network_id, host_id, target_type, target, l4_proto, dst_port, trigger_reasons_json::text, status, risk_score, version, evidence_digest, `+evidenceCol+`, occurrence_count, created_at, updated_at, resolved_at, resolved_by, resolution, resolution_note,
+		SELECT id, network_id, host_id, target_type, target, l4_proto, dst_port, trigger_reasons_json::text, status, risk_score, version, evidence_digest, `+evidenceCol+`, occurrence_count, created_at, updated_at, resolved_at, resolved_by, resolution, resolution_note, last_occurrence_at,
 		       `+store.ReviewHostNameSQL+`, `+store.ReviewHostRoleSQL+`
 		FROM review_items WHERE `+strings.Join(where, " AND ")+` ORDER BY `+order+" "+tail, args...)
 	if err != nil {
@@ -1333,7 +1338,7 @@ func (s *Store) streamReviews(ctx context.Context, where []string, args []any, o
 		var reasonsRaw, name, role string
 		if err := rows.Scan(&r.ID, &r.NetworkID, &r.HostID, &r.TargetType, &r.Target, &r.L4Proto, &r.DstPort,
 			&reasonsRaw, &r.Status, &r.RiskScore, &r.Version, &r.EvidenceDigest, &r.EvidenceJSON,
-			&r.OccurrenceCount, &r.CreatedAt, &r.UpdatedAt, &r.ResolvedAt, &r.ResolvedBy, &r.Resolution, &r.ResolutionNote, &name, &role); err != nil {
+			&r.OccurrenceCount, &r.CreatedAt, &r.UpdatedAt, &r.ResolvedAt, &r.ResolvedBy, &r.Resolution, &r.ResolutionNote, &r.LastOccurrenceAt, &name, &role); err != nil {
 			return err
 		}
 		r.TriggerReasons = store.UnmarshalStringSlice(reasonsRaw)
@@ -1379,11 +1384,11 @@ func (s *Store) GetReviewDetail(ctx context.Context, networkIDs []string, review
 	var r store.ReviewItemRecord
 	var reasonsRaw string
 	err := s.db(ctx).QueryRow(ctx, `
-		SELECT id, network_id, host_id, target_type, target, l4_proto, dst_port, trigger_reasons_json::text, status, risk_score, version, evidence_digest, evidence_json::text, occurrence_count, created_at, updated_at, resolved_at, resolved_by, resolution, resolution_note
+		SELECT id, network_id, host_id, target_type, target, l4_proto, dst_port, trigger_reasons_json::text, status, risk_score, version, evidence_digest, evidence_json::text, occurrence_count, created_at, updated_at, resolved_at, resolved_by, resolution, resolution_note, last_occurrence_at
 		FROM review_items WHERE id = $1 AND network_id = ANY($2)`, reviewID, networkIDs).
 		Scan(&r.ID, &r.NetworkID, &r.HostID, &r.TargetType, &r.Target, &r.L4Proto, &r.DstPort,
 			&reasonsRaw, &r.Status, &r.RiskScore, &r.Version, &r.EvidenceDigest, &r.EvidenceJSON,
-			&r.OccurrenceCount, &r.CreatedAt, &r.UpdatedAt, &r.ResolvedAt, &r.ResolvedBy, &r.Resolution, &r.ResolutionNote)
+			&r.OccurrenceCount, &r.CreatedAt, &r.UpdatedAt, &r.ResolvedAt, &r.ResolvedBy, &r.Resolution, &r.ResolutionNote, &r.LastOccurrenceAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, store.ErrNotFound
 	}
@@ -1413,6 +1418,10 @@ func (s *Store) GetReviewDetail(ctx context.Context, networkIDs []string, review
 		}
 		assessments = append(assessments, a)
 	}
+	resolved, err := s.reverseResolvedDomains(ctx, r, time.Now().UTC())
+	if err != nil {
+		return nil, err
+	}
 	return &store.ReviewDetail{
 		Item:            r,
 		Host:            host,
@@ -1421,7 +1430,43 @@ func (s *Store) GetReviewDetail(ctx context.Context, networkIDs []string, review
 		Enrichment:      s.lookupEnrichmentForTarget(ctx, r.TargetType, r.Target),
 
 		ExternalSignalsMatch: match,
+		ResolvedDomains:      resolved,
 	}, nil
+}
+
+// pgReverseDNSSQL: args network_id, resolved_ip, observed_at lower bound,
+// scan row cap, distinct domain cap.
+const pgReverseDNSSQL = `
+		SELECT qname, MAX(observed_at) AS last_seen FROM (
+			SELECT qname, observed_at FROM dns_observations
+			WHERE network_id = $1 AND resolved_ip = $2 AND observed_at >= $3
+			ORDER BY observed_at DESC LIMIT $4
+		) recent WHERE qname <> '' GROUP BY qname ORDER BY last_seen DESC, qname ASC LIMIT $5`
+
+// reverseResolvedDomains lists the distinct qnames any host of r's network
+// resolved to r's raw_ip target within store.ReverseDNSWindow (newest first).
+// The inner query is one bounded idx_dns_net_resolved_ip_observed range walk.
+func (s *Store) reverseResolvedDomains(ctx context.Context, r store.ReviewItemRecord, now time.Time) ([]string, error) {
+	ip, ok := store.ReverseDNSTarget(r)
+	if !ok {
+		return nil, nil
+	}
+	rows, err := s.db(ctx).Query(ctx, pgReverseDNSSQL,
+		r.NetworkID, ip, now.Add(-store.ReverseDNSWindow), store.ReverseDNSScanRows, store.ReverseDNSMaxDomains)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var q string
+		var last time.Time
+		if err := rows.Scan(&q, &last); err != nil {
+			return nil, err
+		}
+		out = append(out, q)
+	}
+	return out, rows.Err()
 }
 
 func (s *Store) InsertAssessment(ctx context.Context, a store.AssessmentRecord) error {

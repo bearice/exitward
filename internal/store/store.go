@@ -180,7 +180,12 @@ type Store interface {
 	ListPendingPolicyOutbox(ctx context.Context, limit int) ([]PolicyOutboxRecord, error)
 	MarkPolicyOutboxPublished(ctx context.Context, id string, at time.Time) error
 
-	UpdateBeaconStats(ctx context.Context, key BaselineKey, flowStart time.Time, minIntervalSec int, score func(BeaconStats) float64) (BeaconStats, error)
+	// UpdateBeaconStats folds flowStart into the key's inter-arrival
+	// accumulator. A non-zero resetAtOrBefore (a beacon dismissal time)
+	// restarts the accumulator when it was built only from samples at or
+	// before that time and flowStart is strictly after it (see
+	// ResetBeaconAfterDismissal).
+	UpdateBeaconStats(ctx context.Context, key BaselineKey, flowStart time.Time, minIntervalSec int, resetAtOrBefore time.Time, score func(BeaconStats) float64) (BeaconStats, error)
 
 	GetEnrichment(ctx context.Context, targetType, target string) (*EnrichmentRecord, error)
 	UpsertEnrichment(ctx context.Context, rec EnrichmentRecord) error

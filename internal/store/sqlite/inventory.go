@@ -255,9 +255,10 @@ func (p *policyTx) MergeHost(ctx context.Context, networkID, sourceID, targetID 
 				occurrence_count = occurrence_count + (SELECT occurrence_count FROM review_items WHERE id = ?),
 				risk_score = MAX(risk_score, (SELECT risk_score FROM review_items WHERE id = ?)),
 				created_at = MIN(created_at, (SELECT created_at FROM review_items WHERE id = ?)),
+				last_occurrence_at = NULLIF(MAX(COALESCE(last_occurrence_at, ''), COALESCE((SELECT last_occurrence_at FROM review_items WHERE id = ?), '')), ''),
 				version = version + 1,
 				updated_at = ?
-			WHERE id = ?`, ev, store.ReviewDigest(targetID, ev, merged), reasons, pr.sid, pr.sid, pr.sid, nowS, pr.tid); err != nil {
+			WHERE id = ?`, ev, store.ReviewDigest(targetID, ev, merged), reasons, pr.sid, pr.sid, pr.sid, pr.sid, nowS, pr.tid); err != nil {
 			return st, err
 		}
 		if err := exec(&st.ReviewsMerged, `

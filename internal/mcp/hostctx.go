@@ -272,27 +272,30 @@ func decodeCursor(s string) (*reviewPageCursor, error) {
 // compactReview is the list_review_items compact row: every key field, a
 // bounded evidence summary, and no raw evidence_json blob.
 type compactReview struct {
-	ID              string         `json:"id"`
-	NetworkID       string         `json:"network_id"`
-	HostID          string         `json:"host_id"`
-	TargetType      string         `json:"target_type"`
-	Target          string         `json:"target"`
-	L4Proto         string         `json:"l4_proto"`
-	DstPort         int            `json:"dst_port"`
-	TriggerReasons  []string       `json:"trigger_reasons"`
-	Status          string         `json:"status"`
-	RiskScore       int            `json:"risk_score"`
-	Version         int64          `json:"version"`
-	EvidenceDigest  string         `json:"evidence_digest"`
-	OccurrenceCount int64          `json:"occurrence_count"`
-	CreatedAt       time.Time      `json:"created_at"`
-	UpdatedAt       time.Time      `json:"updated_at"`
-	ResolvedAt      *time.Time     `json:"resolved_at,omitempty"`
-	ResolvedBy      string         `json:"resolved_by,omitempty"`
-	Resolution      string         `json:"resolution,omitempty"`
-	ResolutionNote  string         `json:"resolution_note,omitempty"`
-	EvidenceSummary map[string]any `json:"evidence_summary,omitempty"`
-	EvidenceBytes   int            `json:"evidence_bytes"`
+	ID              string     `json:"id"`
+	NetworkID       string     `json:"network_id"`
+	HostID          string     `json:"host_id"`
+	TargetType      string     `json:"target_type"`
+	Target          string     `json:"target"`
+	L4Proto         string     `json:"l4_proto"`
+	DstPort         int        `json:"dst_port"`
+	TriggerReasons  []string   `json:"trigger_reasons"`
+	Status          string     `json:"status"`
+	RiskScore       int        `json:"risk_score"`
+	Version         int64      `json:"version"`
+	EvidenceDigest  string     `json:"evidence_digest"`
+	OccurrenceCount int64      `json:"occurrence_count"`
+	CreatedAt       time.Time  `json:"created_at"`
+	UpdatedAt       time.Time  `json:"updated_at"`
+	ResolvedAt      *time.Time `json:"resolved_at,omitempty"`
+	ResolvedBy      string     `json:"resolved_by,omitempty"`
+	Resolution      string     `json:"resolution,omitempty"`
+	ResolutionNote  string     `json:"resolution_note,omitempty"`
+	// LastOccurrenceAt is the newest real sighting (updated_at also moves on
+	// enrichment refreshes and triage activity).
+	LastOccurrenceAt *time.Time     `json:"last_occurrence_at,omitempty"`
+	EvidenceSummary  map[string]any `json:"evidence_summary,omitempty"`
+	EvidenceBytes    int            `json:"evidence_bytes"`
 }
 
 // evidenceSummaryKeys are preferred evidence fields, in priority order.
@@ -358,7 +361,8 @@ func compactOf(r store.ReviewItemRecord) compactReview {
 		DstPort: r.DstPort, TriggerReasons: r.TriggerReasons, Status: r.Status, RiskScore: r.RiskScore, Version: r.Version,
 		EvidenceDigest: r.EvidenceDigest, OccurrenceCount: r.OccurrenceCount, CreatedAt: r.CreatedAt, UpdatedAt: r.UpdatedAt,
 		ResolvedAt: r.ResolvedAt, ResolvedBy: r.ResolvedBy, Resolution: r.Resolution, ResolutionNote: note,
-		EvidenceSummary: summarizeEvidence(r.EvidenceJSON), EvidenceBytes: len(r.EvidenceJSON),
+		LastOccurrenceAt: r.LastOccurrenceAt,
+		EvidenceSummary:  summarizeEvidence(r.EvidenceJSON), EvidenceBytes: len(r.EvidenceJSON),
 	}
 }
 
