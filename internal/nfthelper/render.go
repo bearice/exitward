@@ -760,6 +760,14 @@ func Render(rc RenderConfig, b *protocol.AgentPolicyBundle, now time.Time) (*Rul
 		uid := strconv.Itoa(rc.Proxy.ProxyUID)
 		w.line(1, "chain output {")
 		w.line(2, "type filter hook output priority filter - 5; policy accept;")
+		// Replies on connections someone else opened to the agent (its
+		// own listeners, e.g. dnstap, and TPROXY-intercepted LAN client
+		// flows whose reply source is the spoofed original destination)
+		// carry the proxy uid and a LAN destination. They must pass before
+		// the SSRF deny below, which only aims at flows the agent itself
+		// originates. Conntrack (priority -200) has already classified the
+		// packet at this hook, so ct direction is reliable here.
+		w.line(2, "meta skuid "+uid+" ct direction reply accept")
 		for _, f := range fams {
 			w.line(2, "meta skuid "+uid+" meta l4proto { tcp, udp } th dport 53 "+f.kw+" daddr @gateway_"+f.sfx+" accept")
 			for _, ep := range rc.Proxy.AllowedControlEndpoints {
