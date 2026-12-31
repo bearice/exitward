@@ -80,6 +80,11 @@ type ProxyConfig struct {
 	// legacy behaviour of sharing tproxy_port (which the TLS-SNI proxy
 	// denies as not_tls).
 	HTTPTProxyPort int `yaml:"http_tproxy_port"`
+	// AllowedControlEndpoints permits the proxy UID in chain output to reach
+	// exact LAN-hosted control-plane TCP endpoints (e.g. "192.0.2.10:8440")
+	// when the transparent proxy shares a UID with exitward-agent. Every
+	// other local_cidrs destination remains rejected by chain output.
+	AllowedControlEndpoints []string `yaml:"allowed_control_endpoints"`
 }
 
 func (c *Config) UnmarshalYAML(node *yaml.Node) error {
@@ -294,11 +299,12 @@ type RenderConfig struct {
 }
 
 type RenderProxy struct {
-	Enabled        bool
-	TProxyPort     int
-	ProxyUID       int
-	EnableHTTP80   bool
-	HTTPTProxyPort int
+	Enabled                 bool
+	TProxyPort              int
+	ProxyUID                int
+	EnableHTTP80            bool
+	HTTPTProxyPort          int
+	AllowedControlEndpoints []netip.AddrPort
 }
 
 // RenderConfig parses and validates every network literal in the config.
@@ -343,10 +349,46 @@ func (c Config) RenderConfig() (RenderConfig, error) {
 		if c.Proxy.HTTPTProxyPort != 0 && !c.Proxy.EnableHTTP80 {
 			return rc, errors.New("proxy.http_tproxy_port requires proxy.enable_http80")
 		}
+		ctrlEps, err := parseAddrPortList("proxy.allowed_control_endpoints", c.Proxy.AllowedControlEndpoints)
+		if err != nil {
+			return rc, err
+		}
 		rc.Proxy = RenderProxy{Enabled: true, TProxyPort: c.Proxy.TProxyPort, ProxyUID: *c.Proxy.ProxyUID, EnableHTTP80: c.Proxy.EnableHTTP80,
-			HTTPTProxyPort: c.Proxy.HTTPTProxyPort}
+			HTTPTProxyPort: c.Proxy.HTTPTProxyPort, AllowedControlEndpoints: ctrlEps}
+	} else if len(c.Proxy.AllowedControlEndpoints) > 0 {
+		if _, err := parseAddrPortList("proxy.allowed_control_endpoints", c.Proxy.AllowedControlEndpoints); err != nil {
+			return rc, err
+		}
 	}
 	return rc, nil
+}
+
+func parseAddrPortList(field string, in []string) ([]netip.AddrPort, error) {
+	out := make([]netip.AddrPort, 0, len(in))
+	seen := map[netip.AddrPort]bool{}
+	for _, s := range in {
+		ap, err := netip.ParseAddrPort(strings.TrimSpace(s))
+		if err != nil {
+			return nil, fmt.Errorf("%s: invalid endpoint %q (want ip:port or [ipv6]:port)", field, s)
+		}
+		if ap.Port() == 0 {
+			return nil, fmt.Errorf("%s: endpoint %q port must be in 1..65535", field, s)
+		}
+		if ap.Addr().Zone() != "" || ap.Addr().Is4In6() {
+			return nil, fmt.Errorf("%s: endpoint %q must not carry a zone or be IPv4-mapped", field, s)
+		}
+		if !seen[ap] {
+			seen[ap] = true
+			out = append(out, ap)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Addr() != out[j].Addr() {
+			return out[i].Addr().Less(out[j].Addr())
+		}
+		return out[i].Port() < out[j].Port()
+	})
+	return out, nil
 }
 
 func parseAddrStrict(s string) (netip.Addr, error) {

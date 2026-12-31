@@ -62,6 +62,11 @@ proxy:
   # (proxy.http_listen_v4 / http_listen_v6 port). 0 keeps TCP/80 on
   # tproxy_port, where the TLS-SNI proxy denies it as not_tls.
   http_tproxy_port: 0
+  # Exact LAN-hosted control-plane TCP endpoints the proxy UID may still
+  # reach (e.g. when exitward-agent hosts both telemetry and the TPROXY
+  # listener). Every other local_cidrs destination stays rejected in output.
+  # allowed_control_endpoints:
+  #   - "192.0.2.10:8440"
 
 # Render, verify and record bundles without touching the kernel.
 dry_run: false

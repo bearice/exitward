@@ -697,6 +697,11 @@ func Render(rc RenderConfig, b *protocol.AgentPolicyBundle, now time.Time) (*Rul
 		w.line(2, "type filter hook output priority filter - 5; policy accept;")
 		for _, f := range fams {
 			w.line(2, "meta skuid "+uid+" meta l4proto { tcp, udp } th dport 53 "+f.kw+" daddr @gateway_"+f.sfx+" accept")
+			for _, ep := range rc.Proxy.AllowedControlEndpoints {
+				if ep.Addr().Is4() == f.is4 {
+					w.line(2, fmt.Sprintf("meta skuid %s %s daddr %s tcp dport %d accept", uid, f.kw, ep.Addr().String(), ep.Port()))
+				}
+			}
 			w.line(2, "meta skuid "+uid+" "+f.kw+" daddr @proxy_deny_"+f.sfx+" reject with icmpx type admin-prohibited")
 		}
 		w.line(1, "}")
