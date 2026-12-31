@@ -61,3 +61,60 @@ func TestSummarize(t *testing.T) {
 		t.Fatalf("fresh: %+v", s)
 	}
 }
+
+func TestSummarizeLostAndStaleAdapters(t *testing.T) {
+	now := time.Now().UTC()
+	h := `{"adapters":[{"name":"suricata_eve","status":"ok"},{"name":"dnstap","status":"degraded","reason":"no producer"}]}`
+
+	// Fresh: adapters read as reported, last_seen_at is the receive time.
+	fresh := Summarize(store.AgentRecord{LastHeartbeatAt: now.Add(-10 * time.Second), HealthJSON: h}, now)
+	if fresh.Lost || fresh.LastSeenAt == nil || fresh.Adapters[0].Status != "ok" || fresh.Adapters[0].ReportedStatus != "" {
+		t.Fatalf("fresh: %+v", fresh)
+	}
+
+	// Stale heartbeat: last reported statuses are no longer current.
+	stale := Summarize(store.AgentRecord{LastHeartbeatAt: now.Add(-3 * time.Minute), HealthJSON: h}, now)
+	if stale.Lost || stale.Status != "degraded" {
+		t.Fatalf("stale: %+v", stale)
+	}
+	if a := stale.Adapters[0]; a.Status != "unknown" || a.ReportedStatus != "ok" || !strings.Contains(a.Reason, "last reported ok") {
+		t.Fatalf("stale adapter reads as current: %+v", a)
+	}
+	if a := stale.Adapters[1]; a.Status != "unknown" || a.ReportedStatus != "degraded" || !strings.Contains(a.Reason, "no producer") {
+		t.Fatalf("stale degraded adapter: %+v", a)
+	}
+	if !strings.Contains(strings.Join(stale.Reasons, "|"), "dnstap degraded (last reported 3m0s ago): no producer") {
+		t.Fatalf("stale reasons: %q", stale.Reasons)
+	}
+
+	// Lost (declared by the monitor, no heartbeat since).
+	before := now.Add(-20 * time.Minute)
+	declared := now.Add(-15 * time.Minute)
+	lostRec := store.AgentRecord{LastHeartbeatAt: before, HealthJSON: h, LostAt: &declared, LostLastHeartbeatAt: &before}
+	lost := Summarize(lostRec, now)
+	if !lost.Lost || lost.Status != "error" || lost.LostSince == nil || !lost.LostSince.Equal(before) ||
+		lost.LostDeclaredAt == nil || !strings.HasPrefix(lost.Reasons[0], "gateway lost: no heartbeat received since") {
+		t.Fatalf("lost: %+v", lost)
+	}
+	for _, a := range lost.Adapters {
+		if a.Status != "unknown" {
+			t.Fatalf("lost adapter: %+v", a)
+		}
+	}
+	if !IsLost(lostRec) {
+		t.Fatal("IsLost")
+	}
+	// A heartbeat after the outage start means not lost, even before the
+	// monitor clears lost_at.
+	lostRec.LastHeartbeatAt = now
+	if IsLost(lostRec) || Summarize(lostRec, now).Lost {
+		t.Fatal("recovered gateway still lost")
+	}
+	// JSON is additive.
+	b, _ := json.Marshal(lost)
+	for _, k := range []string{`"lost":true`, `"last_seen_at"`, `"lost_since"`, `"lost_declared_at"`, `"reported_status":"ok"`} {
+		if !strings.Contains(string(b), k) {
+			t.Fatalf("json lacks %s: %s", k, b)
+		}
+	}
+}

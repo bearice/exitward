@@ -430,7 +430,8 @@ func (s *Store) ListAgents(ctx context.Context, networkIDs []string) ([]store.Ag
 	}
 	ph, args := inClause(networkIDs)
 	rows, err := s.readExec(ctx).QueryContext(ctx, `
-		SELECT id, network_id, name, role, desired_revision, installed_revision, acked_revision, last_heartbeat_at, health_json
+		SELECT id, network_id, name, role, desired_revision, installed_revision, acked_revision, last_heartbeat_at, health_json,
+			lost_at, lost_last_heartbeat_at
 		FROM agents WHERE network_id IN (`+ph+`) ORDER BY id ASC`, args...)
 	if err != nil {
 		return nil, err
@@ -440,13 +441,57 @@ func (s *Store) ListAgents(ctx context.Context, networkIDs []string) ([]store.Ag
 	for rows.Next() {
 		var r store.AgentRecord
 		var ts string
-		if err := rows.Scan(&r.ID, &r.NetworkID, &r.Name, &r.Role, &r.DesiredRevision, &r.InstalledRevision, &r.AckedRevision, &ts, &r.HealthJSON); err != nil {
+		var lostAt, lostHB sql.NullString
+		if err := rows.Scan(&r.ID, &r.NetworkID, &r.Name, &r.Role, &r.DesiredRevision, &r.InstalledRevision, &r.AckedRevision, &ts, &r.HealthJSON, &lostAt, &lostHB); err != nil {
 			return nil, err
 		}
 		r.LastHeartbeatAt = store.ParseTime(ts)
+		if lostAt.Valid && lostAt.String != "" {
+			t := store.ParseTime(lostAt.String)
+			r.LostAt = &t
+		}
+		if lostHB.Valid && lostHB.String != "" {
+			t := store.ParseTime(lostHB.String)
+			r.LostLastHeartbeatAt = &t
+		}
 		out = append(out, r)
 	}
 	return out, rows.Err()
+}
+
+func (s *Store) MarkAgentLost(ctx context.Context, agentID string, silentBefore, lostAt time.Time) (bool, error) {
+	var changed bool
+	err := s.withWriteTx(ctx, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx, `
+			UPDATE agents SET lost_at = ?, lost_last_heartbeat_at = last_heartbeat_at
+			WHERE id = ? AND lost_at IS NULL AND last_heartbeat_at < ?`,
+			store.FormatTime(lostAt), agentID, store.FormatTime(silentBefore))
+		if err != nil {
+			return err
+		}
+		n, _ := res.RowsAffected()
+		changed = n > 0
+		return nil
+	})
+	return changed, err
+}
+
+func (s *Store) ClearAgentLost(ctx context.Context, agentID string, force bool) (bool, error) {
+	var changed bool
+	err := s.withWriteTx(ctx, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx, `
+			UPDATE agents SET lost_at = NULL, lost_last_heartbeat_at = NULL
+			WHERE id = ? AND lost_at IS NOT NULL
+			  AND (? OR lost_last_heartbeat_at IS NULL OR last_heartbeat_at > lost_last_heartbeat_at)`,
+			agentID, force)
+		if err != nil {
+			return err
+		}
+		n, _ := res.RowsAffected()
+		changed = n > 0
+		return nil
+	})
+	return changed, err
 }
 
 func (s *Store) UpsertHost(ctx context.Context, h store.HostRecord) error {

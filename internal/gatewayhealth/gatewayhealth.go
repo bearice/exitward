@@ -14,7 +14,11 @@ import (
 )
 
 // Heartbeat age thresholds, matching the console's online/stale/offline
-// badges.
+// badges. Heartbeat age is always measured from the server receive time
+// (agents.last_heartbeat_at), never from the agent's reported_at. From
+// StaleAfter on, reported adapter statuses are shown as "unknown" (with the
+// last reported status kept in reported_status) because they no longer
+// describe the present.
 const (
 	StaleAfter   = 2 * time.Minute
 	OfflineAfter = 10 * time.Minute
@@ -24,13 +28,17 @@ const (
 
 // Adapter is one adapter's status with its reason.
 type Adapter struct {
-	Name        string     `json:"name"`
-	Status      string     `json:"status"`
-	Reason      string     `json:"reason,omitempty"`
-	LastError   string     `json:"last_error,omitempty"`
-	LastEventAt *time.Time `json:"last_event_at,omitempty"`
-	Clients     *int       `json:"clients,omitempty"`
-	EventsRead  int64      `json:"events_read"`
+	Name   string `json:"name"`
+	Status string `json:"status"`
+	// ReportedStatus is the status the agent last reported, set (and
+	// Status is "unknown") when that report is too old to be current:
+	// the heartbeat is stale or the gateway is lost.
+	ReportedStatus string     `json:"reported_status,omitempty"`
+	Reason         string     `json:"reason,omitempty"`
+	LastError      string     `json:"last_error,omitempty"`
+	LastEventAt    *time.Time `json:"last_event_at,omitempty"`
+	Clients        *int       `json:"clients,omitempty"`
+	EventsRead     int64      `json:"events_read"`
 }
 
 // Summary is the derived gateway health.
@@ -39,10 +47,19 @@ type Summary struct {
 	// "ok" | "degraded" | "error".
 	Status string `json:"status"`
 	// Reasons lists why Status is not ok, one entry per problem.
-	Reasons         []string                `json:"reasons,omitempty"`
-	HeartbeatAgeSec int64                   `json:"heartbeat_age_sec"`
-	Capture         *protocol.CaptureHealth `json:"capture,omitempty"`
-	Adapters        []Adapter               `json:"adapters,omitempty"`
+	Reasons         []string `json:"reasons,omitempty"`
+	HeartbeatAgeSec int64    `json:"heartbeat_age_sec"`
+	// LastSeenAt is the server receive time of the latest heartbeat.
+	LastSeenAt *time.Time `json:"last_seen_at,omitempty"`
+	// Lost is true while the liveness monitor has declared the gateway lost
+	// and no heartbeat has been received since. LostSince is the last
+	// heartbeat received before the outage, LostDeclaredAt when the alert
+	// was raised.
+	Lost           bool                    `json:"lost"`
+	LostSince      *time.Time              `json:"lost_since,omitempty"`
+	LostDeclaredAt *time.Time              `json:"lost_declared_at,omitempty"`
+	Capture        *protocol.CaptureHealth `json:"capture,omitempty"`
+	Adapters       []Adapter               `json:"adapters,omitempty"`
 }
 
 // Gateway is a stored gateway record plus its derived summary.
@@ -74,13 +91,22 @@ func Summarize(rec store.AgentRecord, now time.Time) Summary {
 			sum.Reasons = append(sum.Reasons, reason)
 		}
 	}
+	var age time.Duration
 	if !rec.LastHeartbeatAt.IsZero() {
-		age := now.Sub(rec.LastHeartbeatAt)
+		seen := rec.LastHeartbeatAt
+		sum.LastSeenAt = &seen
+		age = now.Sub(rec.LastHeartbeatAt)
 		if age < 0 {
 			age = 0
 		}
 		sum.HeartbeatAgeSec = int64(age / time.Second)
+		sum.Lost = IsLost(rec)
 		switch {
+		case sum.Lost:
+			sum.LostSince = rec.LostLastHeartbeatAt
+			sum.LostDeclaredAt = rec.LostAt
+			worsen("error", fmt.Sprintf("gateway lost: no heartbeat received since %s (%s); adapter statuses are last reported, not current",
+				rec.LastHeartbeatAt.UTC().Format(time.RFC3339), age.Round(time.Second)))
 		case age >= OfflineAfter:
 			worsen("error", fmt.Sprintf("no heartbeat for %s", age.Round(time.Second)))
 		case age >= StaleAfter:
@@ -102,26 +128,51 @@ func Summarize(rec store.AgentRecord, now time.Time) Summary {
 			worsen("degraded", fmt.Sprintf("agent clock is %s ahead of the server", (-d).Round(time.Second)))
 		}
 	}
+	stale := sum.Lost || (!rec.LastHeartbeatAt.IsZero() && age >= StaleAfter)
 	for _, a := range h.AdapterStatuses {
 		ad := Adapter{Name: a.Name, Status: a.Status, Reason: a.Reason, LastError: a.LastError,
 			LastEventAt: a.LastEventAt, Clients: a.Clients, EventsRead: a.EventsRead}
 		if ad.Status == "" {
 			ad.Status = "ok"
 		}
+		reported := ad.Status
+		suffix := ""
+		if stale {
+			// A status from an agent that stopped reporting is history, not
+			// the present: never let it read as currently ok.
+			ad.ReportedStatus = reported
+			ad.Status = "unknown"
+			suffix = fmt.Sprintf(" (last reported %s ago)", age.Round(time.Second))
+			if ad.Reason == "" {
+				ad.Reason = fmt.Sprintf("no heartbeat for %s; last reported %s", age.Round(time.Second), reported)
+			} else {
+				ad.Reason = fmt.Sprintf("no heartbeat for %s; last reported %s: %s", age.Round(time.Second), reported, ad.Reason)
+			}
+		}
 		sum.Adapters = append(sum.Adapters, ad)
-		if rank(ad.Status) == 0 {
+		if rank(reported) == 0 {
 			continue
 		}
-		why := ad.Reason
+		why := a.Reason
 		if why == "" {
 			why = ad.LastError
 		}
 		if why == "" {
 			why = "no reason reported"
 		}
-		worsen(ad.Status, ad.Name+" "+ad.Status+": "+why)
+		worsen(reported, ad.Name+" "+reported+suffix+": "+why)
 	}
 	return sum
+}
+
+// IsLost reports whether rec is currently lost: the liveness monitor
+// declared it lost and no heartbeat has been received since the one that
+// preceded the outage.
+func IsLost(rec store.AgentRecord) bool {
+	if rec.LostAt == nil {
+		return false
+	}
+	return rec.LostLastHeartbeatAt == nil || !rec.LastHeartbeatAt.After(*rec.LostLastHeartbeatAt)
 }
 
 // List wraps records with their summaries.

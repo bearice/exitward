@@ -1,7 +1,7 @@
 // Read-only record detail drawers (flows, baselines, policies,
 // suppressions, exemptions, gateways, audit entries).
 import { RecordDrawer, BackButton, type BackAction } from '../../components/Drawer';
-import { captureText, gatewayHealth, HealthReasons } from '../../components/gatewayHealth';
+import { adapterStatusText, captureText, gatewayAdapters, gatewayHealth, HealthReasons, lastSeen, LostNotice } from '../../components/gatewayHealth';
 import { HostCell, ScopeDetail, useScopeText } from '../../components/HostCells';
 import { gwStatus, LifecycleState, RuleState } from '../../components/states';
 import { ActionBadge, Badge, DCopy, DMono, DTime, JsonView, KV, Section, Tag, Tags, dText } from '../../components/ui';
@@ -181,7 +181,7 @@ export function GatewayDetail({ a }: { a: Gateway }) {
   const st = gwStatus(a);
   const hl = tryParse<GatewayHealth>(a.health_json) || {};
   const synced = a.desired_revision === a.installed_revision && a.installed_revision === a.acked_revision;
-  const adapters = hl.adapters || [];
+  const adapters = gatewayAdapters(a, hl);
   const health = gatewayHealth(a, hl);
   const capture = captureText(hl.capture, hl.capture_drops);
   return (
@@ -193,7 +193,7 @@ export function GatewayDetail({ a }: { a: Gateway }) {
         <Section key="adapters" title={`Adapters (${adapters.length})`}>
           <div className="adapters">{adapters.map((ad, i) => (
             <div className="adapter-detail" key={ad.name + i}>
-              <KV rows={[['Name', dText(ad.name)], ['Status', dText(ad.status)], ['Events read', fmtNum(ad.events_read || 0)],
+              <KV rows={[['Name', dText(ad.name)], ['Status', dText(adapterStatusText(ad))], ['Events read', fmtNum(ad.events_read || 0)],
                 !!ad.reason && ['Reason', <span className={ad.status && ad.status !== 'ok' ? 'err' : ''}>{String(ad.reason)}</span>],
                 !!ad.last_event_at && ['Last event', <DTime ts={ad.last_event_at} />],
                 ad.clients != null && ['Connected clients', fmtNum(ad.clients)],
@@ -209,7 +209,8 @@ export function GatewayDetail({ a }: { a: Gateway }) {
         ['Role', dText(a.role)],
         ['Status', <Badge text={st.label} cls={st.cls} />],
         ['Health', <HealthReasons status={health.status} reasons={health.reasons} />],
-        ['Last heartbeat', <DTime ts={a.last_heartbeat_at} />],
+        ['Last heartbeat', <DTime ts={lastSeen(a)} />],
+        !!a.health_summary?.lost && ['Lost', <LostNotice a={a} />],
         ['Revisions', <span><DMono v={`desired ${a.desired_revision} / installed ${a.installed_revision} / acked ${a.acked_revision}`} /> <Badge text={synced ? 'in sync' : 'drift'} cls={synced ? 'b-ok' : 'b-med'} /></span>],
         ['Agent version', dText(hl.agent_version)],
         ['Policy status', dText(hl.policy_status || 'disabled')],

@@ -1,7 +1,7 @@
 // Gateway agents: status card grid with click-to-view detail drawer.
 import { api } from '../api/client';
 import { fromInteractive } from '../components/DataTable';
-import { AdapterLine, captureText, gatewayHealth, HealthReasons } from '../components/gatewayHealth';
+import { AdapterLine, captureText, gatewayAdapters, gatewayHealth, HealthReasons, lastSeen, LostNotice } from '../components/gatewayHealth';
 import { gwStatus } from '../components/states';
 import { Badge, Card, EmptyState, ErrorBox, JsonView, KV, Skeleton, StatusDot } from '../components/ui';
 import { useConsole } from '../hooks/useConsole';
@@ -30,6 +30,7 @@ export function GatewaysPage() {
         const hl = tryParse<GatewayHealth>(a.health_json) || {};
         const synced = a.desired_revision === a.installed_revision && a.installed_revision === a.acked_revision;
         const health = gatewayHealth(a, hl);
+        const adapters = gatewayAdapters(a, hl);
         const capture = captureText(hl.capture, hl.capture_drops);
         const captureBad = hl.capture ? !!hl.capture.known && (hl.capture.window_drops || 0) >= (hl.capture.drop_min_packets || 1) && (hl.capture.window_drop_ratio || 0) >= (hl.capture.drop_threshold || 0.01) : !!hl.capture_drops;
         return (
@@ -46,7 +47,7 @@ export function GatewaysPage() {
                 ['Network', <Badge text={a.network_id} cls="b-info" />],
                 ['Role', a.role || '—'],
                 ['Version', hl.agent_version || '—'],
-                ['Last heartbeat', <span title={fmtAbs(a.last_heartbeat_at)}>{fmtRel(a.last_heartbeat_at)}</span>],
+                ['Last heartbeat', <span className="chips"><span title={fmtAbs(lastSeen(a))}>{fmtRel(lastSeen(a))}</span><LostNotice a={a} /></span>],
                 ['Policy sync', hl.policy_status ? (
                   <span className="chips">
                     <Badge text={hl.policy_status} cls={hl.policy_status === 'ok' ? 'b-ok' : hl.policy_status === 'degraded' ? 'b-med' : 'b-crit'} />
@@ -69,10 +70,10 @@ export function GatewaysPage() {
                 <div className="metric" title={capture.title}><div className="k">Capture drops</div><div className={'v ' + (captureBad ? 'bad' : '')}>{capture.text}</div></div>
                 {metric('Collector lag', lagText(hl.collector_lag_ms), (hl.collector_lag_ms || 0) > 10000 ? 'warn' : '')}
               </div>
-              {(hl.adapters || []).length ? (
+              {adapters.length ? (
                 <div>
                   <div className="muted small" style={{ marginBottom: '6px', textTransform: 'uppercase', letterSpacing: '.05em' }}>Adapters</div>
-                  <div className="adapters">{(hl.adapters || []).map((ad, i) => <AdapterLine ad={ad} key={ad.name + i} />)}</div>
+                  <div className="adapters">{adapters.map((ad, i) => <AdapterLine ad={ad} key={ad.name + i} />)}</div>
                 </div>
               ) : null}
               <details><summary className="muted small" style={{ cursor: 'pointer' }}>Raw health report</summary><JsonView value={a.health_json || '{}'} /></details>

@@ -212,7 +212,8 @@ func (s *Store) ListAgents(ctx context.Context, networkIDs []string) ([]store.Ag
 		return []store.AgentRecord{}, nil
 	}
 	rows, err := s.db(ctx).Query(ctx, `
-		SELECT id, network_id, name, role, desired_revision, installed_revision, acked_revision, last_heartbeat_at, health_json::text
+		SELECT id, network_id, name, role, desired_revision, installed_revision, acked_revision, last_heartbeat_at, health_json::text,
+			lost_at, lost_last_heartbeat_at
 		FROM agents WHERE network_id = ANY($1) ORDER BY id ASC`, networkIDs)
 	if err != nil {
 		return nil, err
@@ -221,12 +222,43 @@ func (s *Store) ListAgents(ctx context.Context, networkIDs []string) ([]store.Ag
 	out := make([]store.AgentRecord, 0)
 	for rows.Next() {
 		var r store.AgentRecord
-		if err := rows.Scan(&r.ID, &r.NetworkID, &r.Name, &r.Role, &r.DesiredRevision, &r.InstalledRevision, &r.AckedRevision, &r.LastHeartbeatAt, &r.HealthJSON); err != nil {
+		if err := rows.Scan(&r.ID, &r.NetworkID, &r.Name, &r.Role, &r.DesiredRevision, &r.InstalledRevision, &r.AckedRevision, &r.LastHeartbeatAt, &r.HealthJSON, &r.LostAt, &r.LostLastHeartbeatAt); err != nil {
 			return nil, err
+		}
+		if r.LostAt != nil {
+			t := r.LostAt.UTC()
+			r.LostAt = &t
+		}
+		if r.LostLastHeartbeatAt != nil {
+			t := r.LostLastHeartbeatAt.UTC()
+			r.LostLastHeartbeatAt = &t
 		}
 		out = append(out, r)
 	}
 	return out, rows.Err()
+}
+
+func (s *Store) MarkAgentLost(ctx context.Context, agentID string, silentBefore, lostAt time.Time) (bool, error) {
+	tag, err := s.db(ctx).Exec(ctx, `
+		UPDATE agents SET lost_at = $1, lost_last_heartbeat_at = last_heartbeat_at
+		WHERE id = $2 AND lost_at IS NULL AND last_heartbeat_at < $3`,
+		lostAt.UTC(), agentID, silentBefore.UTC())
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() > 0, nil
+}
+
+func (s *Store) ClearAgentLost(ctx context.Context, agentID string, force bool) (bool, error) {
+	tag, err := s.db(ctx).Exec(ctx, `
+		UPDATE agents SET lost_at = NULL, lost_last_heartbeat_at = NULL
+		WHERE id = $1 AND lost_at IS NOT NULL
+		  AND ($2 OR lost_last_heartbeat_at IS NULL OR last_heartbeat_at > lost_last_heartbeat_at)`,
+		agentID, force)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() > 0, nil
 }
 
 func (s *Store) UpsertHost(ctx context.Context, h store.HostRecord) error {

@@ -20,6 +20,16 @@ type Store interface {
 
 	UpsertAgentHeartbeat(ctx context.Context, a AgentRecord) error
 	ListAgents(ctx context.Context, networkIDs []string) ([]AgentRecord, error)
+	// MarkAgentLost sets lost_at = lostAt (and lost_last_heartbeat_at to the
+	// current last_heartbeat_at) only when the agent is not already lost and
+	// its last heartbeat was received before silentBefore. It reports
+	// whether this call made the transition (a compare-and-set, so one
+	// outage is marked once even across restarts or several servers).
+	MarkAgentLost(ctx context.Context, agentID string, silentBefore, lostAt time.Time) (bool, error)
+	// ClearAgentLost clears the lost state when a heartbeat was received
+	// after the one recorded as the outage start (or unconditionally when
+	// force is set). It reports whether this call cleared it.
+	ClearAgentLost(ctx context.Context, agentID string, force bool) (bool, error)
 
 	UpsertHost(ctx context.Context, h HostRecord) error
 	GetHost(ctx context.Context, networkID, hostID string) (*HostRecord, error)
