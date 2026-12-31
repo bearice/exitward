@@ -21,6 +21,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/bearice/exitward/internal/adapters/adapterhealth"
 	"github.com/bearice/exitward/internal/adapters/conntrack"
 	"github.com/bearice/exitward/internal/adapters/dnstap"
 	"github.com/bearice/exitward/internal/adapters/leases"
@@ -62,6 +63,8 @@ func main() {
 		os.Exit(1)
 	}
 
+	malformedPolicy, lossPolicy := healthPolicies(cfg.Health)
+
 	var follower *suricata.Follower
 	if cfg.Suricata.Enabled {
 		follower, err = suricata.NewFollower(
@@ -78,6 +81,13 @@ func main() {
 			os.Exit(1)
 		}
 		follower.SetStartAtEnd(cfg.Suricata.StartAtEnd)
+		follower.SetCaptureWindow(time.Duration(cfg.Suricata.CaptureDropWindowSec) * time.Second)
+		suricataHealth = suricata.HealthOptions{
+			DropThreshold:  cfg.Suricata.CaptureDropThresholdPct / 100,
+			DropMinPackets: int64(cfg.Suricata.CaptureDropMinPackets),
+			SilenceAfter:   time.Duration(cfg.Suricata.SilenceAfterSec) * time.Second,
+			ParseErrors:    malformedPolicy,
+		}
 		if cfg.Suricata.EthernetMACBinding {
 			ethCIDRs := cfg.Suricata.EffectiveEthernetCIDRs(cfg.LocalCIDRs)
 			if err := follower.EnableEthernetBinding(suricata.EthernetBinding{
@@ -146,6 +156,9 @@ func main() {
 			SensorInstanceID: cfg.SensorInstanceID,
 			CapturePoint:     cfg.CapturePoint,
 			AllowRemoteTCP:   cfg.DNSTap.AllowRemoteTCP,
+			SilenceAfter:     time.Duration(cfg.DNSTap.SilenceAfterSec) * time.Second,
+			MalformedPolicy:  malformedPolicy,
+			LossPolicy:       lossPolicy,
 		})
 		if err != nil {
 			logger.Error("init dnstap receiver failed", "err", err)
@@ -171,6 +184,7 @@ func main() {
 		}
 		conntrackWatcher, err = conntrack.NewWatcher(conntrack.Config{
 			Observer:           observer,
+			LossPolicy:         lossPolicy,
 			LocalCIDRs:         cfg.LocalCIDRs,
 			EmitNew:            cfg.Conntrack.EmitNew,
 			ReceiveBufferBytes: cfg.Conntrack.ReceiveBufferBytes,
@@ -816,13 +830,28 @@ func isolateUnencodable(staged []protocol.TelemetryEvent, health *protocol.Agent
 	return kept, health
 }
 
+// healthPolicies converts the agent health config into error policies
+// (zero fields fall back to the adapterhealth defaults).
+func healthPolicies(h config.AgentHealthConfig) (malformed, loss adapterhealth.ErrorPolicy) {
+	w := time.Duration(h.ErrorWindowSec) * time.Second
+	malformed = adapterhealth.ErrorPolicy{Window: w, MinCount: int64(h.MalformedMinCount), Ratio: h.MalformedRatioPct / 100}.WithDefaults(adapterhealth.DefaultMalformedPolicy)
+	loss = adapterhealth.ErrorPolicy{Window: w, MinCount: int64(h.LossMinCount), Ratio: h.LossRatioPct / 100}.WithDefaults(adapterhealth.DefaultLossPolicy)
+	return malformed, loss
+}
+
+// nowFunc is the health clock (tests override it).
+var nowFunc = time.Now
+
+// suricataHealth carries the configured suricata_eve health thresholds.
+var suricataHealth suricata.HealthOptions
+
 func buildHealth(sp *spool.Spool, f *suricata.Follower, lastErr string, nw *neigh.Watcher, lw *leases.Watcher, dt *dnstap.Receiver, cw *conntrack.Watcher, ac *agent.AlertController) *protocol.AgentHealth {
 	h := &protocol.AgentHealth{
 		AgentVersion:   agentVersion,
 		SpoolBytes:     sp.TotalBytes(),
 		SpoolEvictions: sp.Evictions(),
 		Quarantined:    sp.Quarantined(),
-		ReportedAt:     time.Now().UTC(),
+		ReportedAt:     nowFunc().UTC(),
 	}
 	if ac.Enabled() {
 		// Cumulative L2 alert control totals. AgentHealth is outside the
@@ -833,20 +862,13 @@ func buildHealth(sp *spool.Spool, f *suricata.Follower, lastErr string, nw *neig
 		h.EvictedAlertKeys = st.EvictedKeys
 	}
 	if f != nil {
-		status := "ok"
-		if lastErr != "" {
-			status = "error"
-		} else if f.CaptureDrops() > 0 || f.ParseErrors() > 0 {
-			status = "degraded"
-		}
+		// Windowed rules (see suricata.Follower.Health): the cumulative
+		// kernel drop counter alone never degrades the adapter.
+		ad, capture := f.Health(h.ReportedAt, lastErr, suricataHealth)
 		h.ParseErrors = f.ParseErrors()
 		h.CaptureDrops = f.CaptureDrops()
-		h.AdapterStatuses = append(h.AdapterStatuses, protocol.Adapter{
-			Name:       "suricata_eve",
-			Status:     status,
-			LastError:  lastErr,
-			EventsRead: f.EventsRead(),
-		})
+		h.Capture = &capture
+		h.AdapterStatuses = append(h.AdapterStatuses, ad)
 	}
 	if nw != nil {
 		nErr := nw.LastError()

@@ -13,6 +13,7 @@ import (
 	"github.com/bearice/exitward/internal/authz"
 	"github.com/bearice/exitward/internal/config"
 	"github.com/bearice/exitward/internal/correlator"
+	"github.com/bearice/exitward/internal/gatewayhealth"
 	"github.com/bearice/exitward/internal/policy"
 	"github.com/bearice/exitward/internal/protocol"
 	"github.com/bearice/exitward/internal/store"
@@ -162,7 +163,7 @@ func (s *Server) handleListGateways(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"agents": agents})
+	writeJSON(w, http.StatusOK, map[string]any{"agents": gatewayhealth.List(agents, time.Now().UTC())})
 }
 
 func (s *Server) handleListHosts(w http.ResponseWriter, r *http.Request) {

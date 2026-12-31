@@ -6,7 +6,9 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"github.com/bearice/exitward/internal/adapters/adapterhealth"
 	"net/netip"
+	"strings"
 	"sync"
 	"syscall"
 	"testing"
@@ -484,9 +486,60 @@ func TestBoundedQueueDropsNewest(t *testing.T) {
 	if got := w.Drain(0); len(got) != 2 || got[0].Flow.SrcPort != 1002 || got[1].Flow.SrcPort != 1003 {
 		t.Fatalf("remaining: %+v", got)
 	}
+	// Two drops are below the loss minimum (3): visible, not degraded.
 	st := w.Status()
-	if st.Name != AdapterName || st.Status != "degraded" || st.Drops != 2 {
+	if st.Name != AdapterName || st.Status != "ok" || st.Drops != 2 || st.Counters["queue_drops"] != 2 {
 		t.Fatalf("status: %+v", st)
+	}
+}
+
+func TestStatusLossRate(t *testing.T) {
+	w, err := NewWatcher(Config{LocalCIDRs: []string{"192.0.2.0/24"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	set := func(events, kernel, queue int64) {
+		w.mu.Lock()
+		w.eventsRead, w.kernelDrops, w.queueDrops = events, kernel, queue
+		w.mu.Unlock()
+	}
+	// ENOBUFS overruns are judged by count alone: 3 overruns degrade even
+	// among a million events (each may have lost many events).
+	set(1_000_000, 2, 0)
+	if st := w.StatusAt(now); st.Status != "ok" {
+		t.Fatalf("2 overruns: %+v", st)
+	}
+	set(1_000_000, 3, 0)
+	st := w.StatusAt(now)
+	if st.Status != "degraded" || !strings.Contains(st.Reason, "kernel ENOBUFS overruns: 3 in the last 10m0s") {
+		t.Fatalf("3 overruns: %+v", st)
+	}
+	// Overruns stop; the window slides past them.
+	set(2_000_000, 3, 0)
+	if st := w.StatusAt(now.Add(11 * time.Minute)); st.Status != "ok" || st.Drops != 3 {
+		t.Fatalf("overruns must age out: %+v", st)
+	}
+	// Queue drops use count plus ratio: 5 among 100000 events stay ok,
+	// 5 among 50 degrade.
+	set(2_100_000, 3, 5)
+	if st := w.StatusAt(now.Add(12 * time.Minute)); st.Status != "ok" {
+		t.Fatalf("low queue drop rate: %+v", st)
+	}
+	q, _ := NewWatcher(Config{})
+	q.mu.Lock()
+	q.eventsRead, q.queueDrops = 50, 5
+	q.mu.Unlock()
+	if st := q.StatusAt(now); st.Status != "degraded" || !strings.Contains(st.Reason, "queue drops: 5 of 55") {
+		t.Fatalf("material queue drops: %+v", st)
+	}
+	// A custom policy applies.
+	w2, _ := NewWatcher(Config{LossPolicy: adapterhealth.ErrorPolicy{MinCount: 1, Ratio: 0.0001}})
+	w2.mu.Lock()
+	w2.eventsRead, w2.queueDrops = 10, 1
+	w2.mu.Unlock()
+	if st := w2.StatusAt(now); st.Status != "degraded" {
+		t.Fatalf("custom policy: %+v", st)
 	}
 }
 
@@ -572,7 +625,7 @@ func TestRunLoopENOBUFSRecoveryAndShutdown(t *testing.T) {
 		t.Fatalf("all frames around ENOBUFS must be processed, got %d", len(evs))
 	}
 	st := w.Status()
-	if st.Status != "degraded" || st.Drops != 2 || st.EventsRead != 3 {
+	if st.Status != "ok" || st.Drops != 2 || st.EventsRead != 3 || st.Counters["kernel_drops"] != 2 {
 		t.Fatalf("status after ENOBUFS: %+v", st)
 	}
 	raw, _ := json.Marshal(st)

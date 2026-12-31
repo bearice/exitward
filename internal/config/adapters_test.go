@@ -92,3 +92,31 @@ func TestServerExampleLAPIDisabled(t *testing.T) {
 		t.Fatalf("example lapi: %+v", cfg.CrowdSecLAPI)
 	}
 }
+
+func TestAgentHealthThresholds(t *testing.T) {
+	cfg, err := LoadAgentConfig("../../configs/agent.example.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Suricata.CaptureDropThresholdPct != 1.0 || cfg.Suricata.CaptureDropWindowSec != 300 || cfg.Suricata.CaptureDropMinPackets != 100 || cfg.Suricata.SilenceAfterSec != 600 || cfg.DNSTap.SilenceAfterSec != 600 {
+		t.Fatalf("example health thresholds: suricata=%+v dnstap=%+v", cfg.Suricata, cfg.DNSTap)
+	}
+	if h := cfg.Health; h.ErrorWindowSec != 600 || h.MalformedMinCount != 20 || h.MalformedRatioPct != 5 || h.LossMinCount != 3 || h.LossRatioPct != 0.5 {
+		t.Fatalf("example health block: %+v", h)
+	}
+	for _, bad := range []func(c *AgentConfig){
+		func(c *AgentConfig) { c.Suricata.CaptureDropThresholdPct = -1 },
+		func(c *AgentConfig) { c.Suricata.CaptureDropThresholdPct = 101 },
+		func(c *AgentConfig) { c.Suricata.CaptureDropWindowSec = -5 },
+		func(c *AgentConfig) { c.Health.MalformedMinCount = -1 },
+		func(c *AgentConfig) { c.Suricata.CaptureDropMinPackets = -1 },
+		func(c *AgentConfig) { c.Health.LossRatioPct = 150 },
+		func(c *AgentConfig) { c.Health.ErrorWindowSec = -1 },
+	} {
+		c := *cfg
+		bad(&c)
+		if err := c.Validate(); err == nil {
+			t.Fatalf("invalid suricata health config accepted: %+v", c.Suricata)
+		}
+	}
+}

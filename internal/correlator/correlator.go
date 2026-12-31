@@ -123,6 +123,11 @@ type Engine struct {
 	coalescedOrder []flowIdentity
 	pendingRaw     []*pendingRawFlow
 	pendingDropped int64 // buffered flows dropped after repeated reconcile failures
+
+	// healthState tracks per-agent adapter health for unhealthy-transition
+	// alerts (see agent_health.go).
+	healthMu    sync.Mutex
+	healthState map[string]map[string]adapterAlertState
 }
 
 func New(st store.Store, cfg *config.ServerConfig) *Engine {
@@ -303,6 +308,7 @@ func (e *Engine) ProcessBatch(ctx context.Context, agent *authz.AgentPrincipal, 
 	var claimed bool
 	pend := &pendingEnrichments{}
 	staged := &stagedRaw{}
+	var healthPending *pendingHealthState
 	err := e.store.WithBatchTx(ctx, func(txCtx context.Context) error {
 		// DNS-grace buffering is staged per attempt and published on commit.
 		staged.items = nil
@@ -325,15 +331,39 @@ func (e *Engine) ProcessBatch(ctx context.Context, agent *authz.AgentPrincipal, 
 			return err
 		}
 		claimed = !dup
+		healthPending = nil
 		if batch.Health != nil {
 			hbJSON, _ := json.Marshal(batch.Health)
+			now := time.Now().UTC()
+			// Compare with the previous state before the heartbeat
+			// overwrites it (a restarted server seeds from the store).
+			if !dup {
+				hp, err := e.trackAgentHealth(txCtx, agent, batch.Health, now)
+				if err != nil {
+					return fmt.Errorf("track agent health: %w", err)
+				}
+				healthPending = hp
+			}
+			// Mirror the agent's reported revisions into the gateway
+			// record (the store keeps the maximum seen). Agents running
+			// policy sync also get the network's latest signed revision
+			// as desired, so desired/installed/acked shows convergence.
+			var desired int64
+			if batch.Health.PolicyStatus != "" {
+				if latest, err := e.store.GetLatestRevision(txCtx, agent.NetworkID); err == nil && latest != nil {
+					desired = latest.Revision
+				}
+			}
 			if err := e.store.UpsertAgentHeartbeat(txCtx, store.AgentRecord{
-				ID:              agent.AgentID,
-				NetworkID:       agent.NetworkID,
-				Name:            agent.Name,
-				Role:            agent.Role,
-				LastHeartbeatAt: time.Now().UTC(),
-				HealthJSON:      string(hbJSON),
+				ID:                agent.AgentID,
+				NetworkID:         agent.NetworkID,
+				Name:              agent.Name,
+				Role:              agent.Role,
+				DesiredRevision:   desired,
+				InstalledRevision: batch.Health.InstalledRevision,
+				AckedRevision:     batch.Health.AckedRevision,
+				LastHeartbeatAt:   now,
+				HealthJSON:        string(hbJSON),
 			}); err != nil && !dup {
 				return fmt.Errorf("store heartbeat: %w", err)
 			}
@@ -378,6 +408,7 @@ func (e *Engine) ProcessBatch(ctx context.Context, agent *authz.AgentPrincipal, 
 		return nil, err
 	}
 
+	e.publishHealthState(healthPending)
 	if !resp.Duplicate {
 		e.publishPendingRaw(staged.items)
 		e.flushEnrichments(ctx, pend)

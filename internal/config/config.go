@@ -407,6 +407,23 @@ type AgentConfig struct {
 	Proxy            ProxyConfig        `yaml:"proxy"`
 	DNSTap           DNSTapConfig       `yaml:"dnstap"`
 	Export           AgentExportConfig  `yaml:"export"`
+	Health           AgentHealthConfig  `yaml:"health"`
+}
+
+// AgentHealthConfig tunes when cumulative error counters degrade an adapter.
+// Errors degrade only when, within ErrorWindowSec, there are at least the
+// minimum count AND they make up at least the ratio of the items seen, so
+// isolated errors stay visible as counters but leave the adapter ok.
+// Malformed input (EVE/dnstap parse errors, frame errors, invalid DNS
+// messages, rejected dnstap connections) uses the malformed thresholds; real
+// loss (dnstap queue overflow, conntrack ENOBUFS/queue drops) the stricter
+// loss thresholds. Zero values select the defaults.
+type AgentHealthConfig struct {
+	ErrorWindowSec    int     `yaml:"error_window_sec"`    // default 600
+	MalformedMinCount int     `yaml:"malformed_min_count"` // default 20
+	MalformedRatioPct float64 `yaml:"malformed_ratio_pct"` // default 5.0
+	LossMinCount      int     `yaml:"loss_min_count"`      // default 3
+	LossRatioPct      float64 `yaml:"loss_ratio_pct"`      // default 0.5
 }
 
 // DNSTapConfig enables the pure-Go dnstap (Frame Streams) DNS receiver.
@@ -421,6 +438,10 @@ type DNSTapConfig struct {
 	// non-loopback producers. dnstap has no producer authentication, so TCP
 	// is loopback-only by default; prefer a unix socket with socket_mode.
 	AllowRemoteTCP bool `yaml:"allow_remote_tcp"`
+	// SilenceAfterSec degrades the dnstap adapter when no frame arrived
+	// since start, or none for this many seconds (0 = 600, negative
+	// disables silence detection).
+	SilenceAfterSec int `yaml:"silence_after_sec"`
 }
 
 // ConntrackConfig enables the Linux netfilter conntrack (ctnetlink) flow
@@ -597,6 +618,19 @@ type SuricataConfig struct {
 	EthernetCIDRs []string `yaml:"ethernet_cidrs"`
 	// EthernetIgnoreMACs are unicast MACs never bound (gateway, proxy-ARP).
 	EthernetIgnoreMACs []string `yaml:"ethernet_ignore_macs"`
+	// CaptureDropThresholdPct degrades suricata_eve when kernel capture
+	// drops reach this percentage of kernel packets within the last
+	// CaptureDropWindowSec (0 = 1.0%).
+	CaptureDropThresholdPct float64 `yaml:"capture_drop_threshold_pct"`
+	// CaptureDropMinPackets is the minimum number of dropped packets in the
+	// window before the percentage applies (0 = 100), so a few drops at low
+	// volume, e.g. right after a Suricata restart, never degrade.
+	CaptureDropMinPackets int `yaml:"capture_drop_min_packets"`
+	// CaptureDropWindowSec is the drop-rate window (0 = 300).
+	CaptureDropWindowSec int `yaml:"capture_drop_window_sec"`
+	// SilenceAfterSec degrades suricata_eve when no EVE line was read since
+	// start, or none for this many seconds (0 = 600, negative disables).
+	SilenceAfterSec int `yaml:"silence_after_sec"`
 }
 
 // EffectiveEthernetCIDRs returns ethernet_cidrs, or localCIDRs when unset.
@@ -1027,6 +1061,22 @@ func (c *AgentConfig) Validate() error {
 	}
 	if err := c.Export.Validate(c.PolicySync.Enabled); err != nil {
 		return err
+	}
+	h := c.Health
+	if h.ErrorWindowSec < 0 || h.MalformedMinCount < 0 || h.LossMinCount < 0 {
+		return errors.New("health.error_window_sec, malformed_min_count and loss_min_count must not be negative")
+	}
+	if h.MalformedRatioPct < 0 || h.MalformedRatioPct > 100 || h.LossRatioPct < 0 || h.LossRatioPct > 100 {
+		return errors.New("health.malformed_ratio_pct and loss_ratio_pct must be between 0 and 100")
+	}
+	if t := c.Suricata.CaptureDropThresholdPct; t < 0 || t > 100 {
+		return fmt.Errorf("suricata.capture_drop_threshold_pct must be between 0 and 100 (got %v)", t)
+	}
+	if c.Suricata.CaptureDropMinPackets < 0 {
+		return errors.New("suricata.capture_drop_min_packets must not be negative")
+	}
+	if c.Suricata.CaptureDropWindowSec < 0 {
+		return errors.New("suricata.capture_drop_window_sec must not be negative")
 	}
 	if err := c.Suricata.validateEthernet(c.LocalCIDRs); err != nil {
 		return err

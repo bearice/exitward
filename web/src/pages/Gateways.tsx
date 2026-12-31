@@ -1,6 +1,7 @@
 // Gateway agents: status card grid with click-to-view detail drawer.
 import { api } from '../api/client';
 import { fromInteractive } from '../components/DataTable';
+import { AdapterLine, captureText, gatewayHealth, HealthReasons } from '../components/gatewayHealth';
 import { gwStatus } from '../components/states';
 import { Badge, Card, EmptyState, ErrorBox, JsonView, KV, Skeleton, StatusDot } from '../components/ui';
 import { useConsole } from '../hooks/useConsole';
@@ -28,6 +29,9 @@ export function GatewaysPage() {
         const st = gwStatus(a);
         const hl = tryParse<GatewayHealth>(a.health_json) || {};
         const synced = a.desired_revision === a.installed_revision && a.installed_revision === a.acked_revision;
+        const health = gatewayHealth(a, hl);
+        const capture = captureText(hl.capture, hl.capture_drops);
+        const captureBad = hl.capture ? !!hl.capture.known && (hl.capture.window_drops || 0) >= (hl.capture.drop_min_packets || 1) && (hl.capture.window_drop_ratio || 0) >= (hl.capture.drop_threshold || 0.01) : !!hl.capture_drops;
         return (
           <section className="card gw" key={a.id} data-gateway={a.id}>
             <div className="card-head clickable" title="Show gateway details" onClick={e => { if (!fromInteractive(e)) showGateway(a); }}>
@@ -38,6 +42,7 @@ export function GatewaysPage() {
             </div>
             <div className="card-body" style={{ display: 'grid', gap: '12px' }}>
               <KV rows={[
+                ['Health', <HealthReasons status={health.status} reasons={health.reasons} />],
                 ['Network', <Badge text={a.network_id} cls="b-info" />],
                 ['Role', a.role || '—'],
                 ['Version', hl.agent_version || '—'],
@@ -61,19 +66,13 @@ export function GatewaysPage() {
                 {metric('Evictions', fmtNum(hl.spool_evictions || 0), hl.spool_evictions ? 'bad' : '')}
                 {metric('Quarantined', fmtNum(hl.quarantined_batches || 0), hl.quarantined_batches ? 'warn' : '')}
                 {metric('Parse errors', fmtNum(hl.parse_errors || 0), hl.parse_errors ? 'warn' : '')}
-                {metric('Capture drops', fmtNum(hl.capture_drops || 0), hl.capture_drops ? 'bad' : '')}
+                <div className="metric" title={capture.title}><div className="k">Capture drops</div><div className={'v ' + (captureBad ? 'bad' : '')}>{capture.text}</div></div>
                 {metric('Collector lag', lagText(hl.collector_lag_ms), (hl.collector_lag_ms || 0) > 10000 ? 'warn' : '')}
               </div>
               {(hl.adapters || []).length ? (
                 <div>
                   <div className="muted small" style={{ marginBottom: '6px', textTransform: 'uppercase', letterSpacing: '.05em' }}>Adapters</div>
-                  <div className="adapters">{(hl.adapters || []).map((ad, i) => (
-                    <div className="adapter" key={ad.name + i}>
-                      <StatusDot color={ad.status === 'ok' ? 'var(--ok)' : ad.status === 'degraded' ? 'var(--med)' : 'var(--crit)'} />
-                      <b>{ad.name}</b><span className="muted small">{fmtNum(ad.events_read) + ' events'}</span>
-                      {ad.last_error ? <span className="err" title={ad.last_error}>{ad.last_error}</span> : null}
-                    </div>
-                  ))}</div>
+                  <div className="adapters">{(hl.adapters || []).map((ad, i) => <AdapterLine ad={ad} key={ad.name + i} />)}</div>
                 </div>
               ) : null}
               <details><summary className="muted small" style={{ cursor: 'pointer' }}>Raw health report</summary><JsonView value={a.health_json || '{}'} /></details>

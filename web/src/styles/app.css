@@ -502,3 +502,5 @@ td.sel-cell input, th input[type=checkbox] { accent-color: var(--accent); cursor
 .domain-chips { gap: 4px; }
 .domain-chips .tag { margin: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .host-glance { border-left-color: var(--med); }
+.health-reasons { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
+.health-reason { color: var(--med); }

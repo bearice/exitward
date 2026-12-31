@@ -37,6 +37,15 @@ suricata:
   # Unicast MACs never bound (e.g. the gateway or a proxy-ARP responder).
   # ethernet_ignore_macs:
   #   - "02:00:00:00:00:01"
+  # Health: suricata_eve is degraded when kernel capture drops reach this share
+  # of kernel packets within the window (the cumulative kernel_drops counter
+  # alone never degrades it), or when no EVE line arrived for silence_after_sec
+  # (negative disables).
+  capture_drop_threshold_pct: 1.0
+  # ...and only once at least this many packets were dropped in the window.
+  capture_drop_min_packets: 100
+  capture_drop_window_sec: 300
+  silence_after_sec: 600
 
 # Optional Linux NETLINK_ROUTE neighbor (ARP/NDP) IP -> MAC stream for merging IPv6 SLAAC privacy addresses.
 neighbors:
@@ -127,6 +136,9 @@ dnstap:
   # this is set. Only responses (QR=1) with one IN question are admitted, and
   # only answers owned by the qname or a CNAME reachable from it are kept.
   allow_remote_tcp: false
+  # Health: degraded when no dnstap frame arrived since start, or none for
+  # this many seconds (negative disables).
+  silence_after_sec: 600
 
 # Optional signed desired-policy sync. Pin the raw 32-byte Ed25519 public key
 # shown by GET /api/v1/revisions/latest (public_key_b64) or server startup log.
@@ -231,3 +243,17 @@ export:
     zone: "rpz.exitward."
     ttl: 60
     interval_sec: 30
+
+# Adapter health: when cumulative error counters degrade an adapter. Errors
+# degrade only when, within error_window_sec, there are at least the minimum
+# count AND they make up at least the ratio of the items seen; isolated errors
+# stay visible as counters and the adapter stays ok. "malformed" covers EVE and
+# dnstap parse errors, dnstap frame errors, invalid DNS messages and rejected
+# dnstap connections (anything a LAN host can send); "loss" covers dnstap queue
+# overflow and conntrack ENOBUFS / queue drops.
+health:
+  error_window_sec: 600
+  malformed_min_count: 20
+  malformed_ratio_pct: 5.0
+  loss_min_count: 3
+  loss_ratio_pct: 0.5

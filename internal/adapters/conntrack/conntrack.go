@@ -19,6 +19,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/bearice/exitward/internal/adapters/adapterhealth"
 	"github.com/bearice/exitward/internal/domain"
 	"github.com/bearice/exitward/internal/protocol"
 )
@@ -50,6 +51,9 @@ type Config struct {
 	// EmitNew says) so Phase 3D enforcement can track active tuples for
 	// eviction. It runs on the receive goroutine and must not block.
 	Observer func(Flow)
+	// LossPolicy decides when lost notifications are material relative to
+	// events seen (zero fields: adapterhealth.DefaultLossPolicy).
+	LossPolicy adapterhealth.ErrorPolicy
 }
 
 // Deleter evicts a conntrack entry identified by its original-direction
@@ -75,6 +79,9 @@ type Watcher struct {
 	malformed   int64
 	lastErr     string
 	startCache  map[uint32]time.Time
+	createdAt   time.Time
+	dropWin     *adapterhealth.ErrorRate
+	overrunWin  *adapterhealth.ErrorRate
 }
 
 // NewWatcher validates cfg and applies defaults.
@@ -97,6 +104,7 @@ func NewWatcher(cfg Config) (*Watcher, error) {
 		cfg:        cfg,
 		prefixes:   prefixes,
 		startCache: make(map[uint32]time.Time),
+		createdAt:  time.Now(),
 	}, nil
 }
 
@@ -153,25 +161,45 @@ func (w *Watcher) setLastError(err error) {
 }
 
 // Status reports the conntrack_netlink adapter health: "error" while the last
-// socket operation failed, "degraded" once any notification was lost, else "ok".
-func (w *Watcher) Status() protocol.Adapter {
+// socket operation failed, "degraded" while notification loss is material, else "ok".
+func (w *Watcher) Status() protocol.Adapter { return w.StatusAt(time.Now()) }
+
+// StatusAt reports "error" on socket failure, "degraded" when kernel ENOBUFS
+// overruns reach the loss minimum count within the window (default 3 in 10
+// minutes; each overrun may hide many lost events, so no ratio applies) or
+// queue drops are material (default at least 3 and 0.5% of events in 10
+// minutes), else "ok".
+// Drops stays cumulative.
+func (w *Watcher) StatusAt(now time.Time) protocol.Adapter {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	status := "ok"
 	drops := w.kernelDrops + w.queueDrops
-	switch {
-	case w.lastErr != "":
-		status = "error"
-	case drops > 0:
-		status = "degraded"
-	}
-	return protocol.Adapter{
+	a := protocol.Adapter{
 		Name:       AdapterName,
-		Status:     status,
+		Status:     adapterhealth.StatusOK,
 		LastError:  w.lastErr,
 		EventsRead: w.eventsRead,
 		Drops:      drops,
+		Counters:   map[string]int64{"kernel_drops": w.kernelDrops, "queue_drops": w.queueDrops},
 	}
+	if w.dropWin == nil {
+		policy := w.cfg.LossPolicy.WithDefaults(adapterhealth.DefaultLossPolicy)
+		w.dropWin = adapterhealth.NewErrorRate(policy, w.createdAt)
+		w.overrunWin = adapterhealth.NewErrorRate(policy, w.createdAt)
+	}
+	// An ENOBUFS overrun may have lost any number of events, so overruns
+	// are judged by count alone; queue drops are single events and use
+	// count plus ratio.
+	if reason, bad := w.overrunWin.CheckCount(now, w.kernelDrops, "kernel ENOBUFS overruns"); bad {
+		adapterhealth.Worsen(&a, adapterhealth.StatusDegraded, reason)
+	}
+	if reason, bad := w.dropWin.Check(now, w.queueDrops, w.eventsRead+w.queueDrops, "queue drops"); bad {
+		adapterhealth.Worsen(&a, adapterhealth.StatusDegraded, reason)
+	}
+	if w.lastErr != "" {
+		adapterhealth.Worsen(&a, adapterhealth.StatusError, "")
+	}
+	return a
 }
 
 // Pending is the current queue depth.

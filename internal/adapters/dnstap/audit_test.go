@@ -48,7 +48,8 @@ func TestInvalidSensorTimestamp(t *testing.T) {
 	if r.InvalidTimes() != 4 {
 		t.Fatalf("invalid_time = %d, want 4", r.InvalidTimes())
 	}
-	if st := r.Status(); st.Status != "degraded" {
+	// Receipt-time fallback is informational only.
+	if st := r.Status(); st.Status != "ok" || st.Counters["invalid_time"] != 4 {
 		t.Fatalf("status %+v", st)
 	}
 }

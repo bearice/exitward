@@ -12,6 +12,7 @@ import (
 
 	"github.com/bearice/exitward/internal/authz"
 	"github.com/bearice/exitward/internal/eval"
+	"github.com/bearice/exitward/internal/gatewayhealth"
 	"github.com/bearice/exitward/internal/policy"
 	"github.com/bearice/exitward/internal/store"
 )
@@ -250,7 +251,7 @@ func (s *Server) visibleTools(p *authz.Principal) []map[string]any {
 		toolDef("list_audit_log", "List immutable policy audit log entries scoped to allowed networks.", map[string]any{
 			"limit": map[string]any{"type": "integer", "maximum": 200},
 		}, nil),
-		toolDef("get_gateway_health", "Inspect connected gateway agents, revision convergence, and drop/spool counters.", map[string]any{}, nil),
+		toolDef("get_gateway_health", "Inspect connected gateway agents, revision convergence, and drop/spool counters. Each agent carries health_summary: overall status, reasons (adapter silence, recent capture drop rate, stale heartbeat), per-adapter reason/last_event_at and the windowed capture drop rate.", map[string]any{}, nil),
 		toolDef("get_latest_revision", "Get the latest signed policy revision and its Ed25519 public key.", map[string]any{"network_id": map[string]any{"type": "string"}}, []string{"network_id"}),
 		toolDef("draft_host_whitelist", "Generate a read-only proposed allowlist draft from a host's observed domain baseline.", map[string]any{
 			"network_id": map[string]any{"type": "string"},
@@ -527,7 +528,7 @@ func (s *Server) executeTool(ctx context.Context, p *authz.Principal, name strin
 
 	case "get_gateway_health":
 		agents, err := s.store.ListAgents(ctx, p.AllowedNetworks())
-		return map[string]any{"agents": agents}, err
+		return map[string]any{"agents": gatewayhealth.List(agents, time.Now().UTC())}, err
 
 	case "draft_host_whitelist":
 		var a struct {
