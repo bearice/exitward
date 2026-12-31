@@ -499,27 +499,39 @@ func TestStatusLossRate(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := time.Now()
-	// 3 drops among 3 events: material loss.
-	w.mu.Lock()
-	w.eventsRead, w.kernelDrops = 3, 3
-	w.mu.Unlock()
+	set := func(events, kernel, queue int64) {
+		w.mu.Lock()
+		w.eventsRead, w.kernelDrops, w.queueDrops = events, kernel, queue
+		w.mu.Unlock()
+	}
+	// ENOBUFS overruns are judged by count alone: 3 overruns degrade even
+	// among a million events (each may have lost many events).
+	set(1_000_000, 2, 0)
+	if st := w.StatusAt(now); st.Status != "ok" {
+		t.Fatalf("2 overruns: %+v", st)
+	}
+	set(1_000_000, 3, 0)
 	st := w.StatusAt(now)
-	if st.Status != "degraded" || !strings.Contains(st.Reason, "lost notifications: 3 of 6") {
-		t.Fatalf("material loss: %+v", st)
+	if st.Status != "degraded" || !strings.Contains(st.Reason, "kernel ENOBUFS overruns: 3 in the last 10m0s") {
+		t.Fatalf("3 overruns: %+v", st)
 	}
-	// Drops stop; the window slides past them.
-	w.mu.Lock()
-	w.eventsRead = 1000
-	w.mu.Unlock()
+	// Overruns stop; the window slides past them.
+	set(2_000_000, 3, 0)
 	if st := w.StatusAt(now.Add(11 * time.Minute)); st.Status != "ok" || st.Drops != 3 {
-		t.Fatalf("drops must age out: %+v", st)
+		t.Fatalf("overruns must age out: %+v", st)
 	}
-	// 5 drops among 100000 events is below 0.5%.
-	w.mu.Lock()
-	w.eventsRead, w.kernelDrops = 101000, 8
-	w.mu.Unlock()
+	// Queue drops use count plus ratio: 5 among 100000 events stay ok,
+	// 5 among 50 degrade.
+	set(2_100_000, 3, 5)
 	if st := w.StatusAt(now.Add(12 * time.Minute)); st.Status != "ok" {
-		t.Fatalf("low loss rate: %+v", st)
+		t.Fatalf("low queue drop rate: %+v", st)
+	}
+	q, _ := NewWatcher(Config{})
+	q.mu.Lock()
+	q.eventsRead, q.queueDrops = 50, 5
+	q.mu.Unlock()
+	if st := q.StatusAt(now); st.Status != "degraded" || !strings.Contains(st.Reason, "queue drops: 5 of 55") {
+		t.Fatalf("material queue drops: %+v", st)
 	}
 	// A custom policy applies.
 	w2, _ := NewWatcher(Config{LossPolicy: adapterhealth.ErrorPolicy{MinCount: 1, Ratio: 0.0001}})

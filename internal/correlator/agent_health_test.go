@@ -145,13 +145,10 @@ func TestTrackAgentHealthSeedsFromStoreAfterRestart(t *testing.T) {
 	}
 }
 
-func TestTrackAgentHealthClockSkewAndBacklog(t *testing.T) {
+func TestTrackAgentHealthReplaysNeverAlert(t *testing.T) {
 	ctx := context.Background()
-	newEngine := func() (*Engine, *healthStubStore) {
-		st := &healthStubStore{}
-		return &Engine{store: st, cfg: &config.ServerConfig{Notifications: config.NotificationsConfig{MinSeverity: "medium", DedupWindowSec: 60}}}, st
-	}
 	ag := &authz.AgentPrincipal{AgentID: "gw", NetworkID: "net"}
+	srv := time.Date(2026, 12, 31, 12, 0, 0, 0, time.UTC)
 	send := func(e *Engine, at, now time.Time, status string) {
 		t.Helper()
 		p, err := e.trackAgentHealth(ctx, ag, healthReport(at, status), now)
@@ -160,52 +157,42 @@ func TestTrackAgentHealthClockSkewAndBacklog(t *testing.T) {
 		}
 		e.publishHealthState(p)
 	}
-	srv := time.Date(2026, 12, 31, 12, 0, 0, 0, time.UTC)
-
-	for _, offset := range []time.Duration{-time.Hour, time.Hour, -20 * time.Minute} {
-		e, st := newEngine()
-		agentNow := func(d time.Duration) time.Time { return srv.Add(d).Add(offset) }
-		send(e, agentNow(0), srv, "ok")
-		send(e, agentNow(time.Minute), srv.Add(time.Minute), "degraded")
-		send(e, agentNow(4*time.Minute), srv.Add(4*time.Minute), "degraded")
-		if len(st.alerts) != 1 {
-			t.Fatalf("agent clock offset %s: alerts=%d", offset, len(st.alerts))
-		}
+	newEngine := func() (*Engine, *healthStubStore) {
+		st := &healthStubStore{}
+		return &Engine{store: st, cfg: &config.ServerConfig{Notifications: config.NotificationsConfig{MinSeverity: "medium", DedupWindowSec: 60}}}, st
 	}
 
-	// Outage then spool replay: the backlog reports are old relative to the
-	// agent's usual offset and never alert, even though the agent clock is
-	// 20 minutes behind the server.
+	// A server that just restarted receives the replay of a 3-hour outage
+	// (one report every 30 s). Reports older than 15 minutes never alert;
+	// the replay's last, recent reports do.
 	e, st := newEngine()
-	lag := -20 * time.Minute
-	send(e, srv.Add(lag), srv, "ok")
-	replay := srv.Add(3 * time.Hour)
-	send(e, srv.Add(time.Hour+lag), replay, "error")
-	send(e, srv.Add(time.Hour+10*time.Minute+lag), replay.Add(time.Second), "error")
-	if len(st.alerts) != 0 {
-		t.Fatalf("backlog replay alerted: %+v", st.alerts)
+	outage := srv.Add(-3 * time.Hour)
+	recv := srv
+	for i := 0; i < 360; i++ {
+		at := outage.Add(time.Duration(i) * 30 * time.Second)
+		status := "ok"
+		if i >= 10 {
+			status = "error"
+		}
+		send(e, at, recv, status)
+		if recv.Sub(at) > 15*time.Minute && len(st.alerts) != 0 {
+			t.Fatalf("replayed report %d (%s old) alerted", i, recv.Sub(at))
+		}
+		recv = recv.Add(50 * time.Millisecond)
 	}
-	// Fresh reports after the replay alert normally.
-	send(e, replay.Add(time.Minute+lag), replay.Add(time.Minute), "ok")
-	send(e, replay.Add(2*time.Minute+lag), replay.Add(2*time.Minute), "error")
-	send(e, replay.Add(5*time.Minute+lag), replay.Add(5*time.Minute), "error")
 	if len(st.alerts) != 1 {
-		t.Fatalf("fresh reports after replay: %d", len(st.alerts))
+		t.Fatalf("recent reports at the end of the replay: %d alerts", len(st.alerts))
 	}
 
-	// The agent clock steps back an hour: reports look old until the
-	// estimate catches up after 30 minutes of consistent offsets.
+	// A replay that takes longer than 30 minutes of server time: reports
+	// older than 15 minutes stay suppressed throughout.
 	e, st = newEngine()
 	send(e, srv, srv, "ok")
-	back := -time.Hour
-	for m := 1; m <= 40; m++ {
-		status := "ok"
-		if m >= 35 {
-			status = "degraded"
-		}
-		send(e, srv.Add(time.Duration(m)*time.Minute+back), srv.Add(time.Duration(m)*time.Minute), status)
+	for i := 0; i < 120; i++ {
+		now := srv.Add(time.Hour + time.Duration(i)*20*time.Second) // 40 minutes of replay
+		send(e, srv.Add(time.Duration(i)*30*time.Second), now, "degraded")
 	}
-	if len(st.alerts) != 1 {
-		t.Fatalf("after clock step: alerts=%d", len(st.alerts))
+	if len(st.alerts) != 0 {
+		t.Fatalf("long replay alerted %d times", len(st.alerts))
 	}
 }

@@ -49,6 +49,16 @@ describe('Gateways health', () => {
     expect(screen.getByText('Capture drops').closest('.metric')!.querySelector('.v')).toHaveClass('bad');
   });
 
+  it('does not mark a few drops below the minimum as bad', async () => {
+    const capture = { known: true, window_sec: 300, window_packets: 200, window_drops: 10, window_drop_ratio: 0.05, drop_threshold: 0.01, drop_min_packets: 100 };
+    mockApi({ 'GET /api/v1/gateways': { agents: [{ ...gw, health_json: JSON.stringify({ ...health, capture }) }] } });
+    renderConsole(<GatewaysPage />);
+    await screen.findByText('lynx');
+    const metric = screen.getByText('Capture drops').closest('.metric') as HTMLElement;
+    expect(metric).toHaveTextContent('5.000% / 5m');
+    expect(metric.querySelector('.v')).not.toHaveClass('bad');
+  });
+
   it('drawer shows reason, last event and connected clients per adapter', () => {
     render(<ConsoleProvider me={null} onLogout={() => {}}><GatewayDetail a={gw} /></ConsoleProvider>);
     expect(screen.getAllByText('Reason').length).toBeGreaterThanOrEqual(1);

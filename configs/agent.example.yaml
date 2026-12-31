@@ -42,6 +42,8 @@ suricata:
   # alone never degrades it), or when no EVE line arrived for silence_after_sec
   # (negative disables).
   capture_drop_threshold_pct: 1.0
+  # ...and only once at least this many packets were dropped in the window.
+  capture_drop_min_packets: 100
   capture_drop_window_sec: 300
   silence_after_sec: 600
 

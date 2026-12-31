@@ -622,6 +622,10 @@ type SuricataConfig struct {
 	// drops reach this percentage of kernel packets within the last
 	// CaptureDropWindowSec (0 = 1.0%).
 	CaptureDropThresholdPct float64 `yaml:"capture_drop_threshold_pct"`
+	// CaptureDropMinPackets is the minimum number of dropped packets in the
+	// window before the percentage applies (0 = 100), so a few drops at low
+	// volume, e.g. right after a Suricata restart, never degrade.
+	CaptureDropMinPackets int `yaml:"capture_drop_min_packets"`
 	// CaptureDropWindowSec is the drop-rate window (0 = 300).
 	CaptureDropWindowSec int `yaml:"capture_drop_window_sec"`
 	// SilenceAfterSec degrades suricata_eve when no EVE line was read since
@@ -1067,6 +1071,9 @@ func (c *AgentConfig) Validate() error {
 	}
 	if t := c.Suricata.CaptureDropThresholdPct; t < 0 || t > 100 {
 		return fmt.Errorf("suricata.capture_drop_threshold_pct must be between 0 and 100 (got %v)", t)
+	}
+	if c.Suricata.CaptureDropMinPackets < 0 {
+		return errors.New("suricata.capture_drop_min_packets must not be negative")
 	}
 	if c.Suricata.CaptureDropWindowSec < 0 {
 		return errors.New("suricata.capture_drop_window_sec must not be negative")

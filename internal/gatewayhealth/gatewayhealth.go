@@ -18,6 +18,8 @@ import (
 const (
 	StaleAfter   = 2 * time.Minute
 	OfflineAfter = 10 * time.Minute
+	// ReportSkewLimit matches the server's alert freshness limit.
+	ReportSkewLimit = 15 * time.Minute
 )
 
 // Adapter is one adapter's status with its reason.
@@ -90,6 +92,16 @@ func Summarize(rec store.AgentRecord, now time.Time) Summary {
 		return sum
 	}
 	sum.Capture = h.Capture
+	// The server only alerts on reports whose reported_at is within
+	// ReportSkewLimit of the receive time; say so when it is not.
+	if !h.ReportedAt.IsZero() && !rec.LastHeartbeatAt.IsZero() {
+		switch d := rec.LastHeartbeatAt.Sub(h.ReportedAt); {
+		case d > ReportSkewLimit:
+			worsen("degraded", fmt.Sprintf("last health report is %s older than its receipt (agent clock behind or spool backlog replay); health alerts are suppressed", d.Round(time.Second)))
+		case d < -ReportSkewLimit:
+			worsen("degraded", fmt.Sprintf("agent clock is %s ahead of the server", (-d).Round(time.Second)))
+		}
+	}
 	for _, a := range h.AdapterStatuses {
 		ad := Adapter{Name: a.Name, Status: a.Status, Reason: a.Reason, LastError: a.LastError,
 			LastEventAt: a.LastEventAt, Clients: a.Clients, EventsRead: a.EventsRead}

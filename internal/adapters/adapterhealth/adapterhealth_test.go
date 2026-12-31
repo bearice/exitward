@@ -60,7 +60,7 @@ func TestCaptureWindowAnchoredToNow(t *testing.T) {
 	w := NewCaptureWindow(5 * time.Minute)
 	w.Observe(CaptureSample{At: t0, Packets: 1000, Drops: 0})
 	w.Observe(CaptureSample{At: t0.Add(time.Minute), Packets: 2000, Drops: 500})
-	if _, bad := Evaluate(w.Snapshot(t0.Add(time.Minute)), 0); !bad {
+	if _, bad := Evaluate(w.Snapshot(t0.Add(time.Minute)), 0, 0); !bad {
 		t.Fatal("burst must degrade")
 	}
 	// Stats stop arriving: the ratio must not stay frozen.
@@ -68,7 +68,7 @@ func TestCaptureWindowAnchoredToNow(t *testing.T) {
 	if c.Known || !c.Stale || c.KernelDrops != 500 {
 		t.Fatalf("stale window: %+v", c)
 	}
-	if _, bad := Evaluate(c, 0); bad {
+	if _, bad := Evaluate(c, 0, 0); bad {
 		t.Fatal("stale window must not degrade")
 	}
 	// The window is cut at now-window, not at the newest reading.
@@ -93,7 +93,7 @@ func TestCaptureWindowLiveLynxCaseIsOK(t *testing.T) {
 	if !c.Known || c.WindowDrops != 0 || c.KernelDrops != 10630 || c.KernelPackets != 159_510_000 {
 		t.Fatalf("snapshot: %+v", c)
 	}
-	if reason, bad := Evaluate(c, 0); bad {
+	if reason, bad := Evaluate(c, 0, 0); bad {
 		t.Fatalf("cumulative drops alone must not degrade: %s", reason)
 	}
 }
@@ -103,26 +103,26 @@ func TestCaptureWindowRateThresholdAndRecovery(t *testing.T) {
 	w.Observe(CaptureSample{At: t0, Packets: 1000, Drops: 0})
 	// 0.5% over the window: below the default 1%.
 	w.Observe(CaptureSample{At: t0.Add(time.Minute), Packets: 101_000, Drops: 500})
-	if reason, bad := Evaluate(w.Snapshot(w.samples[len(w.samples)-1].At), 0); bad {
+	if reason, bad := Evaluate(w.Snapshot(w.samples[len(w.samples)-1].At), 0, 0); bad {
 		t.Fatalf("0.5%% must be ok at 1%% threshold: %s", reason)
 	}
-	if _, bad := Evaluate(w.Snapshot(w.samples[len(w.samples)-1].At), 0.004); !bad {
+	if _, bad := Evaluate(w.Snapshot(w.samples[len(w.samples)-1].At), 0.004, 0); !bad {
 		t.Fatal("0.5% must degrade at a 0.4% threshold")
 	}
 	// A burst: 5000 more drops in 10000 packets.
 	w.Observe(CaptureSample{At: t0.Add(2 * time.Minute), Packets: 111_000, Drops: 5500})
 	c := w.Snapshot(w.samples[len(w.samples)-1].At)
-	reason, bad := Evaluate(c, 0)
+	reason, bad := Evaluate(c, 0, 0)
 	if !bad || !strings.Contains(reason, "capture drops") || !strings.Contains(reason, "5500 of 110000") {
 		t.Fatalf("burst must degrade with reason: %v %q %+v", bad, reason, c)
 	}
 	// Drops stop; after the window slides past the burst the adapter recovers.
 	w.Observe(CaptureSample{At: t0.Add(5 * time.Minute), Packets: 200_000, Drops: 5500})
-	if _, bad := Evaluate(w.Snapshot(w.samples[len(w.samples)-1].At), 0); !bad {
+	if _, bad := Evaluate(w.Snapshot(w.samples[len(w.samples)-1].At), 0, 0); !bad {
 		t.Fatal("burst still inside the 5m window")
 	}
 	w.Observe(CaptureSample{At: t0.Add(8 * time.Minute), Packets: 300_000, Drops: 5500})
-	if reason, bad := Evaluate(w.Snapshot(w.samples[len(w.samples)-1].At), 0); bad {
+	if reason, bad := Evaluate(w.Snapshot(w.samples[len(w.samples)-1].At), 0, 0); bad {
 		t.Fatalf("must recover once drops stop for a window: %s", reason)
 	}
 }
@@ -143,11 +143,11 @@ func TestCaptureWindowSensorRestartAndReread(t *testing.T) {
 	if c.Restarts != 1 || !c.Known || c.WindowPackets != 1000 || c.WindowDrops != 100 {
 		t.Fatalf("restart: %+v", c)
 	}
-	if _, bad := Evaluate(c, 0); !bad {
+	if _, bad := Evaluate(c, 0, 0); !bad {
 		t.Fatal("10% drops right after restart must degrade")
 	}
 	w.Observe(CaptureSample{At: t0.Add(6 * time.Minute), Packets: 2_000_000, Drops: 100})
-	if reason, bad := Evaluate(w.Snapshot(w.samples[len(w.samples)-1].At), 0); bad {
+	if reason, bad := Evaluate(w.Snapshot(w.samples[len(w.samples)-1].At), 0, 0); bad {
 		t.Fatalf("post-restart drops age out: %s", reason)
 	}
 }
@@ -182,5 +182,27 @@ func TestSilence(t *testing.T) {
 	Worsen(&c, StatusDegraded, "x")
 	if c.Status != StatusError || c.Reason != "x" {
 		t.Fatalf("worsen: %+v", c)
+	}
+}
+
+func TestCaptureDropMinimumCount(t *testing.T) {
+	// Right after a restart: 10 drops of 200 packets is 5%, but only a few
+	// packets; below the default minimum of 100 it stays ok.
+	w := NewCaptureWindow(5 * time.Minute)
+	w.Observe(CaptureSample{At: t0, Packets: 9_000_000, Drops: 9000})
+	w.Observe(CaptureSample{At: t0.Add(10 * time.Second), Packets: 200, Drops: 10})
+	c := w.Snapshot(t0.Add(10 * time.Second))
+	if !c.Known || c.WindowDropRatio < 0.04 {
+		t.Fatalf("snapshot: %+v", c)
+	}
+	if reason, bad := Evaluate(c, 0, 0); bad {
+		t.Fatalf("10 drops must stay below the default minimum: %s", reason)
+	}
+	if _, bad := Evaluate(c, 0, 5); !bad {
+		t.Fatal("a configured minimum of 5 must degrade")
+	}
+	w.Observe(CaptureSample{At: t0.Add(20 * time.Second), Packets: 2000, Drops: 150})
+	if reason, bad := Evaluate(w.Snapshot(t0.Add(20*time.Second)), 0, 0); !bad || !strings.Contains(reason, "threshold 1.00% and 100 packets") {
+		t.Fatalf("150 drops at 7.5%% must degrade: %v %q", bad, reason)
 	}
 }

@@ -31,7 +31,7 @@ export function GatewaysPage() {
         const synced = a.desired_revision === a.installed_revision && a.installed_revision === a.acked_revision;
         const health = gatewayHealth(a, hl);
         const capture = captureText(hl.capture, hl.capture_drops);
-        const captureBad = hl.capture ? !!hl.capture.known && (hl.capture.window_drops || 0) > 0 && (hl.capture.window_drop_ratio || 0) >= (hl.capture.drop_threshold || 0.01) : !!hl.capture_drops;
+        const captureBad = hl.capture ? !!hl.capture.known && (hl.capture.window_drops || 0) >= (hl.capture.drop_min_packets || 1) && (hl.capture.window_drop_ratio || 0) >= (hl.capture.drop_threshold || 0.01) : !!hl.capture_drops;
         return (
           <section className="card gw" key={a.id} data-gateway={a.id}>
             <div className="card-head clickable" title="Show gateway details" onClick={e => { if (!fromInteractive(e)) showGateway(a); }}>

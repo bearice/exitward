@@ -98,7 +98,7 @@ func TestAgentHealthThresholds(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.Suricata.CaptureDropThresholdPct != 1.0 || cfg.Suricata.CaptureDropWindowSec != 300 || cfg.Suricata.SilenceAfterSec != 600 || cfg.DNSTap.SilenceAfterSec != 600 {
+	if cfg.Suricata.CaptureDropThresholdPct != 1.0 || cfg.Suricata.CaptureDropWindowSec != 300 || cfg.Suricata.CaptureDropMinPackets != 100 || cfg.Suricata.SilenceAfterSec != 600 || cfg.DNSTap.SilenceAfterSec != 600 {
 		t.Fatalf("example health thresholds: suricata=%+v dnstap=%+v", cfg.Suricata, cfg.DNSTap)
 	}
 	if h := cfg.Health; h.ErrorWindowSec != 600 || h.MalformedMinCount != 20 || h.MalformedRatioPct != 5 || h.LossMinCount != 3 || h.LossRatioPct != 0.5 {
@@ -109,6 +109,7 @@ func TestAgentHealthThresholds(t *testing.T) {
 		func(c *AgentConfig) { c.Suricata.CaptureDropThresholdPct = 101 },
 		func(c *AgentConfig) { c.Suricata.CaptureDropWindowSec = -5 },
 		func(c *AgentConfig) { c.Health.MalformedMinCount = -1 },
+		func(c *AgentConfig) { c.Suricata.CaptureDropMinPackets = -1 },
 		func(c *AgentConfig) { c.Health.LossRatioPct = 150 },
 		func(c *AgentConfig) { c.Health.ErrorWindowSec = -1 },
 	} {

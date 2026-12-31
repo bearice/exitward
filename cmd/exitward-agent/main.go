@@ -83,9 +83,10 @@ func main() {
 		follower.SetStartAtEnd(cfg.Suricata.StartAtEnd)
 		follower.SetCaptureWindow(time.Duration(cfg.Suricata.CaptureDropWindowSec) * time.Second)
 		suricataHealth = suricata.HealthOptions{
-			DropThreshold: cfg.Suricata.CaptureDropThresholdPct / 100,
-			SilenceAfter:  time.Duration(cfg.Suricata.SilenceAfterSec) * time.Second,
-			ParseErrors:   malformedPolicy,
+			DropThreshold:  cfg.Suricata.CaptureDropThresholdPct / 100,
+			DropMinPackets: int64(cfg.Suricata.CaptureDropMinPackets),
+			SilenceAfter:   time.Duration(cfg.Suricata.SilenceAfterSec) * time.Second,
+			ParseErrors:    malformedPolicy,
 		}
 		if cfg.Suricata.EthernetMACBinding {
 			ethCIDRs := cfg.Suricata.EffectiveEthernetCIDRs(cfg.LocalCIDRs)

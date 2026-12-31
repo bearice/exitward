@@ -46,4 +46,18 @@ func TestSummarize(t *testing.T) {
 			t.Fatalf("missing %s in %s", want, raw)
 		}
 	}
+
+	// Clock skew / backlog: reported_at far from the receipt time.
+	at := now.Add(-time.Hour).Format(time.RFC3339Nano)
+	if s := Summarize(store.AgentRecord{LastHeartbeatAt: now, HealthJSON: `{"reported_at":"` + at + `"}`}, now); s.Status != "degraded" || !strings.Contains(s.Reasons[0], "1h0m0s older than its receipt") {
+		t.Fatalf("behind: %+v", s)
+	}
+	ahead := now.Add(20 * time.Minute).Format(time.RFC3339Nano)
+	if s := Summarize(store.AgentRecord{LastHeartbeatAt: now, HealthJSON: `{"reported_at":"` + ahead + `"}`}, now); s.Status != "degraded" || !strings.Contains(s.Reasons[0], "agent clock is 20m0s ahead") {
+		t.Fatalf("ahead: %+v", s)
+	}
+	fresh := now.Add(-5 * time.Second).Format(time.RFC3339Nano)
+	if s := Summarize(store.AgentRecord{LastHeartbeatAt: now, HealthJSON: `{"reported_at":"` + fresh + `"}`}, now); s.Status != "ok" {
+		t.Fatalf("fresh: %+v", s)
+	}
 }

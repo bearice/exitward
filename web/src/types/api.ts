@@ -232,6 +232,7 @@ export interface CaptureHealth {
   window_drops?: number;
   window_drop_ratio?: number;
   drop_threshold?: number;
+  drop_min_packets?: number;
   kernel_packets?: number;
   kernel_drops?: number;
   sensor_restarts?: number;

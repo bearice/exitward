@@ -21,6 +21,9 @@ type HealthOptions struct {
 	// DropThreshold is the windowed capture drop fraction (0.01 = 1%) at
 	// or above which the adapter is degraded.
 	DropThreshold float64
+	// DropMinPackets is the minimum number of dropped packets within the
+	// window before DropThreshold applies (0 = 100).
+	DropMinPackets int64
 	// SilenceAfter: 0 = DefaultSilenceAfter, negative disables.
 	SilenceAfter time.Duration
 	// ParseErrors decides when EVE parse errors are material relative to
@@ -40,7 +43,8 @@ func (f *Follower) LastLineAt() time.Time { return f.lastLineAt }
 // Health builds the suricata_eve adapter status and the windowed capture
 // summary at now. Rules, worst wins:
 //   - error: lastErr (the collector's most recent read error) is set;
-//   - degraded: the capture drop ratio over the window is >= DropThreshold;
+//   - degraded: the capture drop ratio over the window is >= DropThreshold
+//     and at least DropMinPackets packets were dropped in it;
 //   - degraded: parse errors are material within the window (default at
 //     least 20 and 5% of lines read in 10 minutes; isolated errors only
 //     show in Counters);
@@ -58,7 +62,11 @@ func (f *Follower) Health(now time.Time, lastErr string, opts HealthOptions) (pr
 	if capture.DropThreshold <= 0 {
 		capture.DropThreshold = adapterhealth.DefaultCaptureDropThreshold
 	}
-	if reason, bad := adapterhealth.Evaluate(capture, opts.DropThreshold); bad {
+	capture.DropMinPackets = opts.DropMinPackets
+	if capture.DropMinPackets <= 0 {
+		capture.DropMinPackets = adapterhealth.DefaultCaptureDropMinPackets
+	}
+	if reason, bad := adapterhealth.Evaluate(capture, capture.DropThreshold, capture.DropMinPackets); bad {
 		adapterhealth.Worsen(&a, adapterhealth.StatusDegraded, reason)
 	}
 	if f.parseWin == nil {

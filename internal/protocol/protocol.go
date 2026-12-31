@@ -99,9 +99,12 @@ type CaptureHealth struct {
 	// DropThreshold is the ratio at or above which the sensor adapter is
 	// degraded.
 	DropThreshold float64 `json:"drop_threshold,omitempty"`
-	KernelPackets int64   `json:"kernel_packets"`
-	KernelDrops   int64   `json:"kernel_drops"`
-	Restarts      int64   `json:"sensor_restarts,omitempty"`
+	// DropMinPackets is the minimum number of dropped packets in the
+	// window before the ratio degrades the adapter.
+	DropMinPackets int64 `json:"drop_min_packets,omitempty"`
+	KernelPackets  int64 `json:"kernel_packets"`
+	KernelDrops    int64 `json:"kernel_drops"`
+	Restarts       int64 `json:"sensor_restarts,omitempty"`
 	// Stale is true when the newest reading is older than the window
 	// (stats stopped arriving); the rate is then unknown.
 	Stale        bool       `json:"stale,omitempty"`

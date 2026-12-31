@@ -81,6 +81,7 @@ type Watcher struct {
 	startCache  map[uint32]time.Time
 	createdAt   time.Time
 	dropWin     *adapterhealth.ErrorRate
+	overrunWin  *adapterhealth.ErrorRate
 }
 
 // NewWatcher validates cfg and applies defaults.
@@ -163,9 +164,11 @@ func (w *Watcher) setLastError(err error) {
 // socket operation failed, "degraded" while notification loss is material, else "ok".
 func (w *Watcher) Status() protocol.Adapter { return w.StatusAt(time.Now()) }
 
-// StatusAt reports "error" on socket failure, "degraded" while lost
-// notifications (ENOBUFS overruns or queue overflow) are material within the
-// window (default at least 3 and 0.5% of events in 10 minutes), else "ok".
+// StatusAt reports "error" on socket failure, "degraded" when kernel ENOBUFS
+// overruns reach the loss minimum count within the window (default 3 in 10
+// minutes; each overrun may hide many lost events, so no ratio applies) or
+// queue drops are material (default at least 3 and 0.5% of events in 10
+// minutes), else "ok".
 // Drops stays cumulative.
 func (w *Watcher) StatusAt(now time.Time) protocol.Adapter {
 	w.mu.Lock()
@@ -180,9 +183,17 @@ func (w *Watcher) StatusAt(now time.Time) protocol.Adapter {
 		Counters:   map[string]int64{"kernel_drops": w.kernelDrops, "queue_drops": w.queueDrops},
 	}
 	if w.dropWin == nil {
-		w.dropWin = adapterhealth.NewErrorRate(w.cfg.LossPolicy.WithDefaults(adapterhealth.DefaultLossPolicy), w.createdAt)
+		policy := w.cfg.LossPolicy.WithDefaults(adapterhealth.DefaultLossPolicy)
+		w.dropWin = adapterhealth.NewErrorRate(policy, w.createdAt)
+		w.overrunWin = adapterhealth.NewErrorRate(policy, w.createdAt)
 	}
-	if reason, bad := w.dropWin.Check(now, drops, w.eventsRead+drops, "lost notifications"); bad {
+	// An ENOBUFS overrun may have lost any number of events, so overruns
+	// are judged by count alone; queue drops are single events and use
+	// count plus ratio.
+	if reason, bad := w.overrunWin.CheckCount(now, w.kernelDrops, "kernel ENOBUFS overruns"); bad {
+		adapterhealth.Worsen(&a, adapterhealth.StatusDegraded, reason)
+	}
+	if reason, bad := w.dropWin.Check(now, w.queueDrops, w.eventsRead+w.queueDrops, "queue drops"); bad {
 		adapterhealth.Worsen(&a, adapterhealth.StatusDegraded, reason)
 	}
 	if w.lastErr != "" {

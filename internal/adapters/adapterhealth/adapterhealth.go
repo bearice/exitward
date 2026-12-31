@@ -139,6 +139,17 @@ func (r *ErrorRate) Observe(now time.Time, errs, total int64) (int64, int64) {
 	return newest.errs - first.errs, newest.total - first.total
 }
 
+// CheckCount judges errors by count alone (the policy's ratio is ignored):
+// for errors whose size is unknown, such as a kernel ENOBUFS overrun that
+// may have lost any number of events.
+func (r *ErrorRate) CheckCount(now time.Time, errs int64, label string) (string, bool) {
+	e, _ := r.Observe(now, errs, errs)
+	if e <= 0 || e < r.policy.MinCount {
+		return "", false
+	}
+	return fmt.Sprintf("%s: %d in the last %s (threshold %d)", label, e, Dur(r.policy.Window), r.policy.MinCount), true
+}
+
 // Check observes the counters and returns a reason when the window's errors
 // are material under the policy. label names the errors ("parse errors").
 func (r *ErrorRate) Check(now time.Time, errs, total int64, label string) (string, bool) {
@@ -297,15 +308,24 @@ func (w *CaptureWindow) Snapshot(now time.Time) protocol.CaptureHealth {
 	return c
 }
 
+// DefaultCaptureDropMinPackets is the default minimum number of dropped
+// packets in the window before the ratio counts, so a handful of drops at
+// low volume (e.g. right after a sensor restart) never degrades.
+const DefaultCaptureDropMinPackets = 100
+
 // Evaluate returns a degraded reason when the windowed drop ratio is at or
-// above threshold (a fraction, e.g. 0.01 for 1%).
-func Evaluate(c protocol.CaptureHealth, threshold float64) (string, bool) {
+// above threshold (a fraction, e.g. 0.01 for 1%) and at least minDrops
+// packets were dropped in the window (0 = DefaultCaptureDropMinPackets).
+func Evaluate(c protocol.CaptureHealth, threshold float64, minDrops int64) (string, bool) {
 	if threshold <= 0 {
 		threshold = DefaultCaptureDropThreshold
 	}
-	if !c.Known || c.WindowDrops <= 0 || c.WindowDropRatio < threshold {
+	if minDrops <= 0 {
+		minDrops = DefaultCaptureDropMinPackets
+	}
+	if !c.Known || c.WindowDrops < minDrops || c.WindowDropRatio < threshold {
 		return "", false
 	}
-	return fmt.Sprintf("capture drops %.2f%% over last %s (%d of %d packets; threshold %.2f%%)",
-		c.WindowDropRatio*100, Dur(time.Duration(c.WindowSec)*time.Second), c.WindowDrops, c.WindowPackets, threshold*100), true
+	return fmt.Sprintf("capture drops %.2f%% over last %s (%d of %d packets; threshold %.2f%% and %d packets)",
+		c.WindowDropRatio*100, Dur(time.Duration(c.WindowSec)*time.Second), c.WindowDrops, c.WindowPackets, threshold*100, minDrops), true
 }
