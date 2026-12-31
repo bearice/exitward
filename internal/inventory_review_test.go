@@ -331,7 +331,7 @@ func TestReviewOrphanGCExclusionsAndRace(t *testing.T) {
 				if err != nil {
 					return err
 				}
-				if err := tx.SetHostPosture(ctx, invNet, id, h.Mode, h.Protected, h.AgentAutonomy, old); err != nil {
+				if err := tx.SetHostPosture(ctx, invNet, id, h.Mode, h.Protected, h.AgentAutonomy, h.L7Inspect, old); err != nil {
 					return err
 				}
 			}

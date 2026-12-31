@@ -122,14 +122,14 @@ func (p *policyTx) ConsumeNonce(ctx context.Context, nonce, principal, networkID
 	return nil
 }
 
-const pgHostCols = "id, network_id, display_name, role, mode, protected, agent_autonomy, notes, name_source, created_at, updated_at, context_json, context_version, context_updated_at, context_updated_by"
+const pgHostCols = "id, network_id, display_name, role, mode, protected, agent_autonomy, notes, name_source, created_at, updated_at, context_json, context_version, context_updated_at, context_updated_by, l7_inspect"
 
 func scanPGHost(sc interface{ Scan(...any) error }) (*store.HostRecord, error) {
 	var h store.HostRecord
 	var ctxJSON string
 	var ctxAt *time.Time
 	if err := sc.Scan(&h.ID, &h.NetworkID, &h.DisplayName, &h.Role, &h.Mode, &h.Protected, &h.AgentAutonomy, &h.Notes, &h.NameSource, &h.CreatedAt, &h.UpdatedAt,
-		&ctxJSON, &h.ContextVersion, &ctxAt, &h.ContextUpdatedBy); err != nil {
+		&ctxJSON, &h.ContextVersion, &ctxAt, &h.ContextUpdatedBy, &h.L7Inspect); err != nil {
 		return nil, err
 	}
 	h.Context = store.HostContextRaw(ctxJSON)
@@ -177,10 +177,10 @@ func (p *policyTx) GetHost(ctx context.Context, networkID, hostID string) (*stor
 	return h, err
 }
 
-func (p *policyTx) SetHostPosture(ctx context.Context, networkID, hostID, mode string, protected bool, autonomy string, at time.Time) error {
+func (p *policyTx) SetHostPosture(ctx context.Context, networkID, hostID, mode string, protected bool, autonomy, l7Inspect string, at time.Time) error {
 	tag, err := p.tx.Exec(ctx, `
-		UPDATE hosts SET mode = $1, protected = $2, agent_autonomy = $3, mode_locked = TRUE, updated_at = $4
-		WHERE network_id = $5 AND id = $6`, mode, protected, autonomy, at.UTC(), networkID, hostID)
+		UPDATE hosts SET mode = $1, protected = $2, agent_autonomy = $3, l7_inspect = $4, mode_locked = TRUE, updated_at = $5
+		WHERE network_id = $6 AND id = $7`, mode, protected, autonomy, l7Inspect, at.UTC(), networkID, hostID)
 	if err != nil {
 		return err
 	}

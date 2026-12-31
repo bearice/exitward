@@ -57,6 +57,7 @@ type Server struct {
 	applied   applied
 	lastError string
 	stage     *staged
+	dns       dnsAllowState
 }
 
 // NewServer builds a helper server from a validated config.
@@ -73,7 +74,7 @@ func NewServer(cfg *Config, runner Runner, logger *slog.Logger) (*Server, error)
 		logger = slog.Default()
 	}
 	return &Server{cfg: cfg, rc: rc, pub: pub, skew: time.Duration(cfg.MaxClockSkewSec) * time.Second,
-		runner: runner, now: func() time.Time { return time.Now().UTC() }, logger: logger}, nil
+		runner: runner, now: func() time.Time { return time.Now().UTC() }, logger: logger, dns: newDNSAllowState()}, nil
 }
 
 // SetClock overrides the time source (tests).
@@ -92,7 +93,8 @@ func (s *Server) statusLocked() protocol.NFTHelperStatus {
 		mode = ModeDryRun
 	}
 	return protocol.NFTHelperStatus{AppliedRevision: s.applied.revision, AppliedStateVersion: s.applied.stateVersion,
-		RulesetSHA256: s.applied.rulesetSHA, BundleSHA256: s.applied.bundleSHA, Mode: mode, LastError: s.lastError}
+		RulesetSHA256: s.applied.rulesetSHA, BundleSHA256: s.applied.bundleSHA, Mode: mode, LastError: s.lastError,
+		DNSAllowActive: len(s.dns.live)}
 }
 
 // verifyStored checks a persisted envelope's signature and canonical form at
@@ -161,7 +163,7 @@ func (s *Server) Start(ctx context.Context) error {
 	if cached != nil {
 		rs, rerr := Render(s.rc, cached, now)
 		if rerr == nil {
-			rerr = s.applyLocked(ctx, rs)
+			rerr = s.applyActiveLocked(ctx, rs, cached, now)
 		}
 		if rerr == nil {
 			until, _ := time.Parse(time.RFC3339Nano, cached.ValidUntil)
@@ -176,6 +178,7 @@ func (s *Server) Start(ctx context.Context) error {
 }
 
 func (s *Server) loadBootstrapLocked(ctx context.Context) error {
+	s.deactivateDNSLocked()
 	rs := RenderBootstrap(s.rc)
 	if err := s.applyLocked(ctx, rs); err != nil {
 		s.lastError = "apply strict bootstrap failed: " + err.Error()
@@ -294,7 +297,7 @@ func (s *Server) Commit(ctx context.Context, req protocol.NFTHelperCommitRequest
 		return nil, err
 	}
 	s.hwm = &next
-	if err := s.applyLocked(ctx, st.ruleset); err != nil {
+	if err := s.applyActiveLocked(ctx, st.ruleset, st.bundle, now); err != nil {
 		s.lastError = err.Error()
 		return nil, err
 	}
@@ -335,6 +338,19 @@ func (s *Server) Handler() http.Handler {
 			return
 		}
 		resp, err := s.Commit(r.Context(), req)
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, resp)
+	})
+	mux.HandleFunc("POST "+protocol.NFTHelperDNSAllowPath, func(w http.ResponseWriter, r *http.Request) {
+		var req protocol.NFTHelperDNSAllowRequest
+		if err := decodeBody(w, r, &req); err != nil {
+			writeErr(w, err)
+			return
+		}
+		resp, err := s.DNSAllow(r.Context(), req)
 		if err != nil {
 			writeErr(w, err)
 			return

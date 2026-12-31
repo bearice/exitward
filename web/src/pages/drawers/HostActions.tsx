@@ -1,4 +1,4 @@
-// Host Detail write controls: posture (mode / protected / autonomy),
+// Host Detail write controls: posture (mode / protected / autonomy / L7 inspect),
 // inventory (edit profile, bindings, merge, delete) and allowlist bootstrap.
 import { useState } from 'react';
 import { api, apiWrite, ApiError, hostPath, newKey } from '../../api/client';
@@ -6,7 +6,7 @@ import { fetchHost } from '../../components/HostContext';
 import { ConfirmBootstrap, ConfirmDeleteHost, ConfirmMerge } from '../../components/PolicyModals';
 import { Badge, Section } from '../../components/ui';
 import { useConsole, type ConsoleApi } from '../../hooks/useConsole';
-import { DESIRED_NOTE, HOST_AUTONOMY, HOST_MODES, HOST_ROLES, PAGE_MAX } from '../../lib/constants';
+import { DESIRED_NOTE, HOST_AUTONOMY, HOST_L7_INSPECT, HOST_MODES, HOST_ROLES, PAGE_MAX } from '../../lib/constants';
 import { sameList, splitList } from '../../lib/lists';
 import type { BootstrapResult, Host, PolicyPreview, WriteResult } from '../../types/api';
 
@@ -19,11 +19,13 @@ export function PostureControl({ netId, host }: { netId: string; host: Host }) {
   const [mode, setMode] = useState(host.mode || 'observe');
   const [prot, setProt] = useState(!!host.protected);
   const [autonomy, setAutonomy] = useState(host.agent_autonomy || '');
+  const [l7, setL7] = useState(host.l7_inspect || '');
   if (!can('mode_admin') || !canWrite() || !host.id) return null;
   const modes = HOST_MODES.includes(mode) ? HOST_MODES : [...HOST_MODES, mode];
   const apply = async () => {
     const body: Record<string, unknown> = { mode, protected: prot, reason: 'console host posture change' };
     if (autonomy && autonomy !== (host.agent_autonomy || '')) body.agent_autonomy = autonomy;
+    if (l7 !== (host.l7_inspect || '')) body.l7_inspect = l7;
     const res = await policyWrite('POST', `${hostPath(netId, host.id)}/mode`, body, { success: 'Host posture updated' });
     if (res) { refreshMeta(); refresh(); closeDrawer(); }
   };
@@ -35,6 +37,9 @@ export function PostureControl({ netId, host }: { netId: string; host: Host }) {
         <select aria-label="Agent autonomy" title="Agent autonomy" value={autonomy} onChange={e => setAutonomy(e.target.value)}>
           {!autonomy ? <option value="">autonomy: unchanged</option> : null}
           {HOST_AUTONOMY.map(a => <option key={a} value={a}>{'autonomy: ' + a}</option>)}
+        </select>
+        <select aria-label="L7 Inspect" title="L7 inspection (TPROXY) for enforce_whitelist" value={l7} onChange={e => setL7(e.target.value)}>
+          {HOST_L7_INSPECT.map(([v, label]) => <option key={v} value={v}>{'L7 inspect: ' + label}</option>)}
         </select>
         <button className="btn btn-sm btn-primary" onClick={() => void apply()}>Apply</button>
       </div>

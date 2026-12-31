@@ -907,7 +907,7 @@ func TestSeedStaticInventoryRespectsRuntimeOwnership(t *testing.T) {
 				if err := tx.SetHostProfile(ctx, "net-p", "ws-1", "Operator Name", "server", "operator notes", false, "test", now); err != nil {
 					return err
 				}
-				return tx.SetHostPosture(ctx, "net-p", "ws-lock", "observe", true, "none", now)
+				return tx.SetHostPosture(ctx, "net-p", "ws-lock", "observe", true, "none", "", now)
 			}); err != nil {
 				t.Fatal(err)
 			}

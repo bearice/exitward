@@ -101,7 +101,7 @@ func (s *Server) handleAgentPolicy(w http.ResponseWriter, r *http.Request) {
 	content := protocol.AgentPolicyContent{Hosts: make([]protocol.PolicyHost, 0, len(hosts)), AddressBindings: make([]protocol.PolicyAddressBinding, 0, len(addrs)), CIDRBindings: make([]protocol.PolicyCIDRBinding, 0, len(cidrs)), Rules: make([]protocol.PolicyRule, 0, len(rules)), MandatoryDenies: make([]protocol.PolicyMandatoryDeny, 0)}
 	present := map[string]bool{}
 	for _, h := range hosts {
-		content.Hosts = append(content.Hosts, protocol.PolicyHost{ID: h.ID, Role: h.Role, Mode: h.Mode, Protected: h.Protected})
+		content.Hosts = append(content.Hosts, protocol.PolicyHost{ID: h.ID, Role: h.Role, Mode: h.Mode, Protected: h.Protected, L7Inspect: h.L7Inspect})
 		present[h.ID] = true
 	}
 	for _, a := range addrs {

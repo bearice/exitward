@@ -9,6 +9,10 @@ export const PROTOS: [string, string][] = [['any', 'any'], ['tcp', 'tcp'], ['udp
 export const HOST_ROLES = ['unknown', 'workstation', 'mobile', 'server', 'infra', 'iot', 'container', 'vpn_client'];
 export const HOST_MODES = ['observe', 'warn', 'enforce_whitelist'];
 export const HOST_AUTONOMY = ['none', 'suggest_only', 'auto_low_risk'];
+// Phase 4 per-host optional TPROXY L7 inspection ('' inherits the gateway
+// nft-helper proxy.default_inspect).
+export const HOST_L7_INSPECT: [string, string][] = [['', 'Default'], ['none', 'None (DNS-only)'], ['tls_sni', 'TLS-SNI (TPROXY)']];
+export const l7InspectLabel = (v?: string) => (HOST_L7_INSPECT.find(([k]) => k === (v || '')) || [v || '', v || 'Default'])[1];
 export const ROLE_SECTIONS = ['server', 'infra', 'container', 'workstation', 'mobile', 'iot', 'vpn_client', 'unknown'];
 export const POLICY_ACTIONS = ['allow', 'deny', 'override_allow', 'log_only'];
 export const POLICY_MATCH_TYPES = ['exact_domain', 'suffix_domain', 'ip_cidr'];

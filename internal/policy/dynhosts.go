@@ -314,6 +314,10 @@ func planCreateHost(ctx context.Context, tx store.PolicyTx, req Request, pl *pla
 		}
 		rec.AgentAutonomy = cs.AgentAutonomy
 	}
+	if !validL7Inspect[cs.L7Inspect] {
+		return invalidf("l7_inspect must be empty (inherit gateway default), none, or tls_sni")
+	}
+	rec.L7Inspect = cs.L7Inspect
 	rec.Notes = strings.TrimSpace(cs.Notes)
 	if len(rec.Notes) > maxNotesLen {
 		return invalidf("notes exceed %d bytes", maxNotesLen)

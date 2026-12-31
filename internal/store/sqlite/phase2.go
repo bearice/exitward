@@ -85,7 +85,7 @@ func (p *policyTx) ConsumeNonce(ctx context.Context, nonce, principal, networkID
 	return nil
 }
 
-const sqliteHostCols = "id, network_id, display_name, role, mode, protected, agent_autonomy, notes, name_source, created_at, updated_at, context_json, context_version, context_updated_at, context_updated_by"
+const sqliteHostCols = "id, network_id, display_name, role, mode, protected, agent_autonomy, notes, name_source, created_at, updated_at, context_json, context_version, context_updated_at, context_updated_by, l7_inspect"
 
 func scanSQLiteHost(sc interface{ Scan(...any) error }) (*store.HostRecord, error) {
 	var h store.HostRecord
@@ -93,7 +93,7 @@ func scanSQLiteHost(sc interface{ Scan(...any) error }) (*store.HostRecord, erro
 	var cAt, uAt, ctxJSON string
 	var ctxAt sql.NullString
 	if err := sc.Scan(&h.ID, &h.NetworkID, &h.DisplayName, &h.Role, &h.Mode, &prot, &h.AgentAutonomy, &h.Notes, &h.NameSource, &cAt, &uAt,
-		&ctxJSON, &h.ContextVersion, &ctxAt, &h.ContextUpdatedBy); err != nil {
+		&ctxJSON, &h.ContextVersion, &ctxAt, &h.ContextUpdatedBy, &h.L7Inspect); err != nil {
 		return nil, err
 	}
 	h.Protected = prot == 1
@@ -149,14 +149,14 @@ func (p *policyTx) GetHost(ctx context.Context, networkID, hostID string) (*stor
 	return h, err
 }
 
-func (p *policyTx) SetHostPosture(ctx context.Context, networkID, hostID, mode string, protected bool, autonomy string, at time.Time) error {
+func (p *policyTx) SetHostPosture(ctx context.Context, networkID, hostID, mode string, protected bool, autonomy, l7Inspect string, at time.Time) error {
 	prot := 0
 	if protected {
 		prot = 1
 	}
 	res, err := p.tx.ExecContext(ctx, `
-		UPDATE hosts SET mode = ?, protected = ?, agent_autonomy = ?, mode_locked = 1, updated_at = ?
-		WHERE network_id = ? AND id = ?`, mode, prot, autonomy, store.FormatTime(at), networkID, hostID)
+		UPDATE hosts SET mode = ?, protected = ?, agent_autonomy = ?, l7_inspect = ?, mode_locked = 1, updated_at = ?
+		WHERE network_id = ? AND id = ?`, mode, prot, autonomy, l7Inspect, store.FormatTime(at), networkID, hostID)
 	if err != nil {
 		return err
 	}

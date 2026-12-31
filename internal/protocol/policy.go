@@ -45,6 +45,10 @@ type PolicyHost struct {
 	Role      string `json:"role"`
 	Mode      string `json:"mode"`
 	Protected bool   `json:"protected"`
+	// L7Inspect is the per-host optional TPROXY inspection selector ("" =
+	// inherit the gateway default, "none", "tls_sni"). omitempty keeps the
+	// canonical encoding (and every existing digest) unchanged when unset.
+	L7Inspect string `json:"l7_inspect,omitempty"`
 }
 
 type PolicyRule struct {

@@ -67,6 +67,27 @@ proxy:
   # listener). Every other local_cidrs destination stays rejected in output.
   # allowed_control_endpoints:
   #   - "192.0.2.10:8440"
+  # Phase 4: whether enforce_whitelist hosts whose l7_inspect is "" (inherit)
+  # are TPROXY-redirected. true (the default when omitted) keeps the Phase
+  # 3B/3C behaviour; false makes TPROXY strictly opt-in per host
+  # (l7_inspect: tls_sni). Hosts with l7_inspect: none are never redirected.
+  default_inspect: true
+
+# Phase 4 Layer 1: DNS-resolved dynamic FQDN allow sets. exitward-agent
+# (enforcement.dns_allow_sync) relays observed A/AAAA answers to
+# POST /v1/dns-allow; the helper re-verifies every answer against its own
+# verified signed bundle (enforce_whitelist client, active allow /
+# override_allow domain rule in scope, no mandatory domain deny, public
+# non-local destination) and adds per-host (src, dst[, proto[, port]])
+# tuples with a kernel timeout of clamp(ttl + grace_sec, min_ttl_sec,
+# max_ttl_sec), capped to the rule's own expiry. Works for any protocol /
+# port and with proxy.enabled false.
+dns_allow:
+  enabled: false
+  min_ttl_sec: 60
+  max_ttl_sec: 3600
+  grace_sec: 30
+  max_elements: 4096
 
 # Render, verify and record bundles without touching the kernel.
 dry_run: false

@@ -71,8 +71,26 @@ func famOf(p netip.Prefix) family {
 }
 
 type hostInfo struct {
-	id, role, mode string
-	prefixes       []netip.Prefix
+	id, role, mode, l7 string
+	prefixes           []netip.Prefix
+}
+
+// L7 inspection selectors carried by protocol.PolicyHost.L7Inspect.
+const (
+	L7InspectInherit = ""
+	L7InspectNone    = "none"
+	L7InspectTLSSNI  = "tls_sni"
+)
+
+// validL7Inspect reports whether v is a known l7_inspect selector.
+func validL7Inspect(v string) bool {
+	return v == L7InspectInherit || v == L7InspectNone || v == L7InspectTLSSNI
+}
+
+// tproxyInspected reports whether an enforce_whitelist host is additionally
+// TPROXY-redirected (Layer 2) given the gateway proxy.default_inspect.
+func tproxyInspected(l7 string, defaultInspect bool) bool {
+	return l7 == L7InspectTLSSNI || (l7 == L7InspectInherit && defaultInspect)
 }
 
 // elemSet collects set elements keyed by their rendered text; the value is
@@ -187,6 +205,7 @@ type ruleIn struct {
 type model struct {
 	hosts    map[string]*hostInfo
 	enforced [2][]netip.Prefix
+	tproxy   [2][]netip.Prefix // enforced hosts that also pass through TPROXY
 	known    [2][]netip.Prefix
 	deny     *tupleSets
 	allow    *tupleSets
@@ -312,10 +331,13 @@ func buildModel(rc RenderConfig, b *protocol.AgentPolicyBundle, now time.Time) (
 		default:
 			return nil, fmt.Errorf("host %s: invalid mode %q", h.ID, h.Mode)
 		}
+		if !validL7Inspect(h.L7Inspect) {
+			return nil, fmt.Errorf("host %s: invalid l7_inspect %q", h.ID, h.L7Inspect)
+		}
 		if m.hosts[h.ID] != nil {
 			return nil, fmt.Errorf("duplicate host id %q", h.ID)
 		}
-		m.hosts[h.ID] = &hostInfo{id: h.ID, role: h.Role, mode: h.Mode}
+		m.hosts[h.ID] = &hostInfo{id: h.ID, role: h.Role, mode: h.Mode, l7: h.L7Inspect}
 	}
 	for _, ab := range b.Content.AddressBindings {
 		if !hostIDRe.MatchString(ab.HostID) {
@@ -348,6 +370,9 @@ func buildModel(rc RenderConfig, b *protocol.AgentPolicyBundle, now time.Time) (
 			m.known[i] = append(m.known[i], p)
 			if h.mode == "enforce_whitelist" {
 				m.enforced[i] = append(m.enforced[i], p)
+				if tproxyInspected(h.l7, rc.Proxy.DefaultInspect) {
+					m.tproxy[i] = append(m.tproxy[i], p)
+				}
 			}
 		}
 	}
@@ -438,6 +463,31 @@ func (w *writer) set(name, typ, flags string, elems []string) {
 	}
 	w.line(1, "}")
 	w.elems += len(elems)
+}
+
+// dynSet declares an empty, kernel-timeout, size-bounded set that is only
+// populated at runtime (POST /v1/dns-allow element additions).
+func (w *writer) dynSet(name, typ string, size int) {
+	if !setRe.MatchString(name) {
+		panic("nfthelper: invalid set name " + name)
+	}
+	w.line(1, "set "+name+" {")
+	w.line(2, "type "+typ)
+	w.line(2, "flags timeout")
+	w.line(2, "size "+strconv.Itoa(size))
+	w.line(1, "}")
+}
+
+// DNSAllowKind is the tuple-set kind of the Phase 4 dynamic FQDN allow sets.
+const DNSAllowKind = "dns_allow"
+
+// dnsAllowSetDefs declares dns_allow_{,proto_,l4_}{v4,v6}.
+func (w *writer) dnsAllowSetDefs(size int) {
+	for _, f := range fams {
+		w.dynSet(DNSAllowKind+"_"+f.sfx, f.addrType+" . "+f.addrType, size)
+		w.dynSet(DNSAllowKind+"_proto_"+f.sfx, f.addrType+" . "+f.addrType+" . inet_proto", size)
+		w.dynSet(DNSAllowKind+"_l4_"+f.sfx, f.addrType+" . "+f.addrType+" . inet_proto . inet_service", size)
+	}
 }
 
 func prefixElems(ps []netip.Prefix) []string {
@@ -592,10 +642,17 @@ func Render(rc RenderConfig, b *protocol.AgentPolicyBundle, now time.Time) (*Rul
 	w.tupleSetDefs("deny", m.deny, false)
 	w.tupleSetDefs("override", m.override, true)
 	w.tupleSetDefs("allow", m.allow, true)
+	if rc.DNSAllow.Enabled {
+		w.dnsAllowSetDefs(rc.DNSAllow.MaxElements)
+	}
 	if rc.Proxy.Enabled {
 		local := splitPrefixes(rc.LocalCIDRs)
 		for _, f := range fams {
 			i := famIdx(f)
+			// tproxy_*: the enforce_whitelist subset that additionally passes
+			// through TPROXY L7 inspection (l7_inspect tls_sni, or "" with
+			// proxy.default_inspect). l7_inspect "none" hosts never do.
+			w.set("tproxy_"+f.sfx, f.addrType, intervalFlags, prefixElems(m.tproxy[i]))
 			w.set("proxy_deny_"+f.sfx, f.addrType, intervalFlags, prefixElems(append(append([]netip.Prefix(nil), m.denyDst[i]...), local[i]...)))
 		}
 	}
@@ -642,6 +699,14 @@ func Render(rc RenderConfig, b *protocol.AgentPolicyBundle, now time.Time) (*Rul
 		for _, mt := range tupleMatches("allow", f) {
 			w.line(2, mt+" accept")
 		}
+		if rc.DNSAllow.Enabled {
+			// Layer 1: helper-verified DNS answers, per (src, dst[, l4])
+			// tuple with kernel timeouts. Placed after every deny, so
+			// mandatory denies always win.
+			for _, mt := range tupleMatches(DNSAllowKind, f) {
+				w.line(2, mt+" accept")
+			}
+		}
 		w.line(2, e+" meta l4proto tcp reject with tcp reset")
 		w.line(2, e+" reject with icmpx type admin-prohibited")
 	}
@@ -656,7 +721,7 @@ func Render(rc RenderConfig, b *protocol.AgentPolicyBundle, now time.Time) (*Rul
 			w.line(2, "iifname != @lan_ifaces return")
 		}
 		for _, f := range fams {
-			w.line(2, f.kw+" saddr @enforced_"+f.sfx+" meta l4proto tcp socket transparent 1 "+mark+" accept")
+			w.line(2, f.kw+" saddr @tproxy_"+f.sfx+" meta l4proto tcp socket transparent 1 "+mark+" accept")
 		}
 		for _, f := range fams {
 			w.line(2, f.kw+" daddr @local_"+f.sfx+" return")
@@ -678,7 +743,7 @@ func Render(rc RenderConfig, b *protocol.AgentPolicyBundle, now time.Time) (*Rul
 		}
 		for _, f := range fams {
 			for _, p := range dports {
-				w.line(2, f.kw+" saddr @enforced_"+f.sfx+" tcp dport "+p.dport+" "+mark+" tproxy "+f.kw+" to "+f.loopback+":"+p.to+" accept")
+				w.line(2, f.kw+" saddr @tproxy_"+f.sfx+" tcp dport "+p.dport+" "+mark+" tproxy "+f.kw+" to "+f.loopback+":"+p.to+" accept")
 			}
 		}
 		w.line(1, "}")

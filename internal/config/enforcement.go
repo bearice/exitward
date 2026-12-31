@@ -26,6 +26,13 @@ type EnforcementConfig struct {
 	EvictMaxPerRun int `yaml:"evict_max_per_run"`
 	// EvictMaxTrackedFlows bounds the active egress flow table (default 65536).
 	EvictMaxTrackedFlows int `yaml:"evict_max_tracked_flows"`
+	// DNSAllowSync (Phase 4, default false) relays observed DNS A/AAAA
+	// answers of enforce_whitelist hosts (Suricata EVE DNS and dnstap) to
+	// the helper's POST /v1/dns-allow, which re-verifies them against its
+	// own signed bundle and feeds the dynamic FQDN allow sets (helper
+	// dns_allow.enabled). The tap is a bounded non-blocking queue: it never
+	// slows ingest or the spool.
+	DNSAllowSync bool `yaml:"dns_allow_sync"`
 }
 
 func (c *EnforcementConfig) ApplyDefaults() {
@@ -47,6 +54,9 @@ func (c EnforcementConfig) Validate(policySyncEnabled bool) error {
 	if !c.Enabled {
 		if c.EvictOnPolicyChange {
 			return errors.New("enforcement.evict_on_policy_change requires enforcement.enabled")
+		}
+		if c.DNSAllowSync {
+			return errors.New("enforcement.dns_allow_sync requires enforcement.enabled")
 		}
 		return nil
 	}

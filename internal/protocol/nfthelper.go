@@ -8,6 +8,13 @@ const (
 	NFTHelperStatusPath = "/v1/status"
 	NFTHelperStagePath  = "/v1/stage"
 	NFTHelperCommitPath = "/v1/commit"
+	// NFTHelperDNSAllowPath (Phase 4) feeds observed DNS answers into the
+	// helper's dynamic FQDN allow sets. The helper re-evaluates every
+	// observation against its own verified signed bundle.
+	NFTHelperDNSAllowPath = "/v1/dns-allow"
+	// NFTHelperDNSAllowMaxObservations / MaxAnswers bound one request.
+	NFTHelperDNSAllowMaxObservations = 1024
+	NFTHelperDNSAllowMaxAnswers      = 64
 	// NFTHelperMaxBody bounds every helper request and response body.
 	NFTHelperMaxBody = 16 << 20
 )
@@ -19,6 +26,8 @@ type NFTHelperStatus struct {
 	BundleSHA256        string `json:"bundle_sha256"`
 	Mode                string `json:"mode"` // bootstrap | active | dry_run
 	LastError           string `json:"last_error,omitempty"`
+	// DNSAllowActive counts live dynamic dns_allow set elements (Phase 4).
+	DNSAllowActive int `json:"dns_allow_active,omitempty"`
 }
 
 type NFTHelperStageResponse struct {
@@ -36,4 +45,34 @@ type NFTHelperCommitRequest struct {
 
 type NFTHelperError struct {
 	Error string `json:"error"`
+}
+
+// NFTHelperDNSAllowRequest carries DNS observations (client, qname, A/AAAA
+// answers). Nothing in it is trusted: it is only a hint about which
+// (client, destination IP) pairs the helper should evaluate.
+type NFTHelperDNSAllowRequest struct {
+	Observations []NFTHelperDNSObservation `json:"observations"`
+}
+
+type NFTHelperDNSObservation struct {
+	ClientIP string               `json:"client_ip"`
+	QName    string               `json:"qname"`
+	Answers  []NFTHelperDNSAnswer `json:"answers"`
+}
+
+type NFTHelperDNSAnswer struct {
+	IP     string `json:"ip"`
+	TTLSec int64  `json:"ttl_sec"`
+}
+
+// NFTHelperDNSAllowResponse reports what the helper did. Applied counts the
+// set elements added or refreshed; Rejected counts answers the helper
+// refused (unknown / non-enforced client, no matching allow rule, denied,
+// non-public or local IP, family mismatch, set full). Disabled is set when
+// dns_allow is off or no verified signed bundle is active (no-op).
+type NFTHelperDNSAllowResponse struct {
+	Applied  int    `json:"applied"`
+	Rejected int    `json:"rejected"`
+	Active   int    `json:"active"`
+	Disabled string `json:"disabled,omitempty"`
 }
