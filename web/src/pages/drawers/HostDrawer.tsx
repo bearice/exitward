@@ -11,7 +11,7 @@ import { Badge, EmptyState, ErrorBox, KV, Section, Skeleton, Tag, Tags, TimeAgo 
 import { useConsole } from '../../hooks/useConsole';
 import { useDrawers } from '../../hooks/useDrawers';
 import { useLoad } from '../../hooks/useLoad';
-import { PAGE_MAX } from '../../lib/constants';
+import { l7InspectLabel, PAGE_MAX } from '../../lib/constants';
 import { fmtAbs, fmtBytes, fmtNum } from '../../lib/format';
 import type { Baseline, ExternalSignal, Flow, Host, ReviewItem } from '../../types/api';
 import { BootstrapControl, InventoryControl, PostureControl } from './HostActions';
@@ -46,6 +46,7 @@ export function HostDrawer({ netId, hostId, known }: { netId: string; hostId: st
         {host.role ? <Badge text={host.role} cls="b-info" /> : null}
         {host.mode ? <Badge text={host.mode} /> : null}
         {host.protected ? <Badge text="protected" cls="b-high" /> : null}
+        {host.l7_inspect ? <Badge text={'L7: ' + l7InspectLabel(host.l7_inspect)} cls="b-info" /> : null}
       </div>
     </div>
   );
@@ -59,6 +60,7 @@ export function HostDrawer({ netId, hostId, known }: { netId: string; hostId: st
           ['Baselines', fmtNum(host.baseline_count)],
           ['Pending reviews', host.pending_reviews ? <Badge text={String(host.pending_reviews)} cls="b-high" /> : '0'],
           ['Agent autonomy', host.agent_autonomy || '—'],
+          ['L7 inspect', <span data-k="l7_inspect">{l7InspectLabel(host.l7_inspect)}</span>],
           !!host.notes && ['Notes', host.notes],
           (host.active_macs || []).length > 0 && ['Active MACs', list(host.active_macs)],
           (host.static_ips || []).length > 0 && ['Static IPs', list(host.static_ips)],

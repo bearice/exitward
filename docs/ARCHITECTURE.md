@@ -935,3 +935,148 @@ which is `degraded` while the two differ.
   representable in an `ip` dataset.
 - The coalescing memory is per server process (see above).
 
+
+## Phase 4: layered FQDN allow sets and optional per-host TPROXY inspection
+
+Phase 4 (issue #31) splits `enforce_whitelist` domain allowlisting into two
+composable layers. Earlier phases enforced domain rules only through the
+TPROXY TLS-SNI / HTTP proxy, so they covered only TCP/443 (and optionally
+TCP/80). Domain rules on any other port could not be enforced at all.
+
+| Layer | What it enforces | Requires |
+|---|---|---|
+| 1. DNS-resolved dynamic allow sets (base) | `allow` / `override_allow` `exact_domain` / `suffix_domain` rules on **any** protocol / port (`tcp/443`, `tcp/22`, `tcp/8883`, `udp/123`, ...), per host | helper `dns_allow.enabled`, agent `enforcement.dns_allow_sync` |
+| 2. TPROXY L7 inspection (opt-in per host) | additionally checks the TLS SNI (and HTTP Host) of TCP/443 (/80) | helper `proxy.enabled` |
+
+### Control plane: `hosts.l7_inspect` (migration `0014_host_l7_inspect`)
+
+`hosts.l7_inspect TEXT NOT NULL DEFAULT ''` (SQLite and PostgreSQL, additive)
+accepts only these values. Anything else is `ErrInvalid` / HTTP 400:
+
+- `""` (default): inherit the gateway's `proxy.default_inspect`. Existing
+  hosts and configs behave exactly as before.
+- `"none"`: Layer 1 only. The host is never redirected to TPROXY, even with
+  `proxy.enabled`.
+- `"tls_sni"`: Layer 1 plus Layer 2 TPROXY TLS-SNI inspection.
+
+It flows through `store.HostRecord`, both dialects' host CRUD
+(`CreateHost`, `SetHostPosture`, `GetHost`, `ListHosts`),
+`policy.HostPostureSpec.L7Inspect` (`*string`: nil leaves it unchanged, `""`
+resets it), `policy.HostCreateSpec`, REST `POST /api/v1/hosts/{net}/{host}/mode`,
+and the MCP tools `set_host_mode`, `create_host`, `get_host` and `list_hosts`.
+It also appears in the audit old/new values and in the console Host Posture
+form ("L7 Inspect: Default / None (DNS-only) / TLS-SNI (TPROXY)").
+
+`protocol.PolicyHost.L7Inspect` is `json:"l7_inspect,omitempty"`. Hosts that
+leave it unset keep the same canonical JSON, so every existing signed revision
+and agent bundle digest is unchanged. Setting it changes the policy content
+digest, so changing `l7_inspect` is `policy_changed = true` and publishes a new
+signed revision.
+
+### `exitward-nft-helper` rendering
+
+- `@enforced_v4` / `@enforced_v6` still hold **every** `enforce_whitelist` host
+  and drive `chain forward` enforcement.
+- `@tproxy_v4` / `@tproxy_v6` (rendered only with `proxy.enabled`) hold just
+  the enforced hosts where `l7_inspect == "tls_sni"`, or where
+  `l7_inspect == ""` and `proxy.default_inspect` is true. The latter defaults
+  to true when omitted. `chain prerouting` uses `@tproxy_*` for both the
+  `socket transparent 1` rule and the `tproxy` redirect rules, so `"none"`
+  hosts bypass TPROXY entirely and are enforced in `chain forward`.
+  `default_inspect: false` makes TPROXY strictly opt-in.
+- With `dns_allow.enabled`, six empty, size-bounded `flags timeout` sets are
+  declared: `dns_allow_v4` (`ipv4_addr . ipv4_addr`), `dns_allow_proto_v4`
+  (`... . inet_proto`), `dns_allow_l4_v4` (`... . inet_proto . inet_service`)
+  and the matching `_v6` sets (`size dns_allow.max_elements`). In
+  `chain forward` the three `@dns_allow_*` accepts come **after**
+  `@override_*`, the mandatory `@deny_*` drops, gateway DNS / local and the
+  static `@allow_*` accepts, and **before** the enforced default reject.
+  Mandatory denies therefore always win. `chain prerouting` never `return`s
+  on `@dns_allow_*`, so `@tproxy_*` hosts still get the L7 SNI check on top
+  of DNS allowlisting.
+
+### `POST /v1/dns-allow` (helper)
+
+The endpoint uses the same `SO_PEERCRED` listener and body cap as stage and
+commit. Requests are bounded to 1024 observations and 64 answers each, and
+unknown fields are refused, so agent-supplied verdicts cannot be smuggled in:
+`{observations: [{client_ip, qname, answers: [{ip, ttl_sec}]}]}`.
+
+The request is only a hint. The helper evaluates every answer itself against
+its **active verified signed bundle**. It returns `applied: 0` with
+`disabled` set while dns_allow is off, in bootstrap / blocked mode, or once
+the bundle has expired. For each answer the helper checks:
+
+1. `client_ip` binds strictly to one `enforce_whitelist` host H. The longest
+   binding prefix wins and an equally specific binding of another host is
+   ambiguous, so it is refused. A client is never matched to a different host.
+2. `qname` is normalized (`domain.Normalize`). The candidates are H's active,
+   unexpired `allow` / `override_allow` `exact_domain` / `suffix_domain` rules
+   (host / role / global scope). A suffix rule never matches the apex.
+3. An active mandatory domain deny matching (H, qname) shadows every plain
+   allow. This is the restrictive choice: a deny on any proto/port counts.
+   Only `override_allow` survives a deny, matching `eval` precedence.
+4. The answer IP is parsed strictly. The helper refuses zoned, IPv4-mapped,
+   non-public (private, CGNAT, loopback, link-local, multicast, unspecified,
+   `0/8`, `240/4`, non-`2000::/3`), `local_cidrs`, gateway and
+   mandatory-deny-IP destinations. The family must match the client's.
+5. `ttl = clamp(ttl_sec + grace_sec, min_ttl_sec, max_ttl_sec)`. If the rule
+   has `expires_at`, the ttl is capped to the rule's remaining lifetime, and
+   an expired rule is skipped.
+6. Each surviving (rule proto/port) maps onto one of the three precision sets.
+   For example, `tcp/443` gives
+   `add element inet exitward dns_allow_l4_v4 { 192.0.2.10 . 203.0.113.5 . 6 . 443 timeout 330s }`.
+   Elements are deduplicated, and an equal or shorter refresh is skipped. A
+   longer refresh uses `add` / `delete` / `add` in one transaction, so the
+   timeout is replaced atomically. Each set is bounded by `max_elements`.
+
+The helper keeps the remembered answers and live elements in memory. A
+commit recreates `table inet exitward`, so the helper re-evaluates every
+remembered answer against the **new** bundle, using its remaining DNS
+lifetime capped to the new rule's lifetime. The survivors are appended to the
+committed ruleset in the **same** nft transaction, so allowed flows see no
+gap. Revoked, re-scoped, denied or expired entries are dropped. If nft
+refuses the combined script, the helper applies the bare policy and the
+dynamic entries refill from later DNS answers. Falling back to strict
+bootstrap (expiry) clears all dynamic state. `GET /v1/status` reports
+`dns_allow_active`.
+
+Helper config (`configs/nft-helper.example.yaml`):
+
+```yaml
+proxy:
+  default_inspect: true   # omitted = true (Phase 3B/3C behaviour)
+dns_allow:
+  enabled: false
+  min_ttl_sec: 60         # 10..3600
+  max_ttl_sec: 3600       # min..86400
+  grace_sec: 30           # 0..600
+  max_elements: 4096      # 64..65535, per set
+```
+
+### Agent (`internal/agent/dnsallow.go`)
+
+`enforcement.dns_allow_sync` (default false; it requires `enforcement.enabled`)
+taps the collected `dns_observation` events from Suricata EVE DNS and from
+dnstap. The tap point is the moment they are staged, which happens exactly
+once per event. Events go into a bounded (4096) non-blocking queue: a full
+queue drops and counts, and never slows ingest or the spool. The agent keeps
+only observations with A/AAAA answers whose `client_ip` is currently an
+`enforce_whitelist` host in its own verified policy cache. This filter is
+purely an optimization. Batches go to `POST /v1/dns-allow` through
+`NFTClient` every 200 ms or 32 observations. The `dns_allow` adapter in
+`AgentHealth` reports relayed observations (`events_read`), drops and the
+last helper error.
+
+### Residual notes
+
+- Layer 1 trusts the DNS answer the client actually received, because
+  Suricata / dnstap observe it on the path. A client that uses a resolver the
+  agent cannot observe gets no dynamic entries (fail-closed). Gateway-only DNS
+  is already enforced for enforced hosts.
+- Shared-IP CDNs: allowing `api.example.com` on `tcp/443` also allows any
+  other name served from the same IP and port to that host, until the
+  element's timeout. Hosts that need name-level precision on TCP/443 should
+  use `l7_inspect: tls_sni`.
+- Dynamic state is in memory. A helper restart starts with empty sets, and
+  they refill as clients re-resolve.

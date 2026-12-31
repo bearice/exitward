@@ -132,6 +132,23 @@ func TestExampleConfigParses(t *testing.T) {
 	if cfg.Proxy.Enabled || cfg.EnforceMandatoryDeniesAllModes || cfg.SocketMode != "0660" || len(cfg.StrictBootstrapCIDRs) != 1 {
 		t.Fatalf("unexpected example defaults: %+v", cfg)
 	}
+	if cfg.Proxy.DefaultInspect == nil || !*cfg.Proxy.DefaultInspect || cfg.DNSAllow.Enabled || cfg.DNSAllow.MaxElements != 4096 || cfg.DNSAllow.GraceSec != 30 {
+		t.Fatalf("unexpected Phase 4 example values: %+v %+v", cfg.Proxy, cfg.DNSAllow)
+	}
+	zeroGrace := strings.Replace(body, "  grace_sec: 30", "  grace_sec: 0", 1)
+	if err := os.WriteFile(path, []byte(zeroGrace), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if c2, err := LoadConfig(path); err != nil || c2.DNSAllow.GraceSec != 0 {
+		t.Fatalf("explicit grace_sec 0 must be kept: %v %+v", err, c2)
+	}
+	badDNS := strings.Replace(body, "  max_elements: 4096", "  max_element: 4096", 1)
+	if err := os.WriteFile(path, []byte(badDNS), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadConfig(path); err == nil {
+		t.Fatal("dns_allow typo key must be rejected")
+	}
 	// Nested unknown keys are rejected too.
 	bad := strings.Replace(body, "  enable_http80: false", "  enable_http_80: false", 1)
 	if err := os.WriteFile(path, []byte(bad), 0o600); err != nil {
@@ -139,5 +156,29 @@ func TestExampleConfigParses(t *testing.T) {
 	}
 	if _, err := LoadConfig(path); err == nil {
 		t.Fatal("nested typo key must be rejected")
+	}
+}
+
+func TestConfigPhase4Defaults(t *testing.T) {
+	k := newTestKey(t)
+	c := testConfig(t, k)
+	if c.DNSAllow.Enabled || c.DNSAllow.MinTTLSec != 60 || c.DNSAllow.MaxTTLSec != 3600 || c.DNSAllow.GraceSec != 30 || c.DNSAllow.MaxElements != 4096 {
+		t.Fatalf("dns_allow defaults: %+v", c.DNSAllow)
+	}
+	for _, mut := range []func(*DNSAllowConfig){
+		func(d *DNSAllowConfig) { d.MinTTLSec = 5 },
+		func(d *DNSAllowConfig) { d.MinTTLSec = 3601 },
+		func(d *DNSAllowConfig) { d.MinTTLSec, d.MaxTTLSec = 120, 100 },
+		func(d *DNSAllowConfig) { d.MaxTTLSec = 86401 },
+		func(d *DNSAllowConfig) { d.GraceSec = -1 },
+		func(d *DNSAllowConfig) { d.GraceSec = 601 },
+		func(d *DNSAllowConfig) { d.MaxElements = 63 },
+		func(d *DNSAllowConfig) { d.MaxElements = 65536 },
+	} {
+		c := testConfig(t, k)
+		mut(&c.DNSAllow)
+		if err := c.Validate(); err == nil {
+			t.Errorf("dns_allow bounds must be enforced: %+v", c.DNSAllow)
+		}
 	}
 }

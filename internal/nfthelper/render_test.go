@@ -229,10 +229,10 @@ func TestRenderProxyChains(t *testing.T) {
 	wantLines(t, s,
 		"type filter hook prerouting priority mangle; policy accept;",
 		"iifname != @lan_ifaces return",
-		"ip saddr @enforced_v4 meta l4proto tcp socket transparent 1 "+mark+" accept",
-		"ip saddr @enforced_v4 tcp dport 443 "+mark+" tproxy ip to 127.0.0.1:15001 accept",
-		"ip6 saddr @enforced_v6 tcp dport 443 "+mark+" tproxy ip6 to [::1]:15001 accept",
-		"ip saddr @enforced_v4 tcp dport 80 "+mark+" tproxy ip to 127.0.0.1:15001 accept",
+		"ip saddr @tproxy_v4 meta l4proto tcp socket transparent 1 "+mark+" accept",
+		"ip saddr @tproxy_v4 tcp dport 443 "+mark+" tproxy ip to 127.0.0.1:15001 accept",
+		"ip6 saddr @tproxy_v6 tcp dport 443 "+mark+" tproxy ip6 to [::1]:15001 accept",
+		"ip saddr @tproxy_v4 tcp dport 80 "+mark+" tproxy ip to 127.0.0.1:15001 accept",
 		"ip saddr . ip daddr @deny_v4 return",
 		"tcp dport 15001 meta mark & 0x0000ff00 != 0x00000100 drop",
 		"type filter hook output priority filter - 5; policy accept;",
@@ -269,9 +269,9 @@ func TestRenderProxyChains(t *testing.T) {
 	}
 	s = mustRender(t, rc, makeBundle(k, renderFixture(k)))
 	wantLines(t, s,
-		"ip saddr @enforced_v4 tcp dport 80 "+mark+" tproxy ip to 127.0.0.1:15080 accept",
-		"ip6 saddr @enforced_v6 tcp dport 80 "+mark+" tproxy ip6 to [::1]:15080 accept",
-		"ip saddr @enforced_v4 tcp dport 443 "+mark+" tproxy ip to 127.0.0.1:15001 accept",
+		"ip saddr @tproxy_v4 tcp dport 80 "+mark+" tproxy ip to 127.0.0.1:15080 accept",
+		"ip6 saddr @tproxy_v6 tcp dport 80 "+mark+" tproxy ip6 to [::1]:15080 accept",
+		"ip saddr @tproxy_v4 tcp dport 443 "+mark+" tproxy ip to 127.0.0.1:15001 accept",
 		"tcp dport 15001 meta mark & 0x0000ff00 != 0x00000100 drop",
 		"tcp dport 15080 meta mark & 0x0000ff00 != 0x00000100 drop",
 	)
@@ -360,3 +360,124 @@ func TestRenderElementLimit(t *testing.T) {
 }
 
 func itoa(i int) string { return strconv.Itoa(i) }
+
+// TestRenderLayeredTProxySplit: @enforced_* holds every enforce_whitelist
+// host while @tproxy_* holds only those that additionally pass through
+// TPROXY (l7_inspect tls_sni, or "" with proxy.default_inspect); prerouting
+// interception keys off @tproxy_* so l7_inspect "none" hosts are enforced
+// purely in chain forward.
+func TestRenderLayeredTProxySplit(t *testing.T) {
+	k := newTestKey(t)
+	o := defaultOpts()
+	o.hosts = []protocol.PolicyHost{
+		{ID: "ws-inherit", Role: "workstation", Mode: "enforce_whitelist"},
+		{ID: "ws-none", Role: "workstation", Mode: "enforce_whitelist", L7Inspect: "none"},
+		{ID: "ws-sni", Role: "workstation", Mode: "enforce_whitelist", L7Inspect: "tls_sni"},
+		{ID: "iot-sni", Role: "iot", Mode: "observe", L7Inspect: "tls_sni"},
+	}
+	o.addrs = []protocol.PolicyAddressBinding{
+		{HostID: "ws-inherit", IP: "192.0.2.10", Source: "static"},
+		{HostID: "ws-none", IP: "192.0.2.11", Source: "static"},
+		{HostID: "ws-sni", IP: "192.0.2.12", Source: "static"},
+		{HostID: "ws-sni", IP: "2001:db8:1::12", Source: "static"},
+		{HostID: "iot-sni", IP: "192.0.2.13", Source: "static"},
+	}
+	cfg := testConfig(t, k)
+	cfg.FwmarkValue, cfg.FwmarkMask = 0x100, 0xff00
+	cfg.Proxy = ProxyConfig{Enabled: true, TProxyPort: 15001, ProxyUID: intp(991)}
+	rc, err := cfg.RenderConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !rc.Proxy.DefaultInspect {
+		t.Fatal("proxy.default_inspect must default to true")
+	}
+	set := func(name string, elems ...string) string {
+		return "set " + name + " {\n\t\ttype ipv4_addr\n\t\tflags interval; auto-merge\n\t\telements = {\n\t\t\t" + strings.Join(elems, ",\n\t\t\t") + "\n\t\t}\n"
+	}
+	s := mustRender(t, rc, makeBundle(k, o))
+	wantLines(t, s,
+		set("enforced_v4", "192.0.2.10", "192.0.2.11", "192.0.2.12"),
+		set("tproxy_v4", "192.0.2.10", "192.0.2.12"),
+		"set tproxy_v6 {\n\t\ttype ipv6_addr\n\t\tflags interval; auto-merge\n\t\telements = {\n\t\t\t2001:db8:1::12\n",
+		"ip saddr @tproxy_v4 meta l4proto tcp socket transparent 1",
+		"ip saddr @tproxy_v4 tcp dport 443 ",
+		"ip6 saddr @tproxy_v6 tcp dport 443 ",
+		// Forward enforcement still covers every enforced host.
+		"ip saddr @enforced_v4 meta l4proto tcp reject with tcp reset",
+	)
+	rejectLines(t, s, "ip saddr @enforced_v4 tcp dport 443", "ip saddr @enforced_v4 meta l4proto tcp socket", "dns_allow")
+
+	f := false
+	cfg.Proxy.DefaultInspect = &f
+	rc, _ = cfg.RenderConfig()
+	s = mustRender(t, rc, makeBundle(k, o))
+	wantLines(t, s, set("enforced_v4", "192.0.2.10", "192.0.2.11", "192.0.2.12"), set("tproxy_v4", "192.0.2.12"))
+
+	// Proxy disabled: no TPROXY sets or chains at all.
+	cfg.Proxy = ProxyConfig{}
+	rc, _ = cfg.RenderConfig()
+	s = mustRender(t, rc, makeBundle(k, o))
+	rejectLines(t, s, "tproxy", "chain prerouting")
+
+	o.hosts[0].L7Inspect = "sni"
+	if _, err := Render(rc, ptr(makeBundle(k, o)), testNow); err == nil || !strings.Contains(err.Error(), "l7_inspect") {
+		t.Fatalf("invalid l7_inspect must be refused: %v", err)
+	}
+}
+
+// TestRenderDNSAllowSets: dns_allow emits six empty timeout sets and the
+// forward accepts after every deny / override / static allow and before the
+// default reject; prerouting never returns on them so TPROXY hosts still get
+// the L7 check.
+func TestRenderDNSAllowSets(t *testing.T) {
+	k := newTestKey(t)
+	cfg := testConfig(t, k)
+	cfg.FwmarkValue, cfg.FwmarkMask = 0x100, 0xff00
+	cfg.Proxy = ProxyConfig{Enabled: true, TProxyPort: 15001, ProxyUID: intp(991)}
+	cfg.DNSAllow = DNSAllowConfig{Enabled: true, MaxElements: 2048}
+	rc, err := cfg.RenderConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := mustRender(t, rc, makeBundle(k, renderFixture(k)))
+	assertOwnsOnlyExitwardTable(t, s)
+	wantLines(t, s,
+		"set dns_allow_v4 {\n\t\ttype ipv4_addr . ipv4_addr\n\t\tflags timeout\n\t\tsize 2048\n\t}\n",
+		"set dns_allow_proto_v4 {\n\t\ttype ipv4_addr . ipv4_addr . inet_proto\n\t\tflags timeout\n\t\tsize 2048\n\t}\n",
+		"set dns_allow_l4_v4 {\n\t\ttype ipv4_addr . ipv4_addr . inet_proto . inet_service\n\t\tflags timeout\n\t\tsize 2048\n\t}\n",
+		"set dns_allow_v6 {\n\t\ttype ipv6_addr . ipv6_addr\n\t\tflags timeout\n\t\tsize 2048\n\t}\n",
+		"set dns_allow_proto_v6 {\n\t\ttype ipv6_addr . ipv6_addr . inet_proto\n",
+		"set dns_allow_l4_v6 {\n\t\ttype ipv6_addr . ipv6_addr . inet_proto . inet_service\n",
+		"ip saddr . ip daddr @dns_allow_v4 accept",
+		"ip saddr . ip daddr . meta l4proto @dns_allow_proto_v4 accept",
+		"ip saddr . ip daddr . meta l4proto . th dport @dns_allow_l4_v4 accept",
+		"ip6 saddr . ip6 daddr @dns_allow_v6 accept",
+		"ip6 saddr . ip6 daddr . meta l4proto @dns_allow_proto_v6 accept",
+		"ip6 saddr . ip6 daddr . meta l4proto . th dport @dns_allow_l4_v6 accept",
+	)
+	fwd := s[strings.Index(s, "chain forward {"):strings.Index(s, "chain prerouting {")]
+	pos := func(l string) int {
+		i := strings.Index(fwd, l)
+		if i < 0 {
+			t.Fatalf("forward missing %q", l)
+		}
+		return i
+	}
+	dns := pos("ip saddr . ip daddr @dns_allow_v4 accept")
+	for _, before := range []string{"@deny_v4 drop", "@deny_l4_v4 drop", "@override_v4 accept", "@allow_l4_v4 accept", "ip saddr @enforced_v4 udp dport 443 reject"} {
+		if pos(before) > dns {
+			t.Errorf("%q must precede the dns_allow accept", before)
+		}
+	}
+	if pos("ip saddr @enforced_v4 meta l4proto tcp reject with tcp reset") < pos("@dns_allow_l4_v4 accept") {
+		t.Error("dns_allow accepts must precede the default reject")
+	}
+	pre := s[strings.Index(s, "chain prerouting {"):]
+	rejectLines(t, pre, "dns_allow")
+
+	// Disabled (default): nothing dns_allow-related is rendered.
+	cfg.DNSAllow = DNSAllowConfig{}
+	rc, _ = cfg.RenderConfig()
+	rejectLines(t, mustRender(t, rc, makeBundle(k, renderFixture(k))), "dns_allow")
+}

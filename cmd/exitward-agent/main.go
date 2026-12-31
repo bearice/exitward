@@ -303,6 +303,16 @@ func main() {
 			}()
 		}
 	}
+	// Phase 4: relay DNS answers of enforce_whitelist hosts to the helper's
+	// dynamic FQDN allow sets (bounded, non-blocking tap of collected events).
+	var dnsAllowSyncer *agent.DNSAllowSyncer
+	if cfg.Enforcement.DNSAllowSync && nftClient != nil {
+		dnsAllowSyncer = agent.NewDNSAllowSyncer(nftClient, policySyncer, 0, 0, 0, time.Duration(cfg.Enforcement.TimeoutSec)*time.Second)
+		wg.Add(1)
+		go func() { defer wg.Done(); dnsAllowSyncer.Run(ctx, logger) }()
+		logger.Info("dns_allow relay enabled", "queue", agent.DefaultDNSAllowQueue, "batch", agent.DefaultDNSAllowBatch,
+			"flush_ms", agent.DefaultDNSAllowFlushEvery.Milliseconds())
+	}
 	if policySyncer != nil && (genCoordinator != nil || nftClient != nil) {
 		interval := time.Duration(cfg.PolicySync.SyncIntervalSec) * time.Second
 		wg.Add(1)
@@ -470,6 +480,9 @@ func main() {
 			if evictor != nil {
 				health.AdapterStatuses = append(health.AdapterStatuses, evictor.Adapter())
 			}
+			if dnsAllowSyncer != nil {
+				health.AdapterStatuses = append(health.AdapterStatuses, dnsAllowSyncer.Adapter())
+			}
 			if datasetExporter != nil {
 				health.AdapterStatuses = append(health.AdapterStatuses, datasetExporter.Adapter())
 			}
@@ -523,6 +536,9 @@ func main() {
 					if len(evs) > 0 {
 						staged = append(staged, evs...)
 						stagedBytes += evBytes
+						if dnsAllowSyncer != nil {
+							dnsAllowSyncer.Offer(evs)
+						}
 					}
 					hasMore = more
 					if n := fc.unencodableTotal(); n > lastUnencodable {

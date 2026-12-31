@@ -62,10 +62,49 @@ type Config struct {
 	FwmarkValue uint32 `yaml:"fwmark_value"`
 	FwmarkMask  uint32 `yaml:"fwmark_mask"`
 
-	StrictBootstrapCIDRs           []string    `yaml:"strict_bootstrap_cidrs"`
-	EnforceMandatoryDeniesAllModes bool        `yaml:"enforce_mandatory_denies_all_modes"`
-	Proxy                          ProxyConfig `yaml:"proxy"`
-	DryRun                         bool        `yaml:"dry_run"`
+	StrictBootstrapCIDRs           []string       `yaml:"strict_bootstrap_cidrs"`
+	EnforceMandatoryDeniesAllModes bool           `yaml:"enforce_mandatory_denies_all_modes"`
+	Proxy                          ProxyConfig    `yaml:"proxy"`
+	DNSAllow                       DNSAllowConfig `yaml:"dns_allow"`
+	DryRun                         bool           `yaml:"dry_run"`
+}
+
+// DNSAllow defaults and bounds (Phase 4 layered FQDN allow sets).
+const (
+	DefaultDNSAllowMinTTL      = 60
+	DefaultDNSAllowMaxTTL      = 3600
+	DefaultDNSAllowGrace       = 30
+	DefaultDNSAllowMaxElements = 4096
+)
+
+// DNSAllowConfig enables Layer 1 of Phase 4: dynamic kernel-timeout allow
+// sets fed by POST /v1/dns-allow. The helper re-evaluates every observation
+// against its own verified signed bundle; disabled by default.
+type DNSAllowConfig struct {
+	Enabled     bool `yaml:"enabled"`
+	MinTTLSec   int  `yaml:"min_ttl_sec"`
+	MaxTTLSec   int  `yaml:"max_ttl_sec"`
+	GraceSec    int  `yaml:"grace_sec"`
+	MaxElements int  `yaml:"max_elements"`
+	graceSet    bool
+}
+
+func (d *DNSAllowConfig) UnmarshalYAML(node *yaml.Node) error {
+	if err := checkKnownKeys(node, reflect.TypeOf(DNSAllowConfig{})); err != nil {
+		return err
+	}
+	type plain DNSAllowConfig
+	var v plain
+	if err := node.Decode(&v); err != nil {
+		return err
+	}
+	*d = DNSAllowConfig(v)
+	for i := 0; i+1 < len(node.Content); i += 2 {
+		if node.Content[i].Value == "grace_sec" {
+			d.graceSet = true
+		}
+	}
+	return nil
 }
 
 // ProxyConfig enables TPROXY interception of enforced TCP 443 (and optionally
@@ -85,6 +124,11 @@ type ProxyConfig struct {
 	// when the transparent proxy shares a UID with exitward-agent. Every
 	// other local_cidrs destination remains rejected by chain output.
 	AllowedControlEndpoints []string `yaml:"allowed_control_endpoints"`
+	// DefaultInspect (Phase 4) decides whether enforce_whitelist hosts whose
+	// l7_inspect is "" (inherit) are TPROXY-redirected. Omitted = true, which
+	// keeps the Phase 3B/3C behaviour; false makes TPROXY strictly opt-in for
+	// hosts with l7_inspect "tls_sni".
+	DefaultInspect *bool `yaml:"default_inspect"`
 }
 
 func (c *Config) UnmarshalYAML(node *yaml.Node) error {
@@ -171,6 +215,18 @@ func (c *Config) ApplyDefaults() {
 	}
 	if strings.TrimSpace(c.NFTPath) == "" {
 		c.NFTPath = defaultNFTPath()
+	}
+	if c.DNSAllow.MinTTLSec == 0 {
+		c.DNSAllow.MinTTLSec = DefaultDNSAllowMinTTL
+	}
+	if c.DNSAllow.MaxTTLSec == 0 {
+		c.DNSAllow.MaxTTLSec = DefaultDNSAllowMaxTTL
+	}
+	if c.DNSAllow.GraceSec == 0 && !c.DNSAllow.graceSet {
+		c.DNSAllow.GraceSec = DefaultDNSAllowGrace
+	}
+	if c.DNSAllow.MaxElements == 0 {
+		c.DNSAllow.MaxElements = DefaultDNSAllowMaxElements
 	}
 }
 
@@ -296,6 +352,16 @@ type RenderConfig struct {
 	FwmarkMask                     uint32
 	EnforceMandatoryDeniesAllModes bool
 	Proxy                          RenderProxy
+	DNSAllow                       RenderDNSAllow
+}
+
+// RenderDNSAllow is the validated dns_allow block.
+type RenderDNSAllow struct {
+	Enabled     bool
+	MinTTLSec   int
+	MaxTTLSec   int
+	GraceSec    int
+	MaxElements int
 }
 
 type RenderProxy struct {
@@ -305,6 +371,9 @@ type RenderProxy struct {
 	EnableHTTP80            bool
 	HTTPTProxyPort          int
 	AllowedControlEndpoints []netip.AddrPort
+	// DefaultInspect: enforce_whitelist hosts with l7_inspect "" are
+	// TPROXY-redirected (only meaningful when Enabled).
+	DefaultInspect bool
 }
 
 // RenderConfig parses and validates every network literal in the config.
@@ -354,13 +423,45 @@ func (c Config) RenderConfig() (RenderConfig, error) {
 			return rc, err
 		}
 		rc.Proxy = RenderProxy{Enabled: true, TProxyPort: c.Proxy.TProxyPort, ProxyUID: *c.Proxy.ProxyUID, EnableHTTP80: c.Proxy.EnableHTTP80,
-			HTTPTProxyPort: c.Proxy.HTTPTProxyPort, AllowedControlEndpoints: ctrlEps}
+			HTTPTProxyPort: c.Proxy.HTTPTProxyPort, AllowedControlEndpoints: ctrlEps, DefaultInspect: c.Proxy.DefaultInspect == nil || *c.Proxy.DefaultInspect}
 	} else if len(c.Proxy.AllowedControlEndpoints) > 0 {
 		if _, err := parseAddrPortList("proxy.allowed_control_endpoints", c.Proxy.AllowedControlEndpoints); err != nil {
 			return rc, err
 		}
 	}
+	if rc.DNSAllow, err = c.DNSAllow.render(); err != nil {
+		return rc, err
+	}
 	return rc, nil
+}
+
+// render validates the dns_allow bounds. Bounds are checked even while
+// disabled so that flipping enabled can never surface a latent typo.
+func (d DNSAllowConfig) render() (RenderDNSAllow, error) {
+	min, max, grace, n := d.MinTTLSec, d.MaxTTLSec, d.GraceSec, d.MaxElements
+	if min == 0 {
+		min = DefaultDNSAllowMinTTL
+	}
+	if max == 0 {
+		max = DefaultDNSAllowMaxTTL
+	}
+	if grace == 0 && !d.graceSet {
+		grace = DefaultDNSAllowGrace
+	}
+	if n == 0 {
+		n = DefaultDNSAllowMaxElements
+	}
+	switch {
+	case min < 10 || min > 3600:
+		return RenderDNSAllow{}, errors.New("dns_allow.min_ttl_sec must be in 10..3600")
+	case max < min || max > 86400:
+		return RenderDNSAllow{}, errors.New("dns_allow.max_ttl_sec must be in min_ttl_sec..86400")
+	case grace < 0 || grace > 600:
+		return RenderDNSAllow{}, errors.New("dns_allow.grace_sec must be in 0..600")
+	case n < 64 || n > 65535:
+		return RenderDNSAllow{}, errors.New("dns_allow.max_elements must be in 64..65535")
+	}
+	return RenderDNSAllow{Enabled: d.Enabled, MinTTLSec: min, MaxTTLSec: max, GraceSec: grace, MaxElements: n}, nil
 }
 
 func parseAddrPortList(field string, in []string) ([]netip.AddrPort, error) {

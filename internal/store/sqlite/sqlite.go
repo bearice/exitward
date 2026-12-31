@@ -512,7 +512,7 @@ func (s *Store) ListHosts(ctx context.Context, networkIDs []string, limit int) (
 	ph, args := inClause(networkIDs)
 	args = append(args, limit)
 	rows, err := s.readExec(ctx).QueryContext(ctx, `
-		SELECT h.id, h.network_id, h.display_name, h.role, h.mode, h.protected, h.agent_autonomy, h.notes, h.name_source, h.created_at, h.updated_at, h.context_version,
+		SELECT h.id, h.network_id, h.display_name, h.role, h.mode, h.protected, h.agent_autonomy, h.notes, h.name_source, h.created_at, h.updated_at, h.context_version, h.l7_inspect,
 		       (SELECT COUNT(*) FROM egress_baselines b WHERE b.network_id = h.network_id AND b.host_id = h.id) AS baseline_cnt,
 		       (SELECT COUNT(*) FROM review_items r WHERE r.network_id = h.network_id AND r.host_id = h.id AND r.status IN ('new','enriching','agent_triaged','needs_human')) AS pending_cnt
 		FROM hosts h
@@ -528,7 +528,7 @@ func (s *Store) ListHosts(ctx context.Context, networkIDs []string, limit int) (
 		var hs store.HostSummary
 		var prot int
 		var cAt, uAt string
-		if err := rows.Scan(&hs.ID, &hs.NetworkID, &hs.DisplayName, &hs.Role, &hs.Mode, &prot, &hs.AgentAutonomy, &hs.Notes, &hs.NameSource, &cAt, &uAt, &hs.ContextVersion, &hs.BaselineCount, &hs.PendingReviews); err != nil {
+		if err := rows.Scan(&hs.ID, &hs.NetworkID, &hs.DisplayName, &hs.Role, &hs.Mode, &prot, &hs.AgentAutonomy, &hs.Notes, &hs.NameSource, &cAt, &uAt, &hs.ContextVersion, &hs.L7Inspect, &hs.BaselineCount, &hs.PendingReviews); err != nil {
 			return nil, err
 		}
 		hs.Protected = prot == 1

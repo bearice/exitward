@@ -50,6 +50,10 @@ type HostRecord struct {
 	Protected     bool   `json:"protected"`
 	AgentAutonomy string `json:"agent_autonomy"`
 	Notes         string `json:"notes"`
+	// L7Inspect (migration 0014) selects optional per-host TPROXY L7
+	// inspection: "" inherits the gateway proxy.default_inspect, "none" is
+	// DNS-resolved allow sets only, "tls_sni" adds TPROXY TLS-SNI checks.
+	L7Inspect string `json:"l7_inspect,omitempty"`
 	// NameSource is who owns DisplayName: config | auto | dhcp | operator.
 	NameSource string    `json:"name_source,omitempty"`
 	CreatedAt  time.Time `json:"created_at"`

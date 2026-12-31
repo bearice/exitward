@@ -142,7 +142,7 @@ func (s *Server) phase2Tools(p *authz.Principal) []map[string]any {
 			"Pure dry-run: compute before/after effective-policy impact of a mutation (incl. indirect role/global/mode effects on protected hosts, moved_rules for merge_host). "+
 				"When requires_confirmation is true the result itself carries confirmation_token, confirmation_expires_at and operation_digest: then call the matching tool with the SAME arguments (incl. reason) plus confirmation_token. "+
 				"Host operations: merge_host uses merge{source_host_id,target_host_id}; update_host uses profile{host_id,display_name,role,protected,notes,expected_updated_at}; "+
-				"create_host uses create{host_id,display_name,role,mode,protected,agent_autonomy,ips,macs,cidrs,notes,context}; set_host_bindings uses bindings{host_id,ips,macs,cidrs,expected_updated_at}; "+
+				"create_host uses create{host_id,display_name,role,mode,protected,agent_autonomy,l7_inspect,ips,macs,cidrs,notes,context}; set_host_bindings uses bindings{host_id,ips,macs,cidrs,expected_updated_at}; "+
 				"delete_host uses delete{host_id,expected_updated_at,expected_state_version} and always requires confirmation (delete_impact lists the exact rows removed). "+
 				"Desired policy only; enforcement activates in Phase 3.",
 			map[string]any{
@@ -201,13 +201,14 @@ func (s *Server) phase2Tools(p *authz.Principal) []map[string]any {
 			[]string{"network_id", "rule_id"}))
 	}
 	if p.HasCapability(authz.CapModeAdmin) {
-		tools = append(tools, toolDef("set_host_mode", "Change a host's mode, protected flag, or agent_autonomy (protected hosts require two-step confirmation).",
+		tools = append(tools, toolDef("set_host_mode", "Change a host's mode, protected flag, agent_autonomy, or l7_inspect (protected hosts require two-step confirmation). l7_inspect: \"\" inherits the gateway proxy.default_inspect, \"none\" = DNS-resolved allow sets only (never TPROXY), \"tls_sni\" = DNS allow sets plus TPROXY TLS-SNI inspection.",
 			withWriteProps(map[string]any{
 				"network_id":     map[string]any{"type": "string"},
 				"host_id":        map[string]any{"type": "string"},
 				"mode":           map[string]any{"type": "string", "enum": []string{"observe", "warn", "enforce_whitelist"}},
 				"protected":      map[string]any{"type": "boolean"},
 				"agent_autonomy": map[string]any{"type": "string", "enum": []string{"none", "suggest_only", "auto_low_risk"}},
+				"l7_inspect":     l7InspectProp(),
 			}), []string{"network_id", "host_id"}))
 		tools = append(tools, toolDef("merge_host", "Merge an auto-created unknown-*, mac-* or Kubernetes workload k8s-* host (bindings, baselines, reviews, flows, DNS, signals, host-scoped rules) into another host in the same network, then delete it. Audited; protected source hosts are refused.",
 			withWriteProps(map[string]any{
@@ -254,6 +255,12 @@ func profileProps() map[string]any {
 	return props
 }
 
+// l7InspectProp is the shared JSON schema of the per-host l7_inspect selector.
+func l7InspectProp() map[string]any {
+	return map[string]any{"type": "string", "enum": []string{"", "none", "tls_sni"},
+		"description": "optional per-host TPROXY L7 inspection: \"\" = inherit gateway default, none = DNS-only, tls_sni = TPROXY TLS-SNI"}
+}
+
 func createHostProps() map[string]any {
 	return map[string]any{
 		"host_id":        map[string]any{"type": "string", "pattern": "^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$"},
@@ -262,6 +269,7 @@ func createHostProps() map[string]any {
 		"mode":           map[string]any{"type": "string", "enum": []string{"observe", "warn", "enforce_whitelist"}},
 		"protected":      map[string]any{"type": "boolean"},
 		"agent_autonomy": map[string]any{"type": "string", "enum": []string{"none", "suggest_only", "auto_low_risk"}},
+		"l7_inspect":     l7InspectProp(),
 		"ips":            strListDesc("static IPv4/IPv6 addresses"),
 		"macs":           strListDesc("48-bit unicast MACs owned by this host"),
 		"cidrs":          strListDesc("CIDR-mapped prefixes (canonicalized to the masked network)"),
@@ -450,18 +458,19 @@ func (s *Server) executePhase2Tool(ctx context.Context, p *authz.Principal, name
 			return nil, true, err
 		}
 		var a struct {
-			NetworkID     string `json:"network_id"`
-			HostID        string `json:"host_id"`
-			Mode          string `json:"mode"`
-			Protected     *bool  `json:"protected"`
-			AgentAutonomy string `json:"agent_autonomy"`
+			NetworkID     string  `json:"network_id"`
+			HostID        string  `json:"host_id"`
+			Mode          string  `json:"mode"`
+			Protected     *bool   `json:"protected"`
+			AgentAutonomy string  `json:"agent_autonomy"`
+			L7Inspect     *string `json:"l7_inspect"`
 			writeArgs
 		}
 		if err := strictUnmarshal(raw, &a); err != nil {
 			return nil, true, err
 		}
 		req := policy.Request{Operation: policy.OpSetHostMode, NetworkID: a.NetworkID, Host: &policy.HostPostureSpec{
-			HostID: a.HostID, Mode: a.Mode, Protected: a.Protected, AgentAutonomy: a.AgentAutonomy,
+			HostID: a.HostID, Mode: a.Mode, Protected: a.Protected, AgentAutonomy: a.AgentAutonomy, L7Inspect: a.L7Inspect,
 		}}
 		a.writeArgs.apply(&req)
 		res, err := s.policy.Apply(ctx, p, req)

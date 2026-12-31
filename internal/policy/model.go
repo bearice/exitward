@@ -116,6 +116,10 @@ type HostPostureSpec struct {
 	Mode          string `json:"mode,omitempty"`
 	Protected     *bool  `json:"protected,omitempty"`
 	AgentAutonomy string `json:"agent_autonomy,omitempty"`
+	// L7Inspect, when non-nil, sets the per-host optional TPROXY inspection
+	// selector: "" (inherit the gateway proxy.default_inspect), "none" or
+	// "tls_sni". nil leaves it unchanged.
+	L7Inspect *string `json:"l7_inspect,omitempty"`
 }
 
 // HostMergeSpec folds an observed (unknown-* / mac-*) or Kubernetes workload
@@ -145,6 +149,7 @@ type HostCreateSpec struct {
 	Mode          string           `json:"mode,omitempty"`
 	Protected     bool             `json:"protected,omitempty"`
 	AgentAutonomy string           `json:"agent_autonomy,omitempty"`
+	L7Inspect     string           `json:"l7_inspect,omitempty"`
 	IPs           []string         `json:"ips,omitempty"`
 	MACs          []string         `json:"macs,omitempty"`
 	CIDRs         []string         `json:"cidrs,omitempty"`
@@ -192,6 +197,7 @@ var (
 	validRoles     = map[string]bool{"server": true, "workstation": true, "mobile": true, "infra": true, "iot": true, "container": true, "vpn_client": true, "unknown": true}
 	validModes     = map[string]bool{"observe": true, "warn": true, "enforce_whitelist": true}
 	validAutonomy  = map[string]bool{"none": true, "suggest_only": true, "auto_low_risk": true}
+	validL7Inspect = map[string]bool{"": true, "none": true, "tls_sni": true}
 	validActions   = map[string]bool{"allow": true, "deny": true, "override_allow": true, "log_only": true}
 	validMatchType = map[string]bool{"exact_domain": true, "suffix_domain": true, "ip_cidr": true}
 	validProtos    = map[string]bool{"any": true, "tcp": true, "udp": true, "icmp": true, "icmpv6": true}
@@ -294,7 +300,7 @@ func HostContext(h store.HostRecord) eval.HostContext {
 func buildContent(hosts []store.HostRecord, rules []store.PolicyRuleRecord, now time.Time) protocol.PolicyContent {
 	c := protocol.PolicyContent{Hosts: make([]protocol.PolicyHost, 0, len(hosts)), Rules: make([]protocol.PolicyRule, 0, len(rules))}
 	for _, h := range hosts {
-		c.Hosts = append(c.Hosts, protocol.PolicyHost{ID: h.ID, Role: h.Role, Mode: h.Mode, Protected: h.Protected})
+		c.Hosts = append(c.Hosts, protocol.PolicyHost{ID: h.ID, Role: h.Role, Mode: h.Mode, Protected: h.Protected, L7Inspect: h.L7Inspect})
 	}
 	for _, r := range rules {
 		if !r.IsActiveAt(now) {

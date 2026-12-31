@@ -141,6 +141,16 @@ func (c *NFTClient) Commit(ctx context.Context, stage *protocol.NFTHelperStageRe
 	return &st, nil
 }
 
+// DNSAllow relays DNS observations to the helper's POST /v1/dns-allow. The
+// helper re-evaluates every answer independently.
+func (c *NFTClient) DNSAllow(ctx context.Context, req protocol.NFTHelperDNSAllowRequest) (*protocol.NFTHelperDNSAllowResponse, error) {
+	var resp protocol.NFTHelperDNSAllowResponse
+	if err := c.do(ctx, http.MethodPost, protocol.NFTHelperDNSAllowPath, req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
 // Push stages env and commits exactly the ruleset digest the helper rendered.
 func (c *NFTClient) Push(ctx context.Context, env protocol.AgentPolicyEnvelope) (*protocol.NFTHelperStatus, error) {
 	stage, err := c.Stage(ctx, env)

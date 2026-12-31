@@ -37,6 +37,8 @@ export interface Host {
   mode?: string;
   protected?: boolean;
   agent_autonomy?: string;
+  /** '' / absent = inherit gateway default; 'none' = DNS-only; 'tls_sni' = TPROXY TLS-SNI. */
+  l7_inspect?: string;
   active_ips?: string[];
   active_macs?: string[];
   static_ips?: string[];

@@ -157,6 +157,13 @@ enforcement:
   evict_on_policy_change: false
   evict_max_per_run: 256
   evict_max_tracked_flows: 65536
+  # Phase 4 (default false): relay observed DNS A/AAAA answers (Suricata EVE
+  # DNS and dnstap) of enforce_whitelist hosts to the helper's
+  # POST /v1/dns-allow, which re-verifies each answer against its own signed
+  # bundle and adds per-host kernel-timeout allow tuples (needs the helper's
+  # dns_allow.enabled). Bounded non-blocking queue, batched every 200ms or
+  # 32 observations; counters appear as adapter "dns_allow".
+  dns_allow_sync: false
 
 # Optional Phase 3C transparent TLS-SNI proxy (disabled by default). Requires
 # policy_sync.enabled; with enforcement.enabled the agent performs a

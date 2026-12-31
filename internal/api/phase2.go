@@ -500,6 +500,8 @@ type hostModeBody struct {
 	Mode          string `json:"mode"`
 	Protected     *bool  `json:"protected"`
 	AgentAutonomy string `json:"agent_autonomy"`
+	// L7Inspect: absent = unchanged; "" = inherit gateway default; "none" | "tls_sni".
+	L7Inspect *string `json:"l7_inspect"`
 	writeMeta
 }
 
@@ -515,7 +517,7 @@ func (s *Server) handleSetHostMode(w http.ResponseWriter, r *http.Request) {
 	req := policy.Request{
 		Operation: policy.OpSetHostMode,
 		NetworkID: r.PathValue("network_id"),
-		Host:      &policy.HostPostureSpec{HostID: r.PathValue("host_id"), Mode: body.Mode, Protected: body.Protected, AgentAutonomy: body.AgentAutonomy},
+		Host:      &policy.HostPostureSpec{HostID: r.PathValue("host_id"), Mode: body.Mode, Protected: body.Protected, AgentAutonomy: body.AgentAutonomy, L7Inspect: body.L7Inspect},
 	}
 	body.writeMeta.apply(r, &req)
 	s.applyAndRespond(w, r, p, req, http.StatusOK)

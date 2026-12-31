@@ -362,14 +362,23 @@ func (s *Service) buildPlan(ctx context.Context, tx store.PolicyTx, p *authz.Pri
 			}
 			next.AgentAutonomy = hs.AgentAutonomy
 		}
+		if hs.L7Inspect != nil {
+			if !validL7Inspect[*hs.L7Inspect] {
+				return nil, invalidf("l7_inspect must be empty (inherit gateway default), none, or tls_sni")
+			}
+			next.L7Inspect = *hs.L7Inspect
+		}
 		next.UpdatedAt = now
 		pl.hostChange = &next
 		pl.after = pl.after.withHost(next)
 		pl.hostScoped = cur.ID
 		pl.auditAct, pl.targetRef = OpSetHostMode, "host:"+cur.ID
-		pl.oldValue = map[string]any{"mode": cur.Mode, "protected": cur.Protected, "agent_autonomy": cur.AgentAutonomy}
-		pl.newValue = map[string]any{"mode": next.Mode, "protected": next.Protected, "agent_autonomy": next.AgentAutonomy}
+		pl.oldValue = map[string]any{"mode": cur.Mode, "protected": cur.Protected, "agent_autonomy": cur.AgentAutonomy, "l7_inspect": cur.L7Inspect}
+		pl.newValue = map[string]any{"mode": next.Mode, "protected": next.Protected, "agent_autonomy": next.AgentAutonomy, "l7_inspect": next.L7Inspect}
 		pl.summary = fmt.Sprintf("host %s mode %s->%s protected %t->%t", cur.ID, cur.Mode, next.Mode, cur.Protected, next.Protected)
+		if cur.L7Inspect != next.L7Inspect {
+			pl.summary += fmt.Sprintf(" l7_inspect %q->%q", cur.L7Inspect, next.L7Inspect)
+		}
 
 	case OpResolveReview:
 		if err := s.planReview(ctx, tx, p, req, pl, now); err != nil {
@@ -757,7 +766,7 @@ func (s *Service) Apply(ctx context.Context, p *authz.Principal, req Request) (*
 			}
 		}
 		if h := pl.hostChange; h != nil {
-			if err := tx.SetHostPosture(ctx, req.NetworkID, h.ID, h.Mode, h.Protected, h.AgentAutonomy, now); err != nil {
+			if err := tx.SetHostPosture(ctx, req.NetworkID, h.ID, h.Mode, h.Protected, h.AgentAutonomy, h.L7Inspect, now); err != nil {
 				return err
 			}
 		}

@@ -227,7 +227,7 @@ type PolicyTx interface {
 	GetHost(ctx context.Context, networkID, hostID string) (*HostRecord, error)
 	ListHostBaselines(ctx context.Context, networkID, hostID string) ([]BaselineRecord, error)
 	ListHostActiveReviews(ctx context.Context, networkID, hostID string) ([]ReviewItemRecord, error)
-	SetHostPosture(ctx context.Context, networkID, hostID, mode string, protected bool, autonomy string, at time.Time) error
+	SetHostPosture(ctx context.Context, networkID, hostID, mode string, protected bool, autonomy, l7Inspect string, at time.Time) error
 	// SetHostProfile sets operator-owned display_name/role/notes (name_source=operator)
 	// and advances updated_at. A notes change also advances context_version
 	// (and context_updated_at/by): notes are shared with the host context

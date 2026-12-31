@@ -146,4 +146,29 @@ describe('Host Detail drawer', () => {
     expect(confirmed.body).toMatchObject({ confirmation_token: 'bs-tok', expected_candidate_digest: 'sel-digest' });
     expect(confirmed.headers['Idempotency-Key']).toBe(commit.headers['Idempotency-Key']);
   });
+
+  it('shows l7_inspect and submits an L7 Inspect change with set_host_mode', async () => {
+    const api = open({ 'POST /api/v1/hosts/net-a/ws-1/mode': { summary: 'ok', policy_changed: true } },
+      { ...HOST, mode: 'enforce_whitelist', l7_inspect: 'none' });
+    const drawer = await screen.findByTestId('host-drawer');
+    expect(drawer.querySelector('[data-k="l7_inspect"]')).toHaveTextContent('None (DNS-only)');
+    expect(screen.getByText('L7: None (DNS-only)')).toBeInTheDocument();
+    const sel = screen.getByLabelText('L7 Inspect') as HTMLSelectElement;
+    expect(sel.value).toBe('none');
+    expect([...sel.options].map(o => o.value)).toEqual(['', 'none', 'tls_sni']);
+    await userEvent.selectOptions(sel, 'tls_sni');
+    await userEvent.click(screen.getByRole('button', { name: 'Apply' }));
+    await waitFor(() => expect(api.find('POST', '/api/v1/hosts/net-a/ws-1/mode')).toHaveLength(1));
+    expect(api.find('POST', '/api/v1/hosts/net-a/ws-1/mode')[0].body).toMatchObject({ mode: 'enforce_whitelist', l7_inspect: 'tls_sni' });
+  });
+
+  it('defaults l7_inspect to the gateway default and omits it when unchanged', async () => {
+    const api = open({ 'POST /api/v1/hosts/net-a/ws-1/mode': { summary: 'ok' } });
+    const drawer = await screen.findByTestId('host-drawer');
+    expect(drawer.querySelector('[data-k="l7_inspect"]')).toHaveTextContent('Default');
+    expect((screen.getByLabelText('L7 Inspect') as HTMLSelectElement).value).toBe('');
+    await userEvent.click(screen.getByRole('button', { name: 'Apply' }));
+    await waitFor(() => expect(api.find('POST', '/api/v1/hosts/net-a/ws-1/mode')).toHaveLength(1));
+    expect(api.find('POST', '/api/v1/hosts/net-a/ws-1/mode')[0].body).not.toHaveProperty('l7_inspect');
+  });
 });

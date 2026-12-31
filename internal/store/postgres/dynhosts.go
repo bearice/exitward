@@ -81,11 +81,11 @@ func (p *policyTx) CreateHost(ctx context.Context, h store.HostRecord, by string
 	}
 	tag, err := p.tx.Exec(ctx, `
 		INSERT INTO hosts (id, network_id, display_name, role, mode, protected, agent_autonomy, notes, name_source, created_at, updated_at,
-			context_json, context_version, context_updated_at, context_updated_by)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'operator', $9, $10, $11, $12, $13, $14)
+			context_json, context_version, context_updated_at, context_updated_by, l7_inspect)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'operator', $9, $10, $11, $12, $13, $14, $15)
 		ON CONFLICT (network_id, id) DO NOTHING`,
 		h.ID, h.NetworkID, h.DisplayName, h.Role, h.Mode, h.Protected, h.AgentAutonomy, h.Notes,
-		h.CreatedAt.UTC(), h.UpdatedAt.UTC(), ctxJSON, ver, updAt, updBy)
+		h.CreatedAt.UTC(), h.UpdatedAt.UTC(), ctxJSON, ver, updAt, updBy, h.L7Inspect)
 	if err != nil {
 		return err
 	}
