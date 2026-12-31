@@ -51,6 +51,9 @@ type Config struct {
 	// EmitNew says) so Phase 3D enforcement can track active tuples for
 	// eviction. It runs on the receive goroutine and must not block.
 	Observer func(Flow)
+	// LossPolicy decides when lost notifications are material relative to
+	// events seen (zero fields: adapterhealth.DefaultLossPolicy).
+	LossPolicy adapterhealth.ErrorPolicy
 }
 
 // Deleter evicts a conntrack entry identified by its original-direction
@@ -77,7 +80,7 @@ type Watcher struct {
 	lastErr     string
 	startCache  map[uint32]time.Time
 	createdAt   time.Time
-	dropWin     *adapterhealth.Counter
+	dropWin     *adapterhealth.ErrorRate
 }
 
 // NewWatcher validates cfg and applies defaults.
@@ -157,12 +160,13 @@ func (w *Watcher) setLastError(err error) {
 }
 
 // Status reports the conntrack_netlink adapter health: "error" while the last
-// socket operation failed, "degraded" once any notification was lost, else "ok".
+// socket operation failed, "degraded" while notification loss is material, else "ok".
 func (w *Watcher) Status() protocol.Adapter { return w.StatusAt(time.Now()) }
 
 // StatusAt reports "error" on socket failure, "degraded" while lost
-// notifications (ENOBUFS overruns or queue overflow) rose within the last
-// 10 minutes, else "ok". Drops stays cumulative.
+// notifications (ENOBUFS overruns or queue overflow) are material within the
+// window (default at least 3 and 0.5% of events in 10 minutes), else "ok".
+// Drops stays cumulative.
 func (w *Watcher) StatusAt(now time.Time) protocol.Adapter {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -176,11 +180,10 @@ func (w *Watcher) StatusAt(now time.Time) protocol.Adapter {
 		Counters:   map[string]int64{"kernel_drops": w.kernelDrops, "queue_drops": w.queueDrops},
 	}
 	if w.dropWin == nil {
-		w.dropWin = adapterhealth.NewCounter(adapterhealth.DefaultCounterWindow, w.createdAt)
+		w.dropWin = adapterhealth.NewErrorRate(w.cfg.LossPolicy.WithDefaults(adapterhealth.DefaultLossPolicy), w.createdAt)
 	}
-	if n := w.dropWin.Observe(now, drops); n > 0 {
-		adapterhealth.Worsen(&a, adapterhealth.StatusDegraded,
-			fmt.Sprintf("lost %d notifications in the last %s", n, adapterhealth.Dur(adapterhealth.DefaultCounterWindow)))
+	if reason, bad := w.dropWin.Check(now, drops, w.eventsRead+drops, "lost notifications"); bad {
+		adapterhealth.Worsen(&a, adapterhealth.StatusDegraded, reason)
 	}
 	if w.lastErr != "" {
 		adapterhealth.Worsen(&a, adapterhealth.StatusError, "")

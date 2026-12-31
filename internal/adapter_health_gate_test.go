@@ -173,10 +173,12 @@ func runAdapterHealthGate(t *testing.T, st store.Store) {
 	// (Re-arming after recovery is covered by correlator unit tests; here
 	// it would collide with the hourly dedup bucket of step 2.)
 
-	// 6. Spool backlog replays (old reports) never alert.
+	// 6. Spool backlog replays (old relative to the agent's fresh reports)
+	// never alert.
 	srv.Close()
 	srv = newServer()
 	ingest = srv.URL + "/api/v1/ingest"
+	send(dnstapHealth(time.Now().UTC(), "ok", ""))
 	send(dnstapHealth(now.Add(-2*time.Hour), "ok", ""))
 	send(dnstapHealth(now.Add(-2*time.Hour+time.Second), "error", "x"))
 	send(dnstapHealth(now.Add(-time.Hour), "error", "x"))

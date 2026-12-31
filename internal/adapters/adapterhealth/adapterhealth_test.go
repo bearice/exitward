@@ -10,29 +10,72 @@ import (
 
 var t0 = time.Date(2026, 12, 31, 0, 0, 0, 0, time.UTC)
 
-func TestCounterRecentIncreaseDecaysAndHandlesReset(t *testing.T) {
-	c := NewCounter(10*time.Minute, t0)
-	if n := c.Observe(t0.Add(time.Minute), 0); n != 0 {
-		t.Fatalf("no increase: got %d", n)
+func TestErrorRateIsolatedErrorsStayOK(t *testing.T) {
+	r := NewErrorRate(DefaultMalformedPolicy, t0)
+	// The lynx case: 19 parse errors over many hours of EVE lines.
+	for h := 1; h <= 10; h++ {
+		if reason, bad := r.Check(t0.Add(time.Duration(h)*time.Hour), int64(2*h), int64(h)*500_000, "parse errors"); bad {
+			t.Fatalf("hour %d: isolated errors degraded: %s", h, reason)
+		}
 	}
-	if n := c.Observe(t0.Add(2*time.Minute), 3); n != 3 {
-		t.Fatalf("rise: got %d", n)
+	// A burst below the minimum count, even at 100% of a quiet source.
+	r2 := NewErrorRate(DefaultMalformedPolicy, t0)
+	if _, bad := r2.Check(t0.Add(time.Minute), 19, 19, "x"); bad {
+		t.Fatal("below MinCount must stay ok")
 	}
-	if n := c.Observe(t0.Add(9*time.Minute), 3); n != 3 {
-		t.Fatalf("still inside window: got %d", n)
+	// A mostly failing source degrades once it reaches the minimum.
+	reason, bad := r2.Check(t0.Add(2*time.Minute), 25, 26, "malformed input")
+	if !bad || !strings.Contains(reason, "malformed input: 25 of 26") {
+		t.Fatalf("mostly failing: %v %q", bad, reason)
 	}
-	if n := c.Observe(t0.Add(13*time.Minute), 3); n != 0 {
-		t.Fatalf("window passed without new increase must recover: got %d", n)
+	// Recovers once the window slides past the errors.
+	if _, bad := r2.Check(t0.Add(13*time.Minute), 25, 5000, "x"); bad {
+		t.Fatal("must recover")
 	}
-	if n := c.Observe(t0.Add(14*time.Minute), 5); n != 2 {
-		t.Fatalf("new rise counts only the delta: got %d", n)
+	// Many errors that are a small share of heavy traffic stay ok.
+	if _, bad := r2.Check(t0.Add(14*time.Minute), 125, 105_000, "x"); bad {
+		t.Fatal("100 of 100000 is below 5%")
 	}
-	// A lower value is a reset: everything since the reset counts.
-	if n := c.Observe(t0.Add(15*time.Minute), 1); n != 1 {
-		t.Fatalf("reset: got %d", n)
+	// A counter reset (restart) is not a negative rate.
+	if e, n := r2.Observe(t0.Add(15*time.Minute), 1, 10); e != 1 || n != 10 {
+		t.Fatalf("reset: %d %d", e, n)
 	}
-	if n := c.Observe(t0.Add(30*time.Minute), 1); n != 0 {
-		t.Fatalf("reset ages out: got %d", n)
+}
+
+func TestErrorPolicyDefaults(t *testing.T) {
+	p := ErrorPolicy{MinCount: 7}.WithDefaults(DefaultLossPolicy)
+	if p.MinCount != 7 || p.Ratio != DefaultLossPolicy.Ratio || p.Window != DefaultLossPolicy.Window {
+		t.Fatalf("defaults: %+v", p)
+	}
+	r := NewErrorRate(DefaultLossPolicy, t0)
+	if _, bad := r.Check(t0.Add(time.Second), 1, 2, "drops"); bad {
+		t.Fatal("a single loss must not degrade")
+	}
+	if _, bad := r.Check(t0.Add(2*time.Second), 3, 100, "drops"); !bad {
+		t.Fatal("3 losses at 3% must degrade")
+	}
+}
+
+func TestCaptureWindowAnchoredToNow(t *testing.T) {
+	w := NewCaptureWindow(5 * time.Minute)
+	w.Observe(CaptureSample{At: t0, Packets: 1000, Drops: 0})
+	w.Observe(CaptureSample{At: t0.Add(time.Minute), Packets: 2000, Drops: 500})
+	if _, bad := Evaluate(w.Snapshot(t0.Add(time.Minute)), 0); !bad {
+		t.Fatal("burst must degrade")
+	}
+	// Stats stop arriving: the ratio must not stay frozen.
+	c := w.Snapshot(t0.Add(10 * time.Minute))
+	if c.Known || !c.Stale || c.KernelDrops != 500 {
+		t.Fatalf("stale window: %+v", c)
+	}
+	if _, bad := Evaluate(c, 0); bad {
+		t.Fatal("stale window must not degrade")
+	}
+	// The window is cut at now-window, not at the newest reading.
+	w.Observe(CaptureSample{At: t0.Add(4 * time.Minute), Packets: 3000, Drops: 500})
+	w.Observe(CaptureSample{At: t0.Add(7 * time.Minute), Packets: 4000, Drops: 500})
+	if c := w.Snapshot(t0.Add(9 * time.Minute)); !c.Known || c.WindowDrops != 0 {
+		t.Fatalf("window cut at now: %+v", c)
 	}
 }
 
@@ -41,12 +84,12 @@ func TestCaptureWindowLiveLynxCaseIsOK(t *testing.T) {
 	// unchanged between two reads ~20s apart.
 	w := NewCaptureWindow(5 * time.Minute)
 	w.Observe(CaptureSample{At: t0, Packets: 159_492_739, Drops: 10630})
-	if c := w.Snapshot(); c.Known {
+	if c := w.Snapshot(w.samples[len(w.samples)-1].At); c.Known {
 		t.Fatalf("single reading must not be known: %+v", c)
 	}
 	w.Observe(CaptureSample{At: t0.Add(8 * time.Second), Packets: 159_500_000, Drops: 10630})
 	w.Observe(CaptureSample{At: t0.Add(20 * time.Second), Packets: 159_510_000, Drops: 10630})
-	c := w.Snapshot()
+	c := w.Snapshot(w.samples[len(w.samples)-1].At)
 	if !c.Known || c.WindowDrops != 0 || c.KernelDrops != 10630 || c.KernelPackets != 159_510_000 {
 		t.Fatalf("snapshot: %+v", c)
 	}
@@ -60,26 +103,26 @@ func TestCaptureWindowRateThresholdAndRecovery(t *testing.T) {
 	w.Observe(CaptureSample{At: t0, Packets: 1000, Drops: 0})
 	// 0.5% over the window: below the default 1%.
 	w.Observe(CaptureSample{At: t0.Add(time.Minute), Packets: 101_000, Drops: 500})
-	if reason, bad := Evaluate(w.Snapshot(), 0); bad {
+	if reason, bad := Evaluate(w.Snapshot(w.samples[len(w.samples)-1].At), 0); bad {
 		t.Fatalf("0.5%% must be ok at 1%% threshold: %s", reason)
 	}
-	if _, bad := Evaluate(w.Snapshot(), 0.004); !bad {
+	if _, bad := Evaluate(w.Snapshot(w.samples[len(w.samples)-1].At), 0.004); !bad {
 		t.Fatal("0.5% must degrade at a 0.4% threshold")
 	}
 	// A burst: 5000 more drops in 10000 packets.
 	w.Observe(CaptureSample{At: t0.Add(2 * time.Minute), Packets: 111_000, Drops: 5500})
-	c := w.Snapshot()
+	c := w.Snapshot(w.samples[len(w.samples)-1].At)
 	reason, bad := Evaluate(c, 0)
 	if !bad || !strings.Contains(reason, "capture drops") || !strings.Contains(reason, "5500 of 110000") {
 		t.Fatalf("burst must degrade with reason: %v %q %+v", bad, reason, c)
 	}
 	// Drops stop; after the window slides past the burst the adapter recovers.
 	w.Observe(CaptureSample{At: t0.Add(5 * time.Minute), Packets: 200_000, Drops: 5500})
-	if _, bad := Evaluate(w.Snapshot(), 0); !bad {
+	if _, bad := Evaluate(w.Snapshot(w.samples[len(w.samples)-1].At), 0); !bad {
 		t.Fatal("burst still inside the 5m window")
 	}
 	w.Observe(CaptureSample{At: t0.Add(8 * time.Minute), Packets: 300_000, Drops: 5500})
-	if reason, bad := Evaluate(w.Snapshot(), 0); bad {
+	if reason, bad := Evaluate(w.Snapshot(w.samples[len(w.samples)-1].At), 0); bad {
 		t.Fatalf("must recover once drops stop for a window: %s", reason)
 	}
 }
@@ -90,13 +133,13 @@ func TestCaptureWindowSensorRestartAndReread(t *testing.T) {
 	w.Observe(CaptureSample{At: t0.Add(10 * time.Second), Packets: 9_100_000, Drops: 9000})
 	// Re-read of an older record is ignored.
 	w.Observe(CaptureSample{At: t0.Add(5 * time.Second), Packets: 1, Drops: 0})
-	if c := w.Snapshot(); c.Restarts != 0 || c.KernelPackets != 9_100_000 {
+	if c := w.Snapshot(w.samples[len(w.samples)-1].At); c.Restarts != 0 || c.KernelPackets != 9_100_000 {
 		t.Fatalf("re-read must be ignored: %+v", c)
 	}
 	// Suricata restarted: counters dropped. Must not produce a negative
 	// delta, and drops since the restart count.
 	w.Observe(CaptureSample{At: t0.Add(20 * time.Second), Packets: 1000, Drops: 100})
-	c := w.Snapshot()
+	c := w.Snapshot(w.samples[len(w.samples)-1].At)
 	if c.Restarts != 1 || !c.Known || c.WindowPackets != 1000 || c.WindowDrops != 100 {
 		t.Fatalf("restart: %+v", c)
 	}
@@ -104,7 +147,7 @@ func TestCaptureWindowSensorRestartAndReread(t *testing.T) {
 		t.Fatal("10% drops right after restart must degrade")
 	}
 	w.Observe(CaptureSample{At: t0.Add(6 * time.Minute), Packets: 2_000_000, Drops: 100})
-	if reason, bad := Evaluate(w.Snapshot(), 0); bad {
+	if reason, bad := Evaluate(w.Snapshot(w.samples[len(w.samples)-1].At), 0); bad {
 		t.Fatalf("post-restart drops age out: %s", reason)
 	}
 }

@@ -2,6 +2,7 @@ package dnstap
 
 import (
 	"context"
+	"encoding/binary"
 	"strings"
 	"sync"
 	"testing"
@@ -73,21 +74,81 @@ func TestStatusSilenceConfigurable(t *testing.T) {
 	}
 }
 
-// TestStatusErrorCountersAgeOut: drops/parse errors degrade while rising and
-// recover after the window; the cumulative counts stay in Counters.
-func TestStatusErrorCountersAgeOut(t *testing.T) {
-	r := newTestReceiver(t, "tcp://127.0.0.1:0", func(o *Options) { o.MaxQueuedEvents = 1; o.SilenceAfter = -1 })
+// chaosMsg is a CHAOS-class response (counted as invalid_messages).
+func chaosMsg() []byte {
+	m := BuildDNSResponse(7, 0, "version.bind", TypeA, nil)
+	binary.BigEndian.PutUint16(m[len(m)-2:], 3)
+	return m
+}
+
+// TestStatusErrorRates: isolated errors stay visible but leave the adapter
+// ok; only a material error rate degrades, and it recovers afterwards.
+func TestStatusErrorRates(t *testing.T) {
+	r := newTestReceiver(t, "tcp://127.0.0.1:0", func(o *Options) { o.SilenceAfter = -1 })
 	now := time.Now()
-	raw := responseFrame(MessageClientResponse, clientV4, resolverV4, cnameChainMsg())
-	for i := 0; i < 3; i++ {
-		r.HandleFrame(raw, now)
+	good := responseFrame(MessageClientResponse, clientV4, resolverV4, cnameChainMsg())
+	// Zero-question / CHAOS-style message: counted as invalid_messages.
+	invalid := responseFrame(MessageClientResponse, clientV4, resolverV4, chaosMsg())
+	for i := 0; i < 500; i++ {
+		r.HandleFrame(good, now)
+	}
+	// A LAN host sends a few bad messages and garbage frames: no alert.
+	for i := 0; i < 5; i++ {
+		r.HandleFrame(invalid, now)
+		r.HandleFrame([]byte{0xff, 0xff, 0xff}, now)
 	}
 	st := r.StatusAt(now)
-	if st.Status != "degraded" || !strings.Contains(st.Reason, "receiver errors rose by 2") || st.Drops != 2 {
-		t.Fatalf("rising: %+v", st)
+	if st.Status != "ok" || st.Counters["invalid_messages"] == 0 || st.Counters["parse_errors"] == 0 {
+		t.Fatalf("isolated errors must stay ok: %+v", st)
 	}
-	st = r.StatusAt(now.Add(11 * time.Minute))
-	if st.Status != "ok" || st.Counters["dropped"] != 2 || st.Drops != 2 || st.LastError != "" {
-		t.Fatalf("aged out: %+v", st)
+	// A mostly failing producer degrades once it passes the minimum.
+	for i := 0; i < 30; i++ {
+		r.HandleFrame([]byte{0xff}, now.Add(time.Minute))
+	}
+	st = r.StatusAt(now.Add(time.Minute))
+	if st.Status != "degraded" || !strings.Contains(st.Reason, "malformed input: ") {
+		t.Fatalf("material malformed rate: %+v", st)
+	}
+	// Errors stop: recovers after the window, counters stay.
+	st = r.StatusAt(now.Add(12 * time.Minute))
+	if st.Status != "ok" || st.Counters["parse_errors"] < 35 {
+		t.Fatalf("must recover: %+v", st)
+	}
+
+	// Queue loss: 2 drops stay ok, a sustained overflow degrades.
+	q := newTestReceiver(t, "tcp://127.0.0.1:0", func(o *Options) { o.MaxQueuedEvents = 1; o.SilenceAfter = -1 })
+	for i := 0; i < 3; i++ {
+		q.HandleFrame(good, now)
+	}
+	if st := q.StatusAt(now); st.Status != "ok" || st.Drops != 2 {
+		t.Fatalf("two drops: %+v", st)
+	}
+	q.HandleFrame(good, now)
+	if st := q.StatusAt(now); st.Status != "degraded" || !strings.Contains(st.Reason, "queue drops: 3 of 4") {
+		t.Fatalf("sustained loss: %+v", st)
+	}
+}
+
+// TestGarbageDoesNotHideSilence: undecodable or invalid frames do not count
+// as data for silence detection.
+func TestGarbageDoesNotHideSilence(t *testing.T) {
+	r := newTestReceiver(t, "tcp://127.0.0.1:0")
+	if err := r.Listen(); err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	started := time.Unix(0, r.startedAt.Load())
+	r.HandleFrame([]byte{0xff, 0x01}, started.Add(time.Minute))
+	r.HandleFrame(responseFrame(MessageClientResponse, clientV4, resolverV4, chaosMsg()), started.Add(time.Minute))
+	if !r.LastFrameAt().IsZero() {
+		t.Fatalf("garbage must not count as data: %v", r.LastFrameAt())
+	}
+	if st := r.StatusAt(started.Add(11 * time.Minute)); st.Status != "degraded" || !strings.Contains(st.Reason, "no data received since start") {
+		t.Fatalf("silence hidden by garbage: %+v", st)
+	}
+	// A valid query (ignored, not queued) is data.
+	r.HandleFrame(responseFrame(MessageClientQuery, clientV4, resolverV4, cnameChainMsg()), started.Add(12*time.Minute))
+	if st := r.StatusAt(started.Add(13 * time.Minute)); st.Status != "ok" {
+		t.Fatalf("valid message must reset silence: %+v", st)
 	}
 }

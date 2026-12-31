@@ -56,8 +56,8 @@ func TestFollowerHealthUsesWindowedDropRate(t *testing.T) {
 	}
 	defer f.Close()
 	readAll(t, f)
-	now := time.Now().UTC()
-	ad, capture := f.Health(now, "", HealthOptions{})
+	// The capture window ends at "now"; evaluate at the sensor's time.
+	ad, capture := f.Health(base.Add(17*time.Second), "", HealthOptions{})
 	if ad.Status != "ok" || ad.Reason != "" {
 		t.Fatalf("cumulative drops alone must stay ok: %+v", ad)
 	}
@@ -71,25 +71,25 @@ func TestFollowerHealthUsesWindowedDropRate(t *testing.T) {
 	// A real drop burst inside the window degrades with a reason.
 	appendLines(t, path, statsLine(base.Add(24*time.Second), 159_520_000, 12630))
 	readAll(t, f)
-	ad, capture = f.Health(time.Now().UTC(), "", HealthOptions{})
+	ad, capture = f.Health(base.Add(25*time.Second), "", HealthOptions{})
 	if ad.Status != "degraded" || !strings.Contains(ad.Reason, "capture drops 7.34%") || capture.WindowDrops != 2000 {
 		t.Fatalf("burst: %+v %+v", ad, capture)
 	}
 	// Drops stop; once the window slides past the burst it recovers.
 	appendLines(t, path, statsLine(base.Add(6*time.Minute), 160_000_000, 12630))
 	readAll(t, f)
-	if ad, _ = f.Health(time.Now().UTC(), "", HealthOptions{}); ad.Status != "ok" {
+	if ad, _ = f.Health(base.Add(6*time.Minute+time.Second), "", HealthOptions{}); ad.Status != "ok" {
 		t.Fatalf("recovery: %+v", ad)
 	}
 	// Suricata restart resets the counters: no negative rate, no error.
 	appendLines(t, path, statsLine(base.Add(6*time.Minute+10*time.Second), 5000, 0))
 	readAll(t, f)
-	ad, capture = f.Health(time.Now().UTC(), "", HealthOptions{})
+	ad, capture = f.Health(base.Add(6*time.Minute+11*time.Second), "", HealthOptions{})
 	if ad.Status != "ok" || capture.Restarts != 1 || capture.WindowDrops != 0 {
 		t.Fatalf("restart: %+v %+v", ad, capture)
 	}
 	// A read error wins.
-	if ad, _ = f.Health(time.Now().UTC(), "boom", HealthOptions{}); ad.Status != "error" || ad.LastError != "boom" {
+	if ad, _ = f.Health(base.Add(6*time.Minute+12*time.Second), "boom", HealthOptions{}); ad.Status != "error" || ad.LastError != "boom" {
 		t.Fatalf("read error: %+v", ad)
 	}
 }
@@ -121,14 +121,25 @@ func TestFollowerHealthSilenceAndParseErrors(t *testing.T) {
 	readAll(t, f)
 	now := time.Now().UTC()
 	ad, _ = f.Health(now, "", HealthOptions{})
-	if ad.Status != "degraded" || !strings.Contains(ad.Reason, "parse errors rose by 1") || ad.LastEventAt == nil {
-		t.Fatalf("parse error: %+v", ad)
+	if ad.Status != "ok" || ad.Counters["parse_errors"] != 1 || ad.LastEventAt == nil {
+		t.Fatalf("an isolated parse error must stay ok: %+v", ad)
 	}
-	// The parse error ages out; the line counts as data, so quiet is
-	// measured from it.
-	ad, _ = f.Health(now.Add(11*time.Minute), "", HealthOptions{SilenceAfter: time.Hour})
-	if ad.Status != "ok" || ad.Counters["parse_errors"] != 1 {
-		t.Fatalf("parse error must age out: %+v", ad)
+	// An EVE log that is mostly garbage degrades.
+	var junk []string
+	for i := 0; i < 30; i++ {
+		junk = append(junk, "{broken\n")
+	}
+	appendLines(t, path, junk...)
+	readAll(t, f)
+	ad, _ = f.Health(now.Add(time.Minute), "", HealthOptions{})
+	if ad.Status != "degraded" || !strings.Contains(ad.Reason, "parse errors: 31 of 32") {
+		t.Fatalf("mostly failing: %+v", ad)
+	}
+	// The errors age out; the lines count as data, so quiet is measured
+	// from them.
+	ad, _ = f.Health(now.Add(12*time.Minute), "", HealthOptions{SilenceAfter: time.Hour})
+	if ad.Status != "ok" || ad.Counters["parse_errors"] != 31 {
+		t.Fatalf("parse errors must age out: %+v", ad)
 	}
 	ad, _ = f.Health(now.Add(2*time.Hour), "", HealthOptions{SilenceAfter: time.Hour})
 	if ad.Status != "degraded" || !strings.Contains(ad.Reason, "no data for") {

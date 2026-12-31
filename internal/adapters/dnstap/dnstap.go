@@ -17,7 +17,6 @@ import (
 	"net"
 	"net/netip"
 	"os"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -73,6 +72,13 @@ type Options struct {
 	// since start, or none for this long. 0 = DefaultSilenceAfter,
 	// negative disables silence detection.
 	SilenceAfter time.Duration
+	// MalformedPolicy decides when parse/frame errors, invalid messages and
+	// rejected connections are material relative to frames and connections
+	// seen (zero fields: adapterhealth.DefaultMalformedPolicy).
+	MalformedPolicy adapterhealth.ErrorPolicy
+	// LossPolicy decides when queue-overflow drops are material relative to
+	// events (zero fields: adapterhealth.DefaultLossPolicy).
+	LossPolicy adapterhealth.ErrorPolicy
 }
 
 // DefaultSilenceAfter: a resolver serving a LAN answers queries every few
@@ -108,12 +114,14 @@ type Receiver struct {
 	invalidMsg  atomic.Int64
 	unrelated   atomic.Int64
 
-	// Health: when listening began, when the last data frame arrived
-	// (unix nanos, 0 = never), and the recent-increase window over the
-	// error counters (guarded by mu).
+	// Health: when listening began, when the last valid message arrived
+	// (unix nanos, 0 = never), frames received, and the error-rate windows
+	// (guarded by mu).
 	startedAt   atomic.Int64
 	lastFrameAt atomic.Int64
-	errWin      *adapterhealth.Counter
+	framesRead  atomic.Int64
+	malformWin  *adapterhealth.ErrorRate
+	lossWin     *adapterhealth.ErrorRate
 }
 
 // isLoopbackHost reports whether a listen host is a loopback literal or localhost.
@@ -480,7 +488,7 @@ func writeControl(c net.Conn, typ uint32, contentTypes ...string) error {
 // HandleFrame decodes one dnstap data frame and enqueues the resulting
 // event, if any. It reports whether an event was queued.
 func (r *Receiver) HandleFrame(data []byte, now time.Time) bool {
-	r.lastFrameAt.Store(now.UnixNano())
+	r.framesRead.Add(1)
 	fr, err := DecodeFrame(data)
 	if err != nil {
 		r.parseErrors.Add(1)
@@ -495,6 +503,9 @@ func (r *Receiver) HandleFrame(data []byte, now time.Time) bool {
 		}
 		return false
 	}
+	// Only valid messages (including intentionally ignored ones such as
+	// queries) count as data for silence detection; garbage does not.
+	r.lastFrameAt.Store(now.UnixNano())
 	if !ok {
 		return false
 	}
@@ -742,7 +753,7 @@ func (r *Receiver) Clients() int {
 	return len(r.conns)
 }
 
-// LastFrameAt is when the last dnstap data frame arrived (zero if never).
+// LastFrameAt is when the last valid dnstap message arrived (zero if never).
 func (r *Receiver) LastFrameAt() time.Time {
 	if n := r.lastFrameAt.Load(); n != 0 {
 		return time.Unix(0, n).UTC()
@@ -755,59 +766,47 @@ func (r *Receiver) Status() protocol.Adapter { return r.StatusAt(time.Now()) }
 
 // StatusAt summarizes receiver health at now. Rules, worst wins:
 //   - error: the listener never bound;
-//   - degraded: drops, parse/frame errors, rejected connections or invalid
-//     messages rose within the last 10 minutes (the cumulative counts stay
-//     in Counters and Drops);
-//   - degraded: no frame since listening began, or none for SilenceAfter.
+//   - degraded: queue drops are material (default at least 3 and 0.5% of
+//     events in 10 minutes);
+//   - degraded: parse/frame errors, invalid messages and rejected
+//     connections are material (default at least 20 and 5% of frames and
+//     connections in 10 minutes). Isolated errors, e.g. a LAN host sending a
+//     few bad messages, only show in Counters;
+//   - degraded: no valid message since listening began, or none for
+//     SilenceAfter.
 func (r *Receiver) StatusAt(now time.Time) protocol.Adapter {
 	st := protocol.Adapter{Name: AdapterName, Status: adapterhealth.StatusOK, EventsRead: r.EventsRead(), LastError: r.LastError(), Drops: r.Dropped()}
 	clients := r.Clients()
 	st.Clients = &clients
 	// A receiver that never managed to bind is an error, not merely degraded.
 	listenFailed := r.Addr() == nil && st.LastError != ""
-	counters := []struct {
-		name string
-		v    int64
-	}{
-		{"dropped", r.Dropped()},
-		{"parse_errors", r.ParseErrors()},
-		{"frame_errors", r.FrameErrors()},
-		{"rejected_conns", r.RejectedConns()},
-		{"invalid_time", r.InvalidTimes()},
-		{"invalid_messages", r.InvalidMessages()},
-	}
-	var notes []string
-	var total int64
-	st.Counters = map[string]int64{}
-	for _, c := range counters {
-		st.Counters[c.name] = c.v
-		total += c.v
-		if c.v > 0 {
-			notes = append(notes, c.name+"="+strconv.FormatInt(c.v, 10))
-		}
+	dropped, parse, frame, rejected, invalid := r.Dropped(), r.ParseErrors(), r.FrameErrors(), r.RejectedConns(), r.InvalidMessages()
+	frames := r.framesRead.Load()
+	st.Counters = map[string]int64{
+		"dropped": dropped, "parse_errors": parse, "frame_errors": frame, "rejected_conns": rejected,
+		"invalid_time": r.InvalidTimes(), "invalid_messages": invalid, "frames": frames,
 	}
 	started := time.Time{}
 	if n := r.startedAt.Load(); n != 0 {
 		started = time.Unix(0, n)
 	}
 	r.mu.Lock()
-	if r.errWin == nil {
+	if r.malformWin == nil {
 		base := started
 		if base.IsZero() {
 			base = now
 		}
-		r.errWin = adapterhealth.NewCounter(adapterhealth.DefaultCounterWindow, base)
+		r.malformWin = adapterhealth.NewErrorRate(r.opts.MalformedPolicy.WithDefaults(adapterhealth.DefaultMalformedPolicy), base)
+		r.lossWin = adapterhealth.NewErrorRate(r.opts.LossPolicy.WithDefaults(adapterhealth.DefaultLossPolicy), base)
 	}
-	recent := r.errWin.Observe(now, total)
+	lossReason, lossBad := r.lossWin.Check(now, dropped, r.EventsRead()+dropped, "queue drops")
+	malReason, malBad := r.malformWin.Check(now, parse+frame+invalid+rejected, frames+frame+rejected, "malformed input")
 	r.mu.Unlock()
-	if recent > 0 {
-		adapterhealth.Worsen(&st, adapterhealth.StatusDegraded,
-			"receiver errors rose by "+strconv.FormatInt(recent, 10)+" in the last "+adapterhealth.Dur(adapterhealth.DefaultCounterWindow))
-		if st.LastError == "" {
-			st.LastError = strings.Join(notes, " ")
-		} else {
-			st.LastError += " (" + strings.Join(notes, " ") + ")"
-		}
+	if lossBad {
+		adapterhealth.Worsen(&st, adapterhealth.StatusDegraded, lossReason)
+	}
+	if malBad {
+		adapterhealth.Worsen(&st, adapterhealth.StatusDegraded, malReason)
 	}
 	if listenFailed {
 		adapterhealth.Worsen(&st, adapterhealth.StatusError, "listener not bound")

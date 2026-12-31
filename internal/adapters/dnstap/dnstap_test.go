@@ -297,7 +297,8 @@ func TestQueueBoundAndDrain(t *testing.T) {
 		t.Fatalf("pending=%d dropped=%d read=%d", r.Pending(), r.Dropped(), r.EventsRead())
 	}
 	st := r.Status()
-	if st.Name != AdapterName || st.Status != "degraded" || !strings.Contains(st.LastError, "dropped=2") {
+	// Two drops are below the loss minimum: visible, but not degraded.
+	if st.Name != AdapterName || st.Status != "ok" || st.Drops != 2 || st.Counters["dropped"] != 2 {
 		t.Fatalf("status %+v", st)
 	}
 	if got := r.Drain(2); len(got) != 2 || r.Pending() != 1 {
@@ -486,7 +487,8 @@ func TestUnidirectionalTCPAndLimits(t *testing.T) {
 	for _, x := range []*sender{a, b, c} {
 		_ = x.c.Close()
 	}
-	if st := r.Status(); st.Status != "degraded" || !strings.Contains(st.LastError, "frame_errors=") || !strings.Contains(st.LastError, "rejected_conns=1") {
+	// A handful of protocol violations stays below the malformed minimum.
+	if st := r.Status(); st.Status != "ok" || st.Counters["frame_errors"] == 0 || st.Counters["rejected_conns"] != 1 {
 		t.Fatalf("status %+v", st)
 	}
 	cancel()

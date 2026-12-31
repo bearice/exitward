@@ -128,6 +128,7 @@ type Engine struct {
 	// alerts (see agent_health.go).
 	healthMu    sync.Mutex
 	healthState map[string]map[string]adapterAlertState
+	healthSkew  map[string]*skewState
 }
 
 func New(st store.Store, cfg *config.ServerConfig) *Engine {

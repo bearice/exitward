@@ -65,7 +65,8 @@ type Follower struct {
 	startedAt  time.Time
 	lastLineAt time.Time
 	capture    *adapterhealth.CaptureWindow
-	parseWin   *adapterhealth.Counter
+	linesRead  int64
+	parseWin   *adapterhealth.ErrorRate
 }
 
 func NewFollower(path, sensorInstanceID, sensorRunID, capturePoint string, localCIDRs []string, maxLineBytes int, start Cursor) (*Follower, error) {
@@ -262,6 +263,7 @@ func (f *Follower) ReadBatchLimited(start Cursor, lim ReadLimits) (BatchResult, 
 			}
 			cur.Offset += int64(len(line))
 			f.lastLineAt = time.Now().UTC()
+			f.linesRead++
 			if len(f.headSig) < headSigBytes {
 				f.headSig = readHeadSig(f.file)
 			}

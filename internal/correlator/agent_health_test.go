@@ -144,3 +144,68 @@ func TestTrackAgentHealthSeedsFromStoreAfterRestart(t *testing.T) {
 		t.Fatalf("seeded unhealthy adapter must count as alerted: %+v %+v", st.alerts, p.state)
 	}
 }
+
+func TestTrackAgentHealthClockSkewAndBacklog(t *testing.T) {
+	ctx := context.Background()
+	newEngine := func() (*Engine, *healthStubStore) {
+		st := &healthStubStore{}
+		return &Engine{store: st, cfg: &config.ServerConfig{Notifications: config.NotificationsConfig{MinSeverity: "medium", DedupWindowSec: 60}}}, st
+	}
+	ag := &authz.AgentPrincipal{AgentID: "gw", NetworkID: "net"}
+	send := func(e *Engine, at, now time.Time, status string) {
+		t.Helper()
+		p, err := e.trackAgentHealth(ctx, ag, healthReport(at, status), now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		e.publishHealthState(p)
+	}
+	srv := time.Date(2026, 12, 31, 12, 0, 0, 0, time.UTC)
+
+	for _, offset := range []time.Duration{-time.Hour, time.Hour, -20 * time.Minute} {
+		e, st := newEngine()
+		agentNow := func(d time.Duration) time.Time { return srv.Add(d).Add(offset) }
+		send(e, agentNow(0), srv, "ok")
+		send(e, agentNow(time.Minute), srv.Add(time.Minute), "degraded")
+		send(e, agentNow(4*time.Minute), srv.Add(4*time.Minute), "degraded")
+		if len(st.alerts) != 1 {
+			t.Fatalf("agent clock offset %s: alerts=%d", offset, len(st.alerts))
+		}
+	}
+
+	// Outage then spool replay: the backlog reports are old relative to the
+	// agent's usual offset and never alert, even though the agent clock is
+	// 20 minutes behind the server.
+	e, st := newEngine()
+	lag := -20 * time.Minute
+	send(e, srv.Add(lag), srv, "ok")
+	replay := srv.Add(3 * time.Hour)
+	send(e, srv.Add(time.Hour+lag), replay, "error")
+	send(e, srv.Add(time.Hour+10*time.Minute+lag), replay.Add(time.Second), "error")
+	if len(st.alerts) != 0 {
+		t.Fatalf("backlog replay alerted: %+v", st.alerts)
+	}
+	// Fresh reports after the replay alert normally.
+	send(e, replay.Add(time.Minute+lag), replay.Add(time.Minute), "ok")
+	send(e, replay.Add(2*time.Minute+lag), replay.Add(2*time.Minute), "error")
+	send(e, replay.Add(5*time.Minute+lag), replay.Add(5*time.Minute), "error")
+	if len(st.alerts) != 1 {
+		t.Fatalf("fresh reports after replay: %d", len(st.alerts))
+	}
+
+	// The agent clock steps back an hour: reports look old until the
+	// estimate catches up after 30 minutes of consistent offsets.
+	e, st = newEngine()
+	send(e, srv, srv, "ok")
+	back := -time.Hour
+	for m := 1; m <= 40; m++ {
+		status := "ok"
+		if m >= 35 {
+			status = "degraded"
+		}
+		send(e, srv.Add(time.Duration(m)*time.Minute+back), srv.Add(time.Duration(m)*time.Minute), status)
+	}
+	if len(st.alerts) != 1 {
+		t.Fatalf("after clock step: alerts=%d", len(st.alerts))
+	}
+}

@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/bearice/exitward/internal/adapters/suricata"
 	"github.com/bearice/exitward/internal/agent"
@@ -39,6 +40,9 @@ func TestBuildHealthSuricataCumulativeDropsStayOK(t *testing.T) {
 	} else {
 		f.CommitCursor(cur)
 	}
+	// Evaluate shortly after the sensor's last stats record.
+	nowFunc = func() time.Time { return time.Date(2026, 12, 31, 10, 0, 30, 0, time.UTC) }
+	defer func() { nowFunc = time.Now }()
 	h := buildHealth(sp, f, "", nil, nil, nil, nil, off)
 	if len(h.AdapterStatuses) != 1 || h.AdapterStatuses[0].Name != "suricata_eve" || h.AdapterStatuses[0].Status != "ok" {
 		t.Fatalf("suricata adapter: %+v", h.AdapterStatuses)
@@ -51,5 +55,16 @@ func TestBuildHealthSuricataCumulativeDropsStayOK(t *testing.T) {
 		if !strings.Contains(string(raw), want) {
 			t.Fatalf("missing %s in %s", want, raw)
 		}
+	}
+}
+
+func TestHealthPoliciesFromConfig(t *testing.T) {
+	m, l := healthPolicies(config.AgentHealthConfig{})
+	if m.Window != 10*time.Minute || m.MinCount != 20 || m.Ratio != 0.05 || l.MinCount != 3 || l.Ratio != 0.005 {
+		t.Fatalf("defaults: %+v %+v", m, l)
+	}
+	m, l = healthPolicies(config.AgentHealthConfig{ErrorWindowSec: 60, MalformedMinCount: 50, MalformedRatioPct: 10, LossMinCount: 1, LossRatioPct: 1})
+	if m.Window != time.Minute || m.MinCount != 50 || m.Ratio != 0.1 || l.Window != time.Minute || l.MinCount != 1 || l.Ratio != 0.01 {
+		t.Fatalf("custom: %+v %+v", m, l)
 	}
 }

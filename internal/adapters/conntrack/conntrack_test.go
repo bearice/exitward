@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"github.com/bearice/exitward/internal/adapters/adapterhealth"
 	"net/netip"
 	"strings"
 	"sync"
@@ -485,15 +486,48 @@ func TestBoundedQueueDropsNewest(t *testing.T) {
 	if got := w.Drain(0); len(got) != 2 || got[0].Flow.SrcPort != 1002 || got[1].Flow.SrcPort != 1003 {
 		t.Fatalf("remaining: %+v", got)
 	}
+	// Two drops are below the loss minimum (3): visible, not degraded.
 	st := w.Status()
-	if st.Name != AdapterName || st.Status != "degraded" || st.Drops != 2 || !strings.Contains(st.Reason, "lost 2 notifications") {
+	if st.Name != AdapterName || st.Status != "ok" || st.Drops != 2 || st.Counters["queue_drops"] != 2 {
 		t.Fatalf("status: %+v", st)
 	}
-	// Drops stop: the adapter recovers after the window while the
-	// cumulative count stays visible.
-	st = w.StatusAt(time.Now().Add(11 * time.Minute))
-	if st.Status != "ok" || st.Drops != 2 || st.Counters["queue_drops"] != 2 || st.Reason != "" {
+}
+
+func TestStatusLossRate(t *testing.T) {
+	w, err := NewWatcher(Config{LocalCIDRs: []string{"192.0.2.0/24"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	// 3 drops among 3 events: material loss.
+	w.mu.Lock()
+	w.eventsRead, w.kernelDrops = 3, 3
+	w.mu.Unlock()
+	st := w.StatusAt(now)
+	if st.Status != "degraded" || !strings.Contains(st.Reason, "lost notifications: 3 of 6") {
+		t.Fatalf("material loss: %+v", st)
+	}
+	// Drops stop; the window slides past them.
+	w.mu.Lock()
+	w.eventsRead = 1000
+	w.mu.Unlock()
+	if st := w.StatusAt(now.Add(11 * time.Minute)); st.Status != "ok" || st.Drops != 3 {
 		t.Fatalf("drops must age out: %+v", st)
+	}
+	// 5 drops among 100000 events is below 0.5%.
+	w.mu.Lock()
+	w.eventsRead, w.kernelDrops = 101000, 8
+	w.mu.Unlock()
+	if st := w.StatusAt(now.Add(12 * time.Minute)); st.Status != "ok" {
+		t.Fatalf("low loss rate: %+v", st)
+	}
+	// A custom policy applies.
+	w2, _ := NewWatcher(Config{LossPolicy: adapterhealth.ErrorPolicy{MinCount: 1, Ratio: 0.0001}})
+	w2.mu.Lock()
+	w2.eventsRead, w2.queueDrops = 10, 1
+	w2.mu.Unlock()
+	if st := w2.StatusAt(now); st.Status != "degraded" {
+		t.Fatalf("custom policy: %+v", st)
 	}
 }
 
@@ -579,7 +613,7 @@ func TestRunLoopENOBUFSRecoveryAndShutdown(t *testing.T) {
 		t.Fatalf("all frames around ENOBUFS must be processed, got %d", len(evs))
 	}
 	st := w.Status()
-	if st.Status != "degraded" || st.Drops != 2 || st.EventsRead != 3 {
+	if st.Status != "ok" || st.Drops != 2 || st.EventsRead != 3 || st.Counters["kernel_drops"] != 2 {
 		t.Fatalf("status after ENOBUFS: %+v", st)
 	}
 	raw, _ := json.Marshal(st)

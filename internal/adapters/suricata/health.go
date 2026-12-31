@@ -1,7 +1,6 @@
 package suricata
 
 import (
-	"strconv"
 	"time"
 
 	"github.com/bearice/exitward/internal/adapters/adapterhealth"
@@ -24,6 +23,9 @@ type HealthOptions struct {
 	DropThreshold float64
 	// SilenceAfter: 0 = DefaultSilenceAfter, negative disables.
 	SilenceAfter time.Duration
+	// ParseErrors decides when EVE parse errors are material relative to
+	// lines read (zero fields: adapterhealth.DefaultMalformedPolicy).
+	ParseErrors adapterhealth.ErrorPolicy
 }
 
 // SetCaptureWindow changes the capture drop-rate window (default 5m).
@@ -39,7 +41,9 @@ func (f *Follower) LastLineAt() time.Time { return f.lastLineAt }
 // summary at now. Rules, worst wins:
 //   - error: lastErr (the collector's most recent read error) is set;
 //   - degraded: the capture drop ratio over the window is >= DropThreshold;
-//   - degraded: parse errors rose within the last 10 minutes;
+//   - degraded: parse errors are material within the window (default at
+//     least 20 and 5% of lines read in 10 minutes; isolated errors only
+//     show in Counters);
 //   - degraded: no EVE line since start, or none for SilenceAfter.
 //
 // The cumulative kernel drop and parse error counters stay available in
@@ -49,7 +53,7 @@ func (f *Follower) Health(now time.Time, lastErr string, opts HealthOptions) (pr
 	if lastErr != "" {
 		adapterhealth.Worsen(&a, adapterhealth.StatusError, "eve read failed")
 	}
-	capture := f.capture.Snapshot()
+	capture := f.capture.Snapshot(now)
 	capture.DropThreshold = opts.DropThreshold
 	if capture.DropThreshold <= 0 {
 		capture.DropThreshold = adapterhealth.DefaultCaptureDropThreshold
@@ -58,11 +62,10 @@ func (f *Follower) Health(now time.Time, lastErr string, opts HealthOptions) (pr
 		adapterhealth.Worsen(&a, adapterhealth.StatusDegraded, reason)
 	}
 	if f.parseWin == nil {
-		f.parseWin = adapterhealth.NewCounter(adapterhealth.DefaultCounterWindow, f.startedAt)
+		f.parseWin = adapterhealth.NewErrorRate(opts.ParseErrors.WithDefaults(adapterhealth.DefaultMalformedPolicy), f.startedAt)
 	}
-	if n := f.parseWin.Observe(now, f.parseErrors); n > 0 {
-		adapterhealth.Worsen(&a, adapterhealth.StatusDegraded,
-			"parse errors rose by "+strconv.FormatInt(n, 10)+" in the last "+adapterhealth.Dur(adapterhealth.DefaultCounterWindow))
+	if reason, bad := f.parseWin.Check(now, f.parseErrors, f.linesRead, "parse errors"); bad {
+		adapterhealth.Worsen(&a, adapterhealth.StatusDegraded, reason)
 	}
 	silence := opts.SilenceAfter
 	if silence == 0 {
@@ -76,6 +79,7 @@ func (f *Follower) Health(now time.Time, lastErr string, opts HealthOptions) (pr
 		"kernel_drops":   capture.KernelDrops,
 		"kernel_packets": capture.KernelPackets,
 		"parse_errors":   f.parseErrors,
+		"lines_read":     f.linesRead,
 	}
 	return a, capture
 }

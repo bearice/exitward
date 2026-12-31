@@ -22,9 +22,10 @@ import (
 // degraded is "medium", error is "high". A later escalation from degraded
 // to error alerts again; recovery to ok re-arms the adapter. Reports older
 // than healthAlertMaxAge (spool backlog replays) update state but never
-// alert. The dedup key is bucketed by notifications.dedup_window_sec
-// (default 1h), so a flapping adapter alerts at most once per window and
-// status.
+// alert; age is measured relative to the agent's own recent clock offset
+// (see reportAge), not by comparing agent and server clocks directly.
+// The dedup key is bucketed by notifications.dedup_window_sec (default
+// 1h), so a flapping adapter alerts at most once per window and status.
 const (
 	healthAlertDelay  = 2 * time.Minute
 	healthAlertMaxAge = 15 * time.Minute
@@ -96,11 +97,16 @@ func (e *Engine) trackAgentHealth(ctx context.Context, agent *authz.AgentPrincip
 	if err != nil {
 		return nil, err
 	}
+	// Durations (the alert delay) are measured on the agent clock, which is
+	// consistent within one agent. Freshness is judged against the agent's
+	// own recent clock offset, so an agent clock far behind or ahead of the
+	// server still alerts, while spool backlog replays (much older than the
+	// agent's newest reports) do not.
 	at := h.ReportedAt
-	if at.IsZero() || at.After(now) {
+	if at.IsZero() {
 		at = now
 	}
-	fresh := now.Sub(at) <= healthAlertMaxAge
+	fresh := e.reportAge(agent.AgentID, at, now) <= healthAlertMaxAge
 	seen := make(map[string]bool, len(h.AdapterStatuses))
 	for _, ad := range h.AdapterStatuses {
 		seen[ad.Name] = true
@@ -131,6 +137,53 @@ func (e *Engine) trackAgentHealth(ctx context.Context, agent *authz.AgentPrincip
 		}
 	}
 	return &pendingHealthState{agentID: agent.AgentID, state: state}, nil
+}
+
+// skewState estimates an agent's clock offset (server receive time minus
+// agent ReportedAt) for fresh reports.
+type skewState struct {
+	est          time.Duration
+	pendingSince time.Time
+	pendingMin   time.Duration
+}
+
+// healthSkewWindow is how long reports must consistently show a larger
+// offset before the estimate moves up (e.g. after the agent clock stepped
+// backwards).
+const healthSkewWindow = 30 * time.Minute
+
+// reportAge estimates how old a report is: its offset minus the agent's
+// usual offset. Fresh reports carry the smallest offset, a spool backlog
+// replay's offset is larger by its age, and the agent's absolute clock error
+// cancels out. The estimate follows any smaller offset at once and moves up
+// only after healthSkewWindow of consistently larger offsets, so a replay
+// after an outage is still recognized as old. After a server restart the
+// first report is its own baseline.
+func (e *Engine) reportAge(agentID string, at, now time.Time) time.Duration {
+	skew := now.Sub(at)
+	e.healthMu.Lock()
+	defer e.healthMu.Unlock()
+	if e.healthSkew == nil {
+		e.healthSkew = make(map[string]*skewState)
+	}
+	st, ok := e.healthSkew[agentID]
+	if !ok {
+		e.healthSkew[agentID] = &skewState{est: skew}
+		return 0
+	}
+	if skew <= st.est {
+		st.est, st.pendingSince = skew, time.Time{}
+		return 0
+	}
+	if st.pendingSince.IsZero() {
+		st.pendingSince, st.pendingMin = now, skew
+	} else {
+		st.pendingMin = min(st.pendingMin, skew)
+	}
+	if now.Sub(st.pendingSince) >= healthSkewWindow {
+		st.est, st.pendingSince = st.pendingMin, time.Time{}
+	}
+	return skew - st.est
 }
 
 func (e *Engine) publishHealthState(p *pendingHealthState) {

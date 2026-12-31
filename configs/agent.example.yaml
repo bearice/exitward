@@ -241,3 +241,17 @@ export:
     zone: "rpz.exitward."
     ttl: 60
     interval_sec: 30
+
+# Adapter health: when cumulative error counters degrade an adapter. Errors
+# degrade only when, within error_window_sec, there are at least the minimum
+# count AND they make up at least the ratio of the items seen; isolated errors
+# stay visible as counters and the adapter stays ok. "malformed" covers EVE and
+# dnstap parse errors, dnstap frame errors, invalid DNS messages and rejected
+# dnstap connections (anything a LAN host can send); "loss" covers dnstap queue
+# overflow and conntrack ENOBUFS / queue drops.
+health:
+  error_window_sec: 600
+  malformed_min_count: 20
+  malformed_ratio_pct: 5.0
+  loss_min_count: 3
+  loss_ratio_pct: 0.5

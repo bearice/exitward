@@ -19,10 +19,6 @@ const (
 	StatusError    = "error"
 )
 
-// DefaultCounterWindow is how long a counter increase keeps an adapter
-// degraded after it stops rising.
-const DefaultCounterWindow = 10 * time.Minute
-
 func rank(status string) int {
 	switch status {
 	case StatusOK, "":
@@ -58,58 +54,107 @@ func Dur(d time.Duration) string {
 	return d.Round(time.Second).String()
 }
 
-type sample struct {
-	t time.Time
-	v int64
+// ErrorPolicy decides when errors within a window are material: at least
+// MinCount errors AND errors making up at least Ratio of all items seen in
+// the window (errors included). Isolated errors therefore never degrade an
+// adapter, while a source that is mostly failing always does once it
+// reaches MinCount.
+type ErrorPolicy struct {
+	Window   time.Duration
+	MinCount int64
+	Ratio    float64
 }
 
-// Counter tracks a monotonically increasing counter and reports how much it
-// rose within the trailing window. A value lower than the previous one is
-// treated as a counter reset (process restart): the baseline restarts at 0.
-// Counter is not safe for concurrent use.
-type Counter struct {
-	window  time.Duration
-	samples []sample
-}
+// Default error policies. Malformed input (parse/frame errors, invalid
+// messages, rejected connections) is something any LAN host can produce, so
+// it needs a clear pattern: 20 errors and 5% of traffic within 10 minutes.
+// Real loss (queue overflow, kernel ENOBUFS) is stricter: 3 losses and 0.5%
+// within 10 minutes. A single event never degrades.
+var (
+	DefaultMalformedPolicy = ErrorPolicy{Window: 10 * time.Minute, MinCount: 20, Ratio: 0.05}
+	DefaultLossPolicy      = ErrorPolicy{Window: 10 * time.Minute, MinCount: 3, Ratio: 0.005}
+)
 
-// NewCounter starts a counter at value 0 at time start (the moment the
-// underlying cumulative counter was created, e.g. agent start).
-func NewCounter(window time.Duration, start time.Time) *Counter {
-	if window <= 0 {
-		window = DefaultCounterWindow
+// WithDefaults fills zero fields from def.
+func (p ErrorPolicy) WithDefaults(def ErrorPolicy) ErrorPolicy {
+	if p.Window <= 0 {
+		p.Window = def.Window
 	}
-	return &Counter{window: window, samples: []sample{{t: start, v: 0}}}
+	if p.MinCount <= 0 {
+		p.MinCount = def.MinCount
+	}
+	if p.Ratio <= 0 {
+		p.Ratio = def.Ratio
+	}
+	return p
 }
 
-// Observe records the current cumulative value at now and returns the
-// increase within the trailing window ending at now.
-func (c *Counter) Observe(now time.Time, v int64) int64 {
-	last := c.samples[len(c.samples)-1]
+type rateSample struct {
+	t           time.Time
+	errs, total int64
+}
+
+// ErrorRate tracks a cumulative error counter against a cumulative total
+// (items seen, errors included) over a trailing window. A decrease of either
+// counter is a reset (process restart): the baseline restarts at 0.
+// ErrorRate is not safe for concurrent use.
+type ErrorRate struct {
+	policy  ErrorPolicy
+	samples []rateSample
+}
+
+// NewErrorRate starts both counters at 0 at time start.
+func NewErrorRate(policy ErrorPolicy, start time.Time) *ErrorRate {
+	return &ErrorRate{policy: policy, samples: []rateSample{{t: start}}}
+}
+
+// Observe records the cumulative counters at now and returns the errors and
+// total within the trailing window ending at now.
+func (r *ErrorRate) Observe(now time.Time, errs, total int64) (int64, int64) {
+	if total < errs {
+		total = errs
+	}
+	last := r.samples[len(r.samples)-1]
 	switch {
-	case v < last.v:
-		c.samples = []sample{{t: now, v: 0}, {t: now, v: v}}
-	case v > last.v:
+	case errs < last.errs || total < last.total:
+		r.samples = []rateSample{{t: now}, {t: now, errs: errs, total: total}}
+	case errs != last.errs || total != last.total:
 		if now.Before(last.t) {
 			now = last.t
 		}
-		c.samples = append(c.samples, sample{t: now, v: v})
+		r.samples = append(r.samples, rateSample{t: now, errs: errs, total: total})
 	}
-	cutoff := now.Add(-c.window)
+	cutoff := now.Add(-r.policy.Window)
 	base := 0
-	for i := range c.samples {
-		if !c.samples[i].t.After(cutoff) {
+	for i := range r.samples {
+		if !r.samples[i].t.After(cutoff) {
 			base = i
 		}
 	}
-	c.samples = c.samples[base:]
-	newest := c.samples[len(c.samples)-1]
-	// The baseline is the value at the start of the window: the newest
-	// sample at or before cutoff, or (when every change is newer) the
-	// oldest one we still hold.
-	if len(c.samples) == 1 && !newest.t.After(cutoff) {
-		return 0
+	r.samples = r.samples[base:]
+	newest, first := r.samples[len(r.samples)-1], r.samples[0]
+	if len(r.samples) == 1 && !newest.t.After(cutoff) {
+		return 0, 0
 	}
-	return newest.v - c.samples[0].v
+	return newest.errs - first.errs, newest.total - first.total
+}
+
+// Check observes the counters and returns a reason when the window's errors
+// are material under the policy. label names the errors ("parse errors").
+func (r *ErrorRate) Check(now time.Time, errs, total int64, label string) (string, bool) {
+	e, n := r.Observe(now, errs, total)
+	if e < r.policy.MinCount || e <= 0 {
+		return "", false
+	}
+	if n < e {
+		n = e
+	}
+	ratio := float64(e) / float64(n)
+	if ratio < r.policy.Ratio {
+		return "", false
+	}
+	return fmt.Sprintf("%s: %d of %d (%.1f%%) in the last %s (threshold %d and %.1f%%)",
+		label, e, n, ratio*100, Dur(r.policy.Window), r.policy.MinCount, r.policy.Ratio*100), true
 }
 
 // Silence detects sources that are expected to deliver data continuously
@@ -207,9 +252,10 @@ func (w *CaptureWindow) Observe(s CaptureSample) {
 	w.samples = w.samples[base:]
 }
 
-// Snapshot summarizes the window ending at the newest reading. Known is
-// false until two readings (or a restart baseline and one reading) exist.
-func (w *CaptureWindow) Snapshot() protocol.CaptureHealth {
+// Snapshot summarizes the window ending at now. Known is false until two
+// readings (or a restart baseline and one reading) exist, and when the
+// newest reading is older than the window (Stale).
+func (w *CaptureWindow) Snapshot(now time.Time) protocol.CaptureHealth {
 	var c protocol.CaptureHealth
 	c.WindowSec = int64(w.window / time.Second)
 	c.Restarts = w.restarts
@@ -220,10 +266,22 @@ func (w *CaptureWindow) Snapshot() protocol.CaptureHealth {
 	c.KernelPackets, c.KernelDrops = newest.Packets, newest.Drops
 	t := newest.At.UTC()
 	c.LastSampleAt = &t
-	if len(w.samples) < 2 {
+	// The window ends at now, not at the newest reading: when stats stop
+	// arriving the rate becomes unknown instead of freezing.
+	cutoff := now.Add(-w.window)
+	if !newest.At.After(cutoff) {
+		c.Stale = true
 		return c
 	}
 	base := w.samples[0]
+	for _, s := range w.samples {
+		if !s.At.After(cutoff) {
+			base = s
+		}
+	}
+	if len(w.samples) < 2 {
+		return c
+	}
 	c.Known = true
 	c.WindowPackets = newest.Packets - base.Packets
 	c.WindowDrops = newest.Drops - base.Drops
