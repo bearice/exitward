@@ -18,7 +18,7 @@ export const POLICY_ACTIONS = ['allow', 'deny', 'override_allow', 'log_only'];
 export const POLICY_MATCH_TYPES = ['exact_domain', 'suffix_domain', 'ip_cidr'];
 
 export const SUPPRESS_NOTE = 'Suppression silences review/alert creation only. Egress policy is unchanged and suppressed signals are still recorded.';
-export const DESIRED_NOTE = 'Desired policy (enforcement activates in Phase 3)';
+export const DESIRED_NOTE = 'Desired policy (signed revisions enforced by gateway nft-helper; L7 TLS-SNI inspection is optional per host)';
 export const TRIAGE_NOTE = 'Triage rules shape review / alert creation only. Egress policy is unchanged (no state version bump, no signed revision).';
 export const HOST_CTX_NOTE = 'Advisory documentation only: host context never creates or changes egress policy, state_version, or signed revisions.';
 export const BULK_NOTE = 'Bulk dismiss only closes review items as suppressed/dismissed. Egress policy, rules, and signed revisions are unchanged.';

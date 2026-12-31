@@ -24,6 +24,7 @@ const open = (routes: Record<string, unknown> = {}, host: Host = HOST) => {
   const api = mockApi({
     [BASE]: { host }, [BASE + '/baselines']: { baselines: [] },
     'GET /api/v1/hosts': { hosts: [host] }, 'GET /api/v1/gateways': { agents: [] },
+    'GET /api/v1/policies': { rules: [] },
     ...routes,
   });
   renderConsole(<Open />);
@@ -39,7 +40,7 @@ describe('Host Detail drawer', () => {
     expect(glance).toHaveTextContent('CI runner');
     expect(glance).toHaveTextContent('Expect package mirrors only.');
     expect(screen.getByRole('heading', { level: 2, name: 'Build Box' })).toBeInTheDocument();
-    for (const t of ['Baselines', 'Reviews', 'Recent flows', 'Signals']) expect(screen.getByRole('tab', { name: t })).toBeInTheDocument();
+    for (const t of ['ACL', 'Baselines', 'Reviews', 'Recent flows', 'Signals']) expect(screen.getByRole('tab', { name: t })).toBeInTheDocument();
   });
 
   it('omits the glance card when neither summary nor guidance is documented', async () => {
@@ -170,5 +171,23 @@ describe('Host Detail drawer', () => {
     await userEvent.click(screen.getByRole('button', { name: 'Apply' }));
     await waitFor(() => expect(api.find('POST', '/api/v1/hosts/net-a/ws-1/mode')).toHaveLength(1));
     expect(api.find('POST', '/api/v1/hosts/net-a/ws-1/mode')[0].body).not.toHaveProperty('l7_inspect');
+  });
+
+  it('shows effective ACL rules in HostDrawer ACL tab with provenance and L1/L2 badge', async () => {
+    open({
+      'GET /api/v1/policies': {
+        rules: [
+          { id: 'r1', network_id: 'net-a', scope_type: 'global', action: 'deny', match_type: 'suffix_domain', pattern: 'deny.example', l4_proto: 'any', enabled: true },
+          { id: 'r2', network_id: 'net-a', scope_type: 'host', scope_id: 'ws-1', action: 'allow', match_type: 'exact_domain', pattern: 'ci.example', l4_proto: 'tcp', dst_port: 443, enabled: true },
+          { id: 'r3', network_id: 'net-a', scope_type: 'host', scope_id: 'other', action: 'allow', match_type: 'exact_domain', pattern: 'nope.example', l4_proto: 'tcp', dst_port: 443, enabled: true },
+        ],
+      },
+    }, { ...HOST, l7_inspect: 'tls_sni' });
+    const aclTab = await screen.findByTestId('host-acl-tab');
+    expect(await within(aclTab).findByText('ci.example')).toBeInTheDocument();
+    expect(within(aclTab).getByText('deny.example')).toBeInTheDocument();
+    expect(within(aclTab).getByText('global')).toBeInTheDocument();
+    expect(within(aclTab).getByText('L1 DNS + L2 SNI')).toBeInTheDocument();
+    expect(within(aclTab).queryByText('nope.example')).toBeNull();
   });
 });

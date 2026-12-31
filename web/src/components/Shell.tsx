@@ -24,6 +24,7 @@ const PAGES: Record<string, () => ReactNode> = {
   hosts: () => <HostsPage />,
   flows: () => <FlowsPage />,
   gateways: () => <GatewaysPage />,
+  acl: () => <PoliciesPage />,
   policies: () => <PoliciesPage />,
   suppressions: () => <SuppressionsPage />,
   triage: () => <TriagePage />,
@@ -33,9 +34,9 @@ const PAGES: Record<string, () => ReactNode> = {
 const NAV: ([string, string, string] | 'sep')[] = [
   ['overview', 'Overview', 'ico-grid'], ['reviews', 'Review Inbox', 'ico-inbox'], ['hosts', 'Hosts', 'ico-host'],
   ['flows', 'Flows', 'ico-flow'], ['gateways', 'Gateways', 'ico-gw'], 'sep',
-  ['policies', 'Policies', 'ico-shield'], ['suppressions', 'Suppressions', 'ico-mute'], ['triage', 'Triage Rules', 'ico-shield'], ['audit', 'Audit Log', 'ico-log'],
+  ['acl', 'ACL', 'ico-shield'], ['suppressions', 'Suppressions', 'ico-mute'], ['triage', 'Triage Rules', 'ico-shield'], ['audit', 'Audit Log', 'ico-log'],
 ];
-const KEY_ROUTES: Record<string, string> = { '1': 'overview', '2': 'reviews', '3': 'hosts', '4': 'flows', '5': 'gateways', '6': 'policies', '7': 'audit' };
+const KEY_ROUTES: Record<string, string> = { '1': 'overview', '2': 'reviews', '3': 'hosts', '4': 'flows', '5': 'gateways', '6': 'acl', '7': 'audit' };
 export const SIDEBAR_KEY = 'exitward_sidebar_collapsed';
 
 function applyTheme(t: string) {

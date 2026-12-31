@@ -25,3 +25,25 @@ html, body { overflow-x: hidden; }
 .row-actions { display: inline-flex; gap: 6px; flex-wrap: nowrap; }
 .modal[hidden] { display: none !important; }
 .kpi.clickable:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+/* ACL overview & host effective-rule layout */
+.acl-kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 10px; }
+.acl-host-list { display: grid; gap: 12px; }
+.acl-host-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 12px 14px; border-bottom: 1px solid var(--border); }
+.acl-host-head h3 { margin: 0; font-size: 14px; }
+.acl-host-body { display: grid; gap: 10px; padding: 12px 14px; }
+.acl-group { display: grid; gap: 4px; }
+.acl-group-title { font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); }
+.acl-rule-row {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+  padding: 6px 8px; border-radius: 6px; background: var(--panel-2); cursor: pointer;
+}
+.acl-rule-row:hover { outline: 1px solid var(--border-2); }
+.acl-rule-pattern { font-weight: 500; min-width: 0; overflow-wrap: anywhere; }
+.acl-band-toggle {
+  width: 100%; display: flex; align-items: center; gap: 8px;
+  padding: 10px 14px; border: 0; background: transparent; color: var(--text);
+  font: inherit; font-weight: 600; text-align: left; cursor: pointer;
+}
+.acl-band-toggle:hover { background: var(--panel-2); }
+.acl-footnote { font-size: 12px; color: var(--muted); }

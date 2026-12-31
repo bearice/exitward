@@ -8,6 +8,7 @@ import { useConsole, type ConsoleApi } from '../hooks/useConsole';
 import { useDrawers } from '../hooks/useDrawers';
 import { useLoad } from '../hooks/useLoad';
 import { HOST_MODES, HOST_ROLES, PAGE_MAX, ROLE_SECTIONS } from '../lib/constants';
+import { hostModeBadgeClass } from '../lib/acl';
 import { fmtNum } from '../lib/format';
 import { splitList } from '../lib/lists';
 import { buildHash } from '../lib/route';
@@ -97,7 +98,7 @@ export function HostsPage() {
         ) },
         { key: 'net', label: 'Network', sort: x => x.network_id, render: x => <Badge text={x.network_id} cls="b-info" /> },
         { key: 'role', label: 'Role / mode', sort: x => x.role, render: x => (
-          <span className="chips"><Badge text={x.role || '—'} /><Badge text={x.mode || '—'} cls={x.mode === 'enforce' ? 'b-high' : x.mode === 'warn' ? 'b-med' : 'b-mute'} />
+          <span className="chips"><Badge text={x.role || '—'} /><Badge text={x.mode || '—'} cls={hostModeBadgeClass(x.mode)} />
             {x.protected ? <Badge text="protected" cls="b-high" /> : null}</span>
         ) },
         { key: 'ips', label: 'Active IPs', render: x => (x.active_ips || []).length ? (
