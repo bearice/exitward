@@ -1312,17 +1312,51 @@ func (e *Engine) publishPendingRaw(items []pendingRawFlow) {
 	}
 }
 
+const (
+	// maxSYNPacketBytes bounds one SYN on the wire: IPv6 (40) + TCP with full
+	// options (40) + an Ethernet header (14) when the sensor counts it.
+	maxSYNPacketBytes = 94
+	// maxUnansweredSYNBytes bounds the outbound bytes of an unanswered connect
+	// when the sensor gives no packet counts (Suricata EVE): Linux sends at most
+	// 1+tcp_syn_retries(6) SYNs, so 7 IPv6 SYNs of 80 B, plus headroom. A flow
+	// that sent more than this with no reply carried something other than SYN
+	// retries and stays visible.
+	maxUnansweredSYNBytes = 600
+)
+
 // isRejectedTCPProbe reports TCP flows that never carried application data:
-// unanswered SYN retries (zero reply bytes) and firewall-rejected attempts
-// answered by a single RST (typically 54-60 B in, a few SYNs out, 0s duration).
+// unanswered SYN retries (zero reply bytes, instant or timing out after the
+// SYN retry schedule) and firewall-rejected attempts answered by a single RST
+// (typically 54-60 B in, a few SYNs out, 0s duration).
 func isRejectedTCPProbe(fl protocol.FlowSummary) bool {
-	if !strings.EqualFold(fl.L4Proto, "tcp") || fl.DurationSec != 0 {
+	if !strings.EqualFold(fl.L4Proto, "tcp") {
 		return false
 	}
-	if fl.BytesIn == 0 {
-		return true
+	if fl.BytesIn == 0 && fl.PacketsIn == 0 {
+		return isUnansweredSYN(fl)
+	}
+	if fl.DurationSec != 0 {
+		return false
 	}
 	return fl.BytesIn <= 80 && fl.BytesOut <= 320
+}
+
+// isUnansweredSYN reports a TCP flow with no reply whose outbound traffic is
+// consistent with SYN retries only. With no reply the handshake never
+// completed, but a flow that still shows payload-sized outbound traffic (an
+// asymmetric capture, or data sent without any answer) is not treated as an
+// unanswered SYN and keeps raising reviews.
+func isUnansweredSYN(fl protocol.FlowSummary) bool {
+	switch strings.ToUpper(fl.TCPState) {
+	case "", "NONE", "SYN_SENT", "CLOSE":
+	default:
+		// Conntrack saw the connection progress past the SYN.
+		return false
+	}
+	if fl.PacketsOut > 0 {
+		return fl.BytesOut <= fl.PacketsOut*maxSYNPacketBytes
+	}
+	return fl.BytesOut <= maxUnansweredSYNBytes
 }
 
 func (e *Engine) finalizeRawIPFlow(ctx context.Context, host *store.HostRecord, fl protocol.FlowSummary, deltaOut, deltaIn int64, flowStart time.Time, inserted bool, prevDurSec int) error {
