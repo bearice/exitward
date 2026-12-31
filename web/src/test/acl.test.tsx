@@ -11,7 +11,8 @@ import type { Host, PolicyRule } from '../types/api';
 import { ADMIN, mockApi } from './helpers';
 
 const NOW = Date.parse('2026-12-31T05:00:00Z');
-const FUTURE = '2026-12-31T09:00:00Z';
+// Far-future so render tests, which use the real clock, keep this temp rule active.
+const FUTURE = '2099-01-01T00:00:00Z';
 const PAST = '2026-12-30T01:00:00Z';
 
 const HOSTS: Host[] = [
