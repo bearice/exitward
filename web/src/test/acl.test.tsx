@@ -11,8 +11,10 @@ import type { Host, PolicyRule } from '../types/api';
 import { ADMIN, mockApi } from './helpers';
 
 const NOW = Date.parse('2026-12-31T05:00:00Z');
-const FUTURE = '2026-12-31T09:00:00Z';
-const PAST = '2026-12-30T01:00:00Z';
+// Relative to now so the fixtures never age out (fixed dates broke CI once
+// the "future" expiry passed).
+const FUTURE = new Date(Date.now() + 7 * 24 * 3600 * 1000).toISOString();
+const PAST = new Date(Date.now() - 24 * 3600 * 1000).toISOString();
 
 const HOSTS: Host[] = [
   { id: 'ws-obs', network_id: 'net-a', display_name: 'Dev Laptop', role: 'workstation', mode: 'observe' },
