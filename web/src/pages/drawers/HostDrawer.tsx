@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from 'react';
 import { api, hostPath } from '../../api/client';
 import { DataTable } from '../../components/DataTable';
 import { DrawerLayout } from '../../components/Drawer';
+import { HostAclRules } from '../../components/HostAclRules';
 import { ctxObj, HostContextSection } from '../../components/HostContext';
 import { SignalCard } from '../../components/SignalCard';
 import { FlowTable, ReviewTable } from '../../components/Tables';
@@ -11,9 +12,11 @@ import { Badge, EmptyState, ErrorBox, KV, Section, Skeleton, Tag, Tags, TimeAgo 
 import { useConsole } from '../../hooks/useConsole';
 import { useDrawers } from '../../hooks/useDrawers';
 import { useLoad } from '../../hooks/useLoad';
-import { l7InspectLabel, PAGE_MAX } from '../../lib/constants';
+import { l7InspectBadge } from '../../lib/acl';
+import { DESIRED_NOTE, l7InspectLabel, PAGE_MAX } from '../../lib/constants';
 import { fmtAbs, fmtBytes, fmtNum } from '../../lib/format';
-import type { Baseline, ExternalSignal, Flow, Host, ReviewItem } from '../../types/api';
+import type { Baseline, ExternalSignal, Flow, Host, PolicyRule, ReviewItem } from '../../types/api';
+import { tempGrantDialog, upsertPolicyDialog } from '../Policies';
 import { BootstrapControl, InventoryControl, PostureControl } from './HostActions';
 
 export function HostDrawer({ netId, hostId, known }: { netId: string; hostId: string; known?: Host }) {
@@ -73,7 +76,7 @@ export function HostDrawer({ netId, hostId, known }: { netId: string; hostId: st
         <PostureControl netId={netId} host={host} />
         <InventoryControl netId={netId} host={host} signal={signal} />
         <BootstrapControl netId={netId} host={host} />
-        <HostTabs netId={netId} hostId={hostId} />
+        <HostTabs netId={netId} hostId={hostId} host={host} />
       </div>
     </DrawerLayout>
   );
@@ -93,21 +96,54 @@ export function HostGlanceCard({ host }: { host: Host }) {
   );
 }
 
-const TABS: [string, string][] = [['baselines', 'Baselines'], ['reviews', 'Reviews'], ['flows', 'Recent flows'], ['signals', 'Signals']];
+const TABS: [string, string][] = [['acl', 'ACL'], ['baselines', 'Baselines'], ['reviews', 'Reviews'], ['flows', 'Recent flows'], ['signals', 'Signals']];
 
-function HostTabs({ netId, hostId }: { netId: string; hostId: string }) {
-  const [tab, setTab] = useState('baselines');
+function HostTabs({ netId, hostId, host }: { netId: string; hostId: string; host: Host }) {
+  const [tab, setTab] = useState('acl');
   return (
     <div>
       <div className="tabs" role="tablist">
         {TABS.map(([k, label]) => <button key={k} role="tab" aria-selected={tab === k} data-k={k} className={tab === k ? 'active' : undefined} onClick={() => setTab(k)}>{label}</button>)}
       </div>
       <div>
+        {tab === 'acl' ? <HostAclTab netId={netId} hostId={hostId} host={host} /> : null}
         {tab === 'baselines' ? <HostBaselines netId={netId} hostId={hostId} /> : null}
         {tab === 'reviews' ? <HostReviews netId={netId} hostId={hostId} /> : null}
         {tab === 'flows' ? <HostFlows netId={netId} hostId={hostId} /> : null}
         {tab === 'signals' ? <HostSignals netId={netId} hostId={hostId} /> : null}
       </div>
+    </div>
+  );
+}
+
+function HostAclTab({ netId, hostId, host }: { netId: string; hostId: string; host: Host }) {
+  const c = useConsole();
+  const { showPolicy } = useDrawers();
+  const { data, error } = useLoad(signal => api<{ rules?: PolicyRule[] }>('/api/v1/policies', null, signal), [netId, hostId], { global: false });
+  const canAdmin = c.canWrite() && c.can('policy_admin');
+  const canTemp = c.canWrite() && (c.can('grant_temp') || c.can('policy_admin'));
+  const preset = { network_id: netId, scope_type: 'host', scope_id: hostId, action: 'allow' };
+  const l7 = l7InspectBadge(host.l7_inspect);
+  const revoke = async (r: PolicyRule) => {
+    const v = await c.prompt({ title: `Revoke ${r.action} rule`, submit: 'Revoke', fields: [{ key: 'reason', label: 'Reason', type: 'textarea' }], note: `${r.pattern} · ${r.scope_type} ${r.scope_id || ''} @ ${r.network_id}. ${DESIRED_NOTE}.` });
+    if (!v) return;
+    const res = await c.policyWrite('DELETE', `/api/v1/policies/${encodeURIComponent(r.id)}?network_id=${encodeURIComponent(r.network_id)}`, { reason: v.reason }, { success: 'Revoked' });
+    if (res) c.refresh();
+  };
+  return (
+    <div style={{ display: 'grid', gap: '10px' }} data-testid="host-acl-tab">
+      <div className="toolbar">
+        <Badge text={l7.text} cls={l7.cls} />
+        <span className="spacer" />
+        {canAdmin ? <button className="btn btn-sm btn-primary" onClick={async () => { if (await upsertPolicyDialog(c, [netId], undefined, preset)) c.refresh(); }}>+ Allow rule</button> : null}
+        {canTemp ? <button className="btn btn-sm" onClick={async () => { if (await tempGrantDialog(c, [netId], preset)) c.refresh(); }}>+ Temp allow</button> : null}
+      </div>
+      {error ? <ErrorBox>{error}</ErrorBox> : !data ? <Skeleton rows={4} /> : (
+        <div className="card"><div className="card-body">
+          <HostAclRules rules={data.rules || []} host={host} canEdit={canAdmin} onSelect={showPolicy}
+            onEdit={async r => { if (await upsertPolicyDialog(c, [netId], r)) c.refresh(); }} onRevoke={revoke} />
+        </div></div>
+      )}
     </div>
   );
 }

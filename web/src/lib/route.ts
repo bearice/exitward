@@ -9,10 +9,14 @@ export const ROUTE_TITLES: Record<string, string> = {
   hosts: 'Hosts',
   flows: 'Flows',
   gateways: 'Gateways',
-  policies: 'Policies',
+  acl: 'ACL',
   suppressions: 'Signal Suppressions',
   triage: 'Triage Rules',
   audit: 'Audit Log',
+};
+
+const ROUTE_ALIASES: Record<string, string> = {
+  policies: 'acl',
 };
 
 export type ParamPatch = Record<string, string | number | null | undefined>;
@@ -22,7 +26,8 @@ const keep = (k: string, v: unknown) => v !== null && v !== undefined && (v !== 
 export function parseHash(hash: string): { name: string; params: Params } {
   const raw = hash.replace(/^#\/?/, '');
   const i = raw.indexOf('?');
-  const name = i >= 0 ? raw.slice(0, i) : raw;
+  const rawName = i >= 0 ? raw.slice(0, i) : raw;
+  const name = ROUTE_ALIASES[rawName] || rawName;
   const qs = i >= 0 ? raw.slice(i + 1) : '';
   return { name: ROUTE_TITLES[name] ? name : 'overview', params: Object.fromEntries(new URLSearchParams(qs)) };
 }
