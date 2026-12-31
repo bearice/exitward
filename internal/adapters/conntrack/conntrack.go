@@ -19,6 +19,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/bearice/exitward/internal/adapters/adapterhealth"
 	"github.com/bearice/exitward/internal/domain"
 	"github.com/bearice/exitward/internal/protocol"
 )
@@ -75,6 +76,8 @@ type Watcher struct {
 	malformed   int64
 	lastErr     string
 	startCache  map[uint32]time.Time
+	createdAt   time.Time
+	dropWin     *adapterhealth.Counter
 }
 
 // NewWatcher validates cfg and applies defaults.
@@ -97,6 +100,7 @@ func NewWatcher(cfg Config) (*Watcher, error) {
 		cfg:        cfg,
 		prefixes:   prefixes,
 		startCache: make(map[uint32]time.Time),
+		createdAt:  time.Now(),
 	}, nil
 }
 
@@ -154,24 +158,34 @@ func (w *Watcher) setLastError(err error) {
 
 // Status reports the conntrack_netlink adapter health: "error" while the last
 // socket operation failed, "degraded" once any notification was lost, else "ok".
-func (w *Watcher) Status() protocol.Adapter {
+func (w *Watcher) Status() protocol.Adapter { return w.StatusAt(time.Now()) }
+
+// StatusAt reports "error" on socket failure, "degraded" while lost
+// notifications (ENOBUFS overruns or queue overflow) rose within the last
+// 10 minutes, else "ok". Drops stays cumulative.
+func (w *Watcher) StatusAt(now time.Time) protocol.Adapter {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	status := "ok"
 	drops := w.kernelDrops + w.queueDrops
-	switch {
-	case w.lastErr != "":
-		status = "error"
-	case drops > 0:
-		status = "degraded"
-	}
-	return protocol.Adapter{
+	a := protocol.Adapter{
 		Name:       AdapterName,
-		Status:     status,
+		Status:     adapterhealth.StatusOK,
 		LastError:  w.lastErr,
 		EventsRead: w.eventsRead,
 		Drops:      drops,
+		Counters:   map[string]int64{"kernel_drops": w.kernelDrops, "queue_drops": w.queueDrops},
 	}
+	if w.dropWin == nil {
+		w.dropWin = adapterhealth.NewCounter(adapterhealth.DefaultCounterWindow, w.createdAt)
+	}
+	if n := w.dropWin.Observe(now, drops); n > 0 {
+		adapterhealth.Worsen(&a, adapterhealth.StatusDegraded,
+			fmt.Sprintf("lost %d notifications in the last %s", n, adapterhealth.Dur(adapterhealth.DefaultCounterWindow)))
+	}
+	if w.lastErr != "" {
+		adapterhealth.Worsen(&a, adapterhealth.StatusError, "")
+	}
+	return a
 }
 
 // Pending is the current queue depth.

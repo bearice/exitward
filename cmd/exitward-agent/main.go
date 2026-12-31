@@ -78,6 +78,11 @@ func main() {
 			os.Exit(1)
 		}
 		follower.SetStartAtEnd(cfg.Suricata.StartAtEnd)
+		follower.SetCaptureWindow(time.Duration(cfg.Suricata.CaptureDropWindowSec) * time.Second)
+		suricataHealth = suricata.HealthOptions{
+			DropThreshold: cfg.Suricata.CaptureDropThresholdPct / 100,
+			SilenceAfter:  time.Duration(cfg.Suricata.SilenceAfterSec) * time.Second,
+		}
 		if cfg.Suricata.EthernetMACBinding {
 			ethCIDRs := cfg.Suricata.EffectiveEthernetCIDRs(cfg.LocalCIDRs)
 			if err := follower.EnableEthernetBinding(suricata.EthernetBinding{
@@ -146,6 +151,7 @@ func main() {
 			SensorInstanceID: cfg.SensorInstanceID,
 			CapturePoint:     cfg.CapturePoint,
 			AllowRemoteTCP:   cfg.DNSTap.AllowRemoteTCP,
+			SilenceAfter:     time.Duration(cfg.DNSTap.SilenceAfterSec) * time.Second,
 		})
 		if err != nil {
 			logger.Error("init dnstap receiver failed", "err", err)
@@ -816,6 +822,9 @@ func isolateUnencodable(staged []protocol.TelemetryEvent, health *protocol.Agent
 	return kept, health
 }
 
+// suricataHealth carries the configured suricata_eve health thresholds.
+var suricataHealth suricata.HealthOptions
+
 func buildHealth(sp *spool.Spool, f *suricata.Follower, lastErr string, nw *neigh.Watcher, lw *leases.Watcher, dt *dnstap.Receiver, cw *conntrack.Watcher, ac *agent.AlertController) *protocol.AgentHealth {
 	h := &protocol.AgentHealth{
 		AgentVersion:   agentVersion,
@@ -833,20 +842,13 @@ func buildHealth(sp *spool.Spool, f *suricata.Follower, lastErr string, nw *neig
 		h.EvictedAlertKeys = st.EvictedKeys
 	}
 	if f != nil {
-		status := "ok"
-		if lastErr != "" {
-			status = "error"
-		} else if f.CaptureDrops() > 0 || f.ParseErrors() > 0 {
-			status = "degraded"
-		}
+		// Windowed rules (see suricata.Follower.Health): the cumulative
+		// kernel drop counter alone never degrades the adapter.
+		ad, capture := f.Health(h.ReportedAt, lastErr, suricataHealth)
 		h.ParseErrors = f.ParseErrors()
 		h.CaptureDrops = f.CaptureDrops()
-		h.AdapterStatuses = append(h.AdapterStatuses, protocol.Adapter{
-			Name:       "suricata_eve",
-			Status:     status,
-			LastError:  lastErr,
-			EventsRead: f.EventsRead(),
-		})
+		h.Capture = &capture
+		h.AdapterStatuses = append(h.AdapterStatuses, ad)
 	}
 	if nw != nil {
 		nErr := nw.LastError()

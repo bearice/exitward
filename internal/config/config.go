@@ -421,6 +421,10 @@ type DNSTapConfig struct {
 	// non-loopback producers. dnstap has no producer authentication, so TCP
 	// is loopback-only by default; prefer a unix socket with socket_mode.
 	AllowRemoteTCP bool `yaml:"allow_remote_tcp"`
+	// SilenceAfterSec degrades the dnstap adapter when no frame arrived
+	// since start, or none for this many seconds (0 = 600, negative
+	// disables silence detection).
+	SilenceAfterSec int `yaml:"silence_after_sec"`
 }
 
 // ConntrackConfig enables the Linux netfilter conntrack (ctnetlink) flow
@@ -597,6 +601,15 @@ type SuricataConfig struct {
 	EthernetCIDRs []string `yaml:"ethernet_cidrs"`
 	// EthernetIgnoreMACs are unicast MACs never bound (gateway, proxy-ARP).
 	EthernetIgnoreMACs []string `yaml:"ethernet_ignore_macs"`
+	// CaptureDropThresholdPct degrades suricata_eve when kernel capture
+	// drops reach this percentage of kernel packets within the last
+	// CaptureDropWindowSec (0 = 1.0%).
+	CaptureDropThresholdPct float64 `yaml:"capture_drop_threshold_pct"`
+	// CaptureDropWindowSec is the drop-rate window (0 = 300).
+	CaptureDropWindowSec int `yaml:"capture_drop_window_sec"`
+	// SilenceAfterSec degrades suricata_eve when no EVE line was read since
+	// start, or none for this many seconds (0 = 600, negative disables).
+	SilenceAfterSec int `yaml:"silence_after_sec"`
 }
 
 // EffectiveEthernetCIDRs returns ethernet_cidrs, or localCIDRs when unset.
@@ -1027,6 +1040,12 @@ func (c *AgentConfig) Validate() error {
 	}
 	if err := c.Export.Validate(c.PolicySync.Enabled); err != nil {
 		return err
+	}
+	if t := c.Suricata.CaptureDropThresholdPct; t < 0 || t > 100 {
+		return fmt.Errorf("suricata.capture_drop_threshold_pct must be between 0 and 100 (got %v)", t)
+	}
+	if c.Suricata.CaptureDropWindowSec < 0 {
+		return errors.New("suricata.capture_drop_window_sec must not be negative")
 	}
 	if err := c.Suricata.validateEthernet(c.LocalCIDRs); err != nil {
 		return err

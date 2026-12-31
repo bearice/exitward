@@ -198,6 +198,7 @@ func (s *Store) UpsertAgentHeartbeat(ctx context.Context, a store.AgentRecord) e
 			network_id = EXCLUDED.network_id,
 			name = EXCLUDED.name,
 			role = EXCLUDED.role,
+			desired_revision = GREATEST(agents.desired_revision, EXCLUDED.desired_revision),
 			installed_revision = GREATEST(agents.installed_revision, EXCLUDED.installed_revision),
 			acked_revision = GREATEST(agents.acked_revision, EXCLUDED.acked_revision),
 			last_heartbeat_at = EXCLUDED.last_heartbeat_at,

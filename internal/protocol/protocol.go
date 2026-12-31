@@ -42,8 +42,13 @@ type AgentHealth struct {
 	SpoolEvictions int64  `json:"spool_evictions"`
 	Quarantined    int64  `json:"quarantined_batches"`
 	ParseErrors    int64  `json:"parse_errors"`
-	CaptureDrops   int64  `json:"capture_drops"`
-	CollectorLagMs int64  `json:"collector_lag_ms"`
+	// CaptureDrops is the sensor's cumulative kernel drop counter (since
+	// the sensor last started). Informational: health uses Capture's
+	// windowed rate.
+	CaptureDrops   int64 `json:"capture_drops"`
+	CollectorLagMs int64 `json:"collector_lag_ms"`
+	// Capture carries the windowed capture drop rate (added after v0.13.0).
+	Capture *CaptureHealth `json:"capture,omitempty"`
 	// Cumulative (since agent start) L2 alert control counters.
 	DroppedAlerts      int64      `json:"dropped_alerts,omitempty"`
 	CoalescedAlerts    int64      `json:"coalesced_alerts,omitempty"`
@@ -69,6 +74,35 @@ type Adapter struct {
 	// Drops counts notifications the adapter lost (e.g. conntrack ENOBUFS
 	// overruns and queue overflow). Optional; AgentHealth is outside the payload hash.
 	Drops int64 `json:"drops,omitempty"`
+	// Reason explains a non-ok Status in operator terms (e.g. silence or a
+	// recent drop rate). Optional; added after v0.13.0.
+	Reason string `json:"reason,omitempty"`
+	// LastEventAt is when the adapter last received data, if it tracks it.
+	LastEventAt *time.Time `json:"last_event_at,omitempty"`
+	// Clients is the number of connected producers for listening adapters
+	// (dnstap). Nil when not applicable.
+	Clients *int `json:"clients,omitempty"`
+	// Counters holds informational cumulative counters (since agent start)
+	// that no longer drive Status on their own.
+	Counters map[string]int64 `json:"counters,omitempty"`
+}
+
+// CaptureHealth is the sensor capture drop rate over a trailing window,
+// computed from cumulative kernel counters with sensor restarts handled.
+type CaptureHealth struct {
+	// Known is false until the window holds two readings.
+	Known           bool    `json:"known"`
+	WindowSec       int64   `json:"window_sec"`
+	WindowPackets   int64   `json:"window_packets"`
+	WindowDrops     int64   `json:"window_drops"`
+	WindowDropRatio float64 `json:"window_drop_ratio"`
+	// DropThreshold is the ratio at or above which the sensor adapter is
+	// degraded.
+	DropThreshold float64    `json:"drop_threshold,omitempty"`
+	KernelPackets int64      `json:"kernel_packets"`
+	KernelDrops   int64      `json:"kernel_drops"`
+	Restarts      int64      `json:"sensor_restarts,omitempty"`
+	LastSampleAt  *time.Time `json:"last_sample_at,omitempty"`
 }
 
 type TelemetryEvent struct {

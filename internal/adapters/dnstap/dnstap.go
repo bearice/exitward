@@ -26,6 +26,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/bearice/exitward/internal/adapters/adapterhealth"
 	"github.com/bearice/exitward/internal/domain"
 	"github.com/bearice/exitward/internal/protocol"
 )
@@ -68,7 +69,16 @@ type Options struct {
 	// interface and accepts non-loopback peers. dnstap carries no producer
 	// authentication, so by default TCP is restricted to loopback.
 	AllowRemoteTCP bool
+	// SilenceAfter degrades the adapter when no dnstap frame has arrived
+	// since start, or none for this long. 0 = DefaultSilenceAfter,
+	// negative disables silence detection.
+	SilenceAfter time.Duration
 }
+
+// DefaultSilenceAfter: a resolver serving a LAN answers queries every few
+// seconds, so 10 minutes without a single frame means the producer is not
+// connected or has stopped sending.
+const DefaultSilenceAfter = 10 * time.Minute
 
 // Receiver listens for dnstap streams and queues dns_observation events.
 type Receiver struct {
@@ -97,6 +107,13 @@ type Receiver struct {
 	invalidTime atomic.Int64
 	invalidMsg  atomic.Int64
 	unrelated   atomic.Int64
+
+	// Health: when listening began, when the last data frame arrived
+	// (unix nanos, 0 = never), and the recent-increase window over the
+	// error counters (guarded by mu).
+	startedAt   atomic.Int64
+	lastFrameAt atomic.Int64
+	errWin      *adapterhealth.Counter
 }
 
 // isLoopbackHost reports whether a listen host is a loopback literal or localhost.
@@ -238,6 +255,7 @@ func (r *Receiver) Listen() error {
 	r.mu.Lock()
 	r.ln = ln
 	r.mu.Unlock()
+	r.startedAt.Store(time.Now().UnixNano())
 	return nil
 }
 
@@ -462,6 +480,7 @@ func writeControl(c net.Conn, typ uint32, contentTypes ...string) error {
 // HandleFrame decodes one dnstap data frame and enqueues the resulting
 // event, if any. It reports whether an event was queued.
 func (r *Receiver) HandleFrame(data []byte, now time.Time) bool {
+	r.lastFrameAt.Store(now.UnixNano())
 	fr, err := DecodeFrame(data)
 	if err != nil {
 		r.parseErrors.Add(1)
@@ -716,32 +735,74 @@ func (r *Receiver) setErr(err error) {
 	r.mu.Unlock()
 }
 
+// Clients is the number of currently connected dnstap producers.
+func (r *Receiver) Clients() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.conns)
+}
+
+// LastFrameAt is when the last dnstap data frame arrived (zero if never).
+func (r *Receiver) LastFrameAt() time.Time {
+	if n := r.lastFrameAt.Load(); n != 0 {
+		return time.Unix(0, n).UTC()
+	}
+	return time.Time{}
+}
+
 // Status summarizes receiver health for AgentHealth.AdapterStatuses.
-func (r *Receiver) Status() protocol.Adapter {
-	st := protocol.Adapter{Name: AdapterName, Status: "ok", EventsRead: r.EventsRead(), LastError: r.LastError()}
+func (r *Receiver) Status() protocol.Adapter { return r.StatusAt(time.Now()) }
+
+// StatusAt summarizes receiver health at now. Rules, worst wins:
+//   - error: the listener never bound;
+//   - degraded: drops, parse/frame errors, rejected connections or invalid
+//     messages rose within the last 10 minutes (the cumulative counts stay
+//     in Counters and Drops);
+//   - degraded: no frame since listening began, or none for SilenceAfter.
+func (r *Receiver) StatusAt(now time.Time) protocol.Adapter {
+	st := protocol.Adapter{Name: AdapterName, Status: adapterhealth.StatusOK, EventsRead: r.EventsRead(), LastError: r.LastError(), Drops: r.Dropped()}
+	clients := r.Clients()
+	st.Clients = &clients
 	// A receiver that never managed to bind is an error, not merely degraded.
 	listenFailed := r.Addr() == nil && st.LastError != ""
+	counters := []struct {
+		name string
+		v    int64
+	}{
+		{"dropped", r.Dropped()},
+		{"parse_errors", r.ParseErrors()},
+		{"frame_errors", r.FrameErrors()},
+		{"rejected_conns", r.RejectedConns()},
+		{"invalid_time", r.InvalidTimes()},
+		{"invalid_messages", r.InvalidMessages()},
+	}
 	var notes []string
-	if d := r.Dropped(); d > 0 {
-		notes = append(notes, "dropped="+strconv.FormatInt(d, 10))
+	var total int64
+	st.Counters = map[string]int64{}
+	for _, c := range counters {
+		st.Counters[c.name] = c.v
+		total += c.v
+		if c.v > 0 {
+			notes = append(notes, c.name+"="+strconv.FormatInt(c.v, 10))
+		}
 	}
-	if p := r.ParseErrors(); p > 0 {
-		notes = append(notes, "parse_errors="+strconv.FormatInt(p, 10))
+	started := time.Time{}
+	if n := r.startedAt.Load(); n != 0 {
+		started = time.Unix(0, n)
 	}
-	if f := r.FrameErrors(); f > 0 {
-		notes = append(notes, "frame_errors="+strconv.FormatInt(f, 10))
+	r.mu.Lock()
+	if r.errWin == nil {
+		base := started
+		if base.IsZero() {
+			base = now
+		}
+		r.errWin = adapterhealth.NewCounter(adapterhealth.DefaultCounterWindow, base)
 	}
-	if rc := r.RejectedConns(); rc > 0 {
-		notes = append(notes, "rejected_conns="+strconv.FormatInt(rc, 10))
-	}
-	if n := r.InvalidTimes(); n > 0 {
-		notes = append(notes, "invalid_time="+strconv.FormatInt(n, 10))
-	}
-	if n := r.InvalidMessages(); n > 0 {
-		notes = append(notes, "invalid_messages="+strconv.FormatInt(n, 10))
-	}
-	if len(notes) > 0 {
-		st.Status = "degraded"
+	recent := r.errWin.Observe(now, total)
+	r.mu.Unlock()
+	if recent > 0 {
+		adapterhealth.Worsen(&st, adapterhealth.StatusDegraded,
+			"receiver errors rose by "+strconv.FormatInt(recent, 10)+" in the last "+adapterhealth.Dur(adapterhealth.DefaultCounterWindow))
 		if st.LastError == "" {
 			st.LastError = strings.Join(notes, " ")
 		} else {
@@ -749,7 +810,22 @@ func (r *Receiver) Status() protocol.Adapter {
 		}
 	}
 	if listenFailed {
-		st.Status = "error"
+		adapterhealth.Worsen(&st, adapterhealth.StatusError, "listener not bound")
+		return st
+	}
+	silence := r.opts.SilenceAfter
+	if silence == 0 {
+		silence = DefaultSilenceAfter
+	}
+	if silence > 0 && !started.IsZero() {
+		last := r.LastFrameAt()
+		before := st.Reason
+		adapterhealth.Silence{Grace: silence, Quiet: silence}.Apply(&st, started, last, now)
+		if st.Reason != before && clients == 0 {
+			adapterhealth.Worsen(&st, adapterhealth.StatusDegraded, "no producer connected")
+		}
+	} else if last := r.LastFrameAt(); !last.IsZero() {
+		st.LastEventAt = &last
 	}
 	return st
 }

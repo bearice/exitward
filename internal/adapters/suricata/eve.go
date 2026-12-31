@@ -16,6 +16,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/bearice/exitward/internal/adapters/adapterhealth"
 	"github.com/bearice/exitward/internal/domain"
 	"github.com/bearice/exitward/internal/protocol"
 )
@@ -59,6 +60,12 @@ type Follower struct {
 	parseErrors  int64
 	captureDrops int64
 	eventsRead   int64
+
+	// Health tracking (see health.go).
+	startedAt  time.Time
+	lastLineAt time.Time
+	capture    *adapterhealth.CaptureWindow
+	parseWin   *adapterhealth.Counter
 }
 
 func NewFollower(path, sensorInstanceID, sensorRunID, capturePoint string, localCIDRs []string, maxLineBytes int, start Cursor) (*Follower, error) {
@@ -81,6 +88,8 @@ func NewFollower(path, sensorInstanceID, sensorRunID, capturePoint string, local
 		localPrefixes:    prefixes,
 		maxLineBytes:     maxLineBytes,
 		cursor:           start,
+		startedAt:        time.Now().UTC(),
+		capture:          adapterhealth.NewCaptureWindow(0),
 	}, nil
 }
 
@@ -252,6 +261,7 @@ func (f *Follower) ReadBatchLimited(start Cursor, lim ReadLimits) (BatchResult, 
 				break
 			}
 			cur.Offset += int64(len(line))
+			f.lastLineAt = time.Now().UTC()
 			if len(f.headSig) < headSigBytes {
 				f.headSig = readHeadSig(f.file)
 			}
@@ -323,6 +333,8 @@ func (f *Follower) ReadBatchLimited(start Cursor, lim ReadLimits) (BatchResult, 
 			f.eventsRead++
 			if ev.Kind == protocol.EventKindSensorStats && ev.Stats != nil {
 				f.captureDrops = ev.Stats.CaptureDrops
+				f.capture.Observe(adapterhealth.CaptureSample{At: ev.ObservedAt,
+					Packets: ev.Stats.CapturePackets, Drops: ev.Stats.CaptureDrops})
 			}
 			if bind != nil {
 				events = append(events, *bind)

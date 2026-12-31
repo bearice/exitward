@@ -209,6 +209,41 @@ export interface Gateway {
   installed_revision?: number;
   acked_revision?: number;
   health_json?: string;
+  /** Derived by the server (absent from servers before this field existed). */
+  health_summary?: GatewaySummary;
+}
+
+export interface GatewayAdapter {
+  name: string;
+  status?: string;
+  events_read?: number;
+  last_error?: string;
+  reason?: string;
+  last_event_at?: string;
+  clients?: number;
+  drops?: number;
+  counters?: Record<string, number>;
+}
+
+export interface CaptureHealth {
+  known?: boolean;
+  window_sec?: number;
+  window_packets?: number;
+  window_drops?: number;
+  window_drop_ratio?: number;
+  drop_threshold?: number;
+  kernel_packets?: number;
+  kernel_drops?: number;
+  sensor_restarts?: number;
+  last_sample_at?: string;
+}
+
+export interface GatewaySummary {
+  status: string;
+  reasons?: string[];
+  heartbeat_age_sec?: number;
+  capture?: CaptureHealth;
+  adapters?: GatewayAdapter[];
 }
 
 export interface GatewayHealth {
@@ -223,7 +258,8 @@ export interface GatewayHealth {
   parse_errors?: number;
   capture_drops?: number;
   collector_lag_ms?: number;
-  adapters?: { name: string; status?: string; events_read?: number; last_error?: string }[];
+  capture?: CaptureHealth;
+  adapters?: GatewayAdapter[];
 }
 
 export interface ScopedRecord {

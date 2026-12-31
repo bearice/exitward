@@ -1,0 +1,81 @@
+package suricata
+
+import (
+	"strconv"
+	"time"
+
+	"github.com/bearice/exitward/internal/adapters/adapterhealth"
+	"github.com/bearice/exitward/internal/protocol"
+)
+
+// AdapterName is reported in AgentHealth.AdapterStatuses.
+const AdapterName = "suricata_eve"
+
+// DefaultSilenceAfter is how long the EVE log may stay quiet (or empty after
+// start) before suricata_eve is degraded. Suricata writes stats records
+// every few seconds and flow/dns records continuously on a gateway, so 10
+// minutes of silence means the sensor or its EVE output has stopped.
+const DefaultSilenceAfter = 10 * time.Minute
+
+// HealthOptions tunes Health. Zero values select the defaults.
+type HealthOptions struct {
+	// DropThreshold is the windowed capture drop fraction (0.01 = 1%) at
+	// or above which the adapter is degraded.
+	DropThreshold float64
+	// SilenceAfter: 0 = DefaultSilenceAfter, negative disables.
+	SilenceAfter time.Duration
+}
+
+// SetCaptureWindow changes the capture drop-rate window (default 5m).
+// Call before reading.
+func (f *Follower) SetCaptureWindow(d time.Duration) {
+	f.capture = adapterhealth.NewCaptureWindow(d)
+}
+
+// LastLineAt is when the follower last consumed a complete EVE line.
+func (f *Follower) LastLineAt() time.Time { return f.lastLineAt }
+
+// Health builds the suricata_eve adapter status and the windowed capture
+// summary at now. Rules, worst wins:
+//   - error: lastErr (the collector's most recent read error) is set;
+//   - degraded: the capture drop ratio over the window is >= DropThreshold;
+//   - degraded: parse errors rose within the last 10 minutes;
+//   - degraded: no EVE line since start, or none for SilenceAfter.
+//
+// The cumulative kernel drop and parse error counters stay available in
+// AgentHealth.CaptureDrops / ParseErrors and Adapter.Counters.
+func (f *Follower) Health(now time.Time, lastErr string, opts HealthOptions) (protocol.Adapter, protocol.CaptureHealth) {
+	a := protocol.Adapter{Name: AdapterName, Status: adapterhealth.StatusOK, LastError: lastErr, EventsRead: f.eventsRead}
+	if lastErr != "" {
+		adapterhealth.Worsen(&a, adapterhealth.StatusError, "eve read failed")
+	}
+	capture := f.capture.Snapshot()
+	capture.DropThreshold = opts.DropThreshold
+	if capture.DropThreshold <= 0 {
+		capture.DropThreshold = adapterhealth.DefaultCaptureDropThreshold
+	}
+	if reason, bad := adapterhealth.Evaluate(capture, opts.DropThreshold); bad {
+		adapterhealth.Worsen(&a, adapterhealth.StatusDegraded, reason)
+	}
+	if f.parseWin == nil {
+		f.parseWin = adapterhealth.NewCounter(adapterhealth.DefaultCounterWindow, f.startedAt)
+	}
+	if n := f.parseWin.Observe(now, f.parseErrors); n > 0 {
+		adapterhealth.Worsen(&a, adapterhealth.StatusDegraded,
+			"parse errors rose by "+strconv.FormatInt(n, 10)+" in the last "+adapterhealth.Dur(adapterhealth.DefaultCounterWindow))
+	}
+	silence := opts.SilenceAfter
+	if silence == 0 {
+		silence = DefaultSilenceAfter
+	}
+	if silence < 0 {
+		silence = 0
+	}
+	adapterhealth.Silence{Grace: silence, Quiet: silence}.Apply(&a, f.startedAt, f.lastLineAt, now)
+	a.Counters = map[string]int64{
+		"kernel_drops":   capture.KernelDrops,
+		"kernel_packets": capture.KernelPackets,
+		"parse_errors":   f.parseErrors,
+	}
+	return a, capture
+}

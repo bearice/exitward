@@ -11,7 +11,9 @@ import type { Host, PolicyRule } from '../types/api';
 import { ADMIN, mockApi } from './helpers';
 
 const NOW = Date.parse('2026-12-31T05:00:00Z');
-const FUTURE = '2026-12-31T09:00:00Z';
+// Far enough ahead that page renders (which use the real clock) still treat
+// the temporary rule as active.
+const FUTURE = '2099-12-31T09:00:00Z';
 const PAST = '2026-12-30T01:00:00Z';
 
 const HOSTS: Host[] = [

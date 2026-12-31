@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/netip"
+	"strings"
 	"sync"
 	"syscall"
 	"testing"
@@ -485,8 +486,14 @@ func TestBoundedQueueDropsNewest(t *testing.T) {
 		t.Fatalf("remaining: %+v", got)
 	}
 	st := w.Status()
-	if st.Name != AdapterName || st.Status != "degraded" || st.Drops != 2 {
+	if st.Name != AdapterName || st.Status != "degraded" || st.Drops != 2 || !strings.Contains(st.Reason, "lost 2 notifications") {
 		t.Fatalf("status: %+v", st)
+	}
+	// Drops stop: the adapter recovers after the window while the
+	// cumulative count stays visible.
+	st = w.StatusAt(time.Now().Add(11 * time.Minute))
+	if st.Status != "ok" || st.Drops != 2 || st.Counters["queue_drops"] != 2 || st.Reason != "" {
+		t.Fatalf("drops must age out: %+v", st)
 	}
 }
 

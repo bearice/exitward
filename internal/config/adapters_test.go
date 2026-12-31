@@ -92,3 +92,24 @@ func TestServerExampleLAPIDisabled(t *testing.T) {
 		t.Fatalf("example lapi: %+v", cfg.CrowdSecLAPI)
 	}
 }
+
+func TestAgentHealthThresholds(t *testing.T) {
+	cfg, err := LoadAgentConfig("../../configs/agent.example.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Suricata.CaptureDropThresholdPct != 1.0 || cfg.Suricata.CaptureDropWindowSec != 300 || cfg.Suricata.SilenceAfterSec != 600 || cfg.DNSTap.SilenceAfterSec != 600 {
+		t.Fatalf("example health thresholds: suricata=%+v dnstap=%+v", cfg.Suricata, cfg.DNSTap)
+	}
+	for _, bad := range []func(c *AgentConfig){
+		func(c *AgentConfig) { c.Suricata.CaptureDropThresholdPct = -1 },
+		func(c *AgentConfig) { c.Suricata.CaptureDropThresholdPct = 101 },
+		func(c *AgentConfig) { c.Suricata.CaptureDropWindowSec = -5 },
+	} {
+		c := *cfg
+		bad(&c)
+		if err := c.Validate(); err == nil {
+			t.Fatalf("invalid suricata health config accepted: %+v", c.Suricata)
+		}
+	}
+}
