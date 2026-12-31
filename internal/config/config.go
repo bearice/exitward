@@ -20,6 +20,7 @@ import (
 
 type ServerConfig struct {
 	ListenAddr     string              `yaml:"listen_addr"`
+	TLS            ServerTLSConfig     `yaml:"tls"`
 	TrustedOrigins []string            `yaml:"trusted_origins"`
 	Database       DatabaseConfig      `yaml:"database"`
 	Limits         LimitsConfig        `yaml:"limits"`
@@ -391,6 +392,7 @@ type LLMConfig struct {
 
 type AgentConfig struct {
 	ServerURL        string             `yaml:"server_url"`
+	ServerTLS        AgentTLSConfig     `yaml:"server_tls"`
 	Token            string             `yaml:"token"`
 	TokenEnv         string             `yaml:"token_env"`
 	SensorInstanceID string             `yaml:"sensor_instance_id"`
@@ -679,6 +681,7 @@ func (c *ServerConfig) ApplyDefaults() {
 	if c.ListenAddr == "" {
 		c.ListenAddr = "127.0.0.1:8440"
 	}
+	c.TLS = c.TLS.WithDefaults()
 	if c.Database.Driver == "" {
 		c.Database.Driver = "sqlite"
 	}
@@ -823,6 +826,9 @@ func (e EnrichmentConfig) WithDefaults() EnrichmentConfig {
 }
 
 func (c *ServerConfig) Validate() error {
+	if err := c.TLS.Validate(); err != nil {
+		return err
+	}
 	switch c.Database.Driver {
 	case "sqlite", "postgres":
 	default:
@@ -1039,8 +1045,8 @@ func (c *AgentConfig) ApplyDefaults() {
 }
 
 func (c *AgentConfig) Validate() error {
-	if strings.TrimSpace(c.ServerURL) == "" {
-		return errors.New("server_url is required")
+	if err := c.validateServerURL(); err != nil {
+		return err
 	}
 	for _, cidr := range c.LocalCIDRs {
 		if _, err := netip.ParsePrefix(cidr); err != nil {

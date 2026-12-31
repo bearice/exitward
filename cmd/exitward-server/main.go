@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -27,6 +28,7 @@ import (
 	"github.com/bearice/exitward/internal/policy"
 	"github.com/bearice/exitward/internal/store"
 	"github.com/bearice/exitward/internal/store/factory"
+	"github.com/bearice/exitward/internal/tlsutil"
 	"github.com/bearice/exitward/internal/triage"
 )
 
@@ -317,21 +319,62 @@ func main() {
 		logger.Info("llm triage worker enabled", "model", cfg.LLM.Model, "daily_budget", cfg.LLM.DailyBudgetRequests)
 	}
 
+	// Optional native HTTPS listener next to the plain one (same handler).
+	// A bad configured certificate/key is fatal here, never a silent
+	// fallback to plain HTTP; later renewals are picked up without restart.
+	var httpsSrv *http.Server
+	var httpsLn net.Listener
+	if cfg.TLS.Enabled() {
+		reloader, err := tlsutil.NewCertReloader(cfg.TLS.CertFile, cfg.TLS.KeyFile,
+			time.Duration(cfg.TLS.ReloadCheckSec)*time.Second, logger)
+		if err != nil {
+			logger.Error("load tls certificate failed", "err", err)
+			os.Exit(1)
+		}
+		httpsLn, err = net.Listen("tcp", cfg.TLS.ListenAddr)
+		if err != nil {
+			logger.Error("tls listen failed", "addr", cfg.TLS.ListenAddr, "err", err)
+			os.Exit(1)
+		}
+		httpsSrv = &http.Server{
+			Handler:           httpSrv.Handler,
+			ReadHeaderTimeout: httpSrv.ReadHeaderTimeout,
+			TLSConfig:         reloader.TLSConfig(),
+		}
+		wg.Add(1)
+		go func() { defer wg.Done(); reloader.Run(ctx) }()
+	}
+
 	shutdownDone := make(chan struct{})
 	go func() {
 		<-ctx.Done()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
+		if httpsSrv != nil {
+			_ = httpsSrv.Shutdown(shutdownCtx)
+		}
 		_ = httpSrv.Shutdown(shutdownCtx)
 		close(shutdownDone)
 	}()
 
+	serveErr := make(chan error, 2)
+	if httpsSrv != nil {
+		logger.Info("exitward-server https listener starting", "addr", cfg.TLS.ListenAddr)
+		go func() { serveErr <- httpsSrv.ServeTLS(httpsLn, "", "") }()
+	}
 	logger.Info("exitward-server starting", "addr", cfg.ListenAddr, "db_driver", st.Driver())
-	if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-		logger.Error("http server failed", "err", err)
-		stop()
-		wg.Wait()
-		os.Exit(1)
+	go func() { serveErr <- httpSrv.ListenAndServe() }()
+	listeners := 1
+	if httpsSrv != nil {
+		listeners = 2
+	}
+	for i := 0; i < listeners; i++ {
+		if err := <-serveErr; err != nil && err != http.ErrServerClosed {
+			logger.Error("http server failed", "err", err)
+			stop()
+			wg.Wait()
+			os.Exit(1)
+		}
 	}
 	<-shutdownDone
 	wg.Wait()
