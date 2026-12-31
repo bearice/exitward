@@ -576,8 +576,17 @@ forward drop and are never intercepted. Marks are always written as
 `meta mark set meta mark & ~mask | value`. Config validation requires
 `mask != 0`, `value != 0` and `(value & ~mask) == 0`. An `input` rule drops
 unmarked direct connections to the proxy port. An `output` chain restricts
-`meta skuid <proxy_uid>` to gateway DNS and rejects destinations in
-`proxy_deny_*`. That set is the union of the mandatory-deny destinations and
+connections that `meta skuid <proxy_uid>` originates: it first accepts
+`ct direction reply` packets from that uid, then gateway DNS and any
+`allowed_control_endpoints`, and rejects destinations in `proxy_deny_*`. The
+reply accept has to come first. Replies on connections that someone else
+opened to the agent carry the proxy uid and a LAN destination. That covers
+SYN-ACKs and data from the agent's own listeners (for example the dnstap TCP
+input) and TPROXY replies to intercepted clients, which are sourced from the
+original destination. Without the accept, `proxy_deny_*` (which contains
+`local_cidrs`) rejects them. Conntrack runs at priority -200, so the
+direction is known at this hook. Flows the agent itself opens are in the
+original direction and still hit the reject. That set is the union of the mandatory-deny destinations and
 `local_cidrs`. This deliberately over-blocks for role- and host-scoped denies;
 the proxy still re-evaluates each dial precisely. The operator provisions
 policy routing for the mark (`ip rule fwmark value/mask lookup <t>` plus a
@@ -749,9 +758,13 @@ envelope. `AgentHealth` reports adapter `tls_proxy` (`ok` / `degraded` /
   forward chain still check `override_allow` before denies. The proxy is
   therefore stricter for domain overrides that overlap a deny.
 - The helper's `output` chain constrains `meta skuid <proxy_uid>`, which is
-  the agent's UID. Agent traffic to destinations in `local_cidrs`, including
-  a LAN-hosted Exitward server, is rejected by that chain. `dns_resolvers`
-  should be the helper's `gateway_ips`.
+  the agent's UID. Connections the agent opens to destinations in
+  `local_cidrs` are rejected by that chain unless they go to gateway DNS or
+  a listed `proxy.allowed_control_endpoints` entry, which is how a
+  LAN-hosted Exitward server is reached. Replies on inbound connections
+  (`ct direction reply`) are always accepted, so the agent's LAN-facing
+  listeners such as dnstap keep working. `dns_resolvers` should be the
+  helper's `gateway_ips`.
 - Keep the helper's `enable_http80: false` unless the Phase 3D HTTP/1.x proxy
   is enabled (`proxy.http_enabled` plus the helper's `http_tproxy_port`).
   Without a dedicated port, intercepted port-80 traffic reaches the TLS

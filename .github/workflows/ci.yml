@@ -105,6 +105,28 @@ jobs:
             exit 1
           fi
 
+  nft-netns:
+    name: nft-helper Behaviour (real nft in netns)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Install nftables
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq nftables iproute2
+
+      # Builds as the runner user, runs only the netns tests as root.
+      - name: Run netns behaviour tests
+        run: |
+          go test -c -o "$RUNNER_TEMP/nfthelper.test" ./internal/nfthelper/
+          sudo EXITWARD_NETNS_TEST=1 "$RUNNER_TEMP/nfthelper.test" -test.run 'Netns' -test.v -test.count=1
+
   nix-flake:
     name: Nix Flake Build & Cache (${{ matrix.system }})
     needs: [go-test]

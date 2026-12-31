@@ -247,6 +247,35 @@ func TestRenderProxyChains(t *testing.T) {
 			t.Fatalf("unmasked mark write: %q", l)
 		}
 	}
+	// Output chain: replies on connections opened *to* the agent (its own
+	// listeners such as dnstap, and TPROXY client flows) must be accepted
+	// before the SSRF reject, in both families, or SYN-ACKs to LAN
+	// clients get rejected. The reply accept must stay scoped to the proxy
+	// uid and must not use ct state (established would also cover flows
+	// the agent originated).
+	outStart := strings.Index(s, "chain output {")
+	if outStart < 0 {
+		t.Fatal("missing output chain")
+	}
+	out := s[outStart:]
+	out = out[:strings.Index(out, "\n\t}")]
+	replyAccept := "meta skuid 991 ct direction reply accept"
+	iReply := strings.Index(out, replyAccept)
+	if iReply < 0 {
+		t.Fatalf("output chain lacks %q:\n%s", replyAccept, out)
+	}
+	for _, deny := range []string{
+		"meta skuid 991 ip daddr @proxy_deny_v4 reject",
+		"meta skuid 991 ip6 daddr @proxy_deny_v6 reject",
+	} {
+		if i := strings.Index(out, deny); i < 0 || i < iReply {
+			t.Fatalf("reply accept must precede %q:\n%s", deny, out)
+		}
+	}
+	if strings.Contains(out, "ct state") {
+		t.Fatalf("output chain must not accept by ct state:\n%s", out)
+	}
+
 	// Deny/local returns must precede interception.
 	if strings.Index(s, "@deny_v4 return") > strings.Index(s, "tproxy ip to") {
 		t.Fatal("denied destinations must never be intercepted")
