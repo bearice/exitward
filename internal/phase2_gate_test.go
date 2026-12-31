@@ -856,6 +856,19 @@ func runPhase2NoiseFixes(t *testing.T, st store.Store) {
 	if !contains(wr["203.0.113.41"], "raw_ip") {
 		t.Fatalf("answered raw-IP flow not reviewed: %v", wr)
 	}
+	// Fix 4c: unanswered SYN retries that time out are suppressed too; a flow
+	// that sent payload-sized traffic with no reply stays visible.
+	ingest(cor,
+		flow("192.0.2.32", 52002, "203.0.113.42", 443, "tcp", 276, 0, 28),
+		flow("192.0.2.32", 52003, "203.0.113.43", 443, "tcp", 10971, 0, 42),
+	)
+	wr = reviewsFor("warn-1")
+	if _, ok := wr["203.0.113.42"]; ok || hasBaseline("warn-1", "203.0.113.42") {
+		t.Fatal("timed-out unanswered SYN retries were not suppressed")
+	}
+	if !contains(wr["203.0.113.43"], "raw_ip") {
+		t.Fatalf("data sent without reply not reviewed: %v", wr)
+	}
 
 	// Fix 4b: neighbor startup dump is backdated so it covers flows already in flight.
 	w, err := neigh.NewWatcher([]string{"lan0"}, []string{"192.0.2.0/24"}, 5*time.Minute, "s", "lan0")
