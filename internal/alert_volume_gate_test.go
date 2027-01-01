@@ -4,11 +4,12 @@ package integration_test
 // noise controls that cut review mail on a home network, and the alerts
 // they must never swallow.
 //
-//   - triage.dns_stale_attribution_sec: a flow to an address the same host
-//     resolved shortly before (TTL expired) is a domain observation, not raw_ip.
-//   - triage.raw_ip_demote_roles: raw-IP-only findings on mobile/workstation
-//     hosts are medium (below min_severity high), except protected hosts and
-//     large uploads.
+//   - triage.dns_stale_attribution_sec: an expired DNS answer of the same
+//     host is only a hint on a raw_ip flow (evidence and mail); the flow stays
+//     raw_ip for target, baseline, suppressions and allow rules.
+//   - triage.raw_ip_demote_roles / raw_ip_demote_ports: raw-IP-only findings
+//     on mobile/workstation hosts to ordinary ports are medium (below
+//     min_severity high), except protected hosts and large uploads.
 //   - notifications.review_realert_sec: one alert per review, severity and
 //     strong signal per window instead of one per hour.
 //
@@ -18,6 +19,7 @@ package integration_test
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strconv"
 	"strings"
@@ -48,7 +50,9 @@ func alertVolumeConfig() *config.ServerConfig {
 		host("pod", "container", "192.0.2.44", false),
 		host("nas", "server", "192.0.2.45", false),
 		host("exec-laptop", "workstation", "192.0.2.46", true),
+		host("fort", "workstation", "192.0.2.47", false),
 	}
+	cfg.StaticHosts[len(cfg.StaticHosts)-1].Mode = "warn"
 	cfg.Agents = []config.AgentCredConfig{{ID: "gw-av", NetworkID: avNet, Name: "GW", Role: "ingest_only", Token: "agent-av-secret"}}
 	cfg.APITokens = nil
 	cfg.Notifications.MinSeverity = "high"
@@ -113,6 +117,21 @@ func (e *avEnv) flow(at time.Time, src, dst string, port int, bytesOut int64) pr
 			DurationSec: 5, StartedAt: at, EndedAt: at.Add(5 * time.Second), State: "closed"}}
 }
 
+func (e *avEnv) udpFlow(at time.Time, src, dst string, port int, bytesOut int64) protocol.TelemetryEvent {
+	ev := e.flow(at, src, dst, port, bytesOut)
+	ev.Flow.L4Proto = "udp"
+	return ev
+}
+
+// longFlow is one sighting of the long-lived connection flowID, open for dur.
+func (e *avEnv) longFlow(start time.Time, flowID, src, dst string, port int, dur time.Duration) protocol.TelemetryEvent {
+	e.n++
+	return protocol.TelemetryEvent{Kind: protocol.EventKindFlowSummary, EventID: fmt.Sprintf("%s-lf-%d", e.epoch, e.n), SensorInstanceID: "s", SensorRunID: "r",
+		SensorFlowID: e.epoch + "-" + flowID, ObservedAt: start.Add(dur),
+		Flow: &protocol.FlowSummary{SrcIP: src, SrcPort: 45000, DstIP: dst, DstPort: port, L4Proto: "tcp", BytesOut: 4000, BytesIn: 9000,
+			DurationSec: int(dur / time.Second), StartedAt: start, State: "active"}}
+}
+
 func (e *avEnv) ids(at time.Time, src, dst string, port, sid int, severity string) protocol.TelemetryEvent {
 	e.n++
 	return protocol.TelemetryEvent{Kind: protocol.EventKindExternalSignal, EventID: fmt.Sprintf("%s-sig-%d", e.epoch, e.n), SensorInstanceID: "suricata", SensorRunID: "r",
@@ -175,6 +194,15 @@ func (e *avEnv) review(host, target string) *store.ReviewItemRecord {
 	return &items[0]
 }
 
+func evidenceOf(t *testing.T, r *store.ReviewItemRecord) map[string]any {
+	t.Helper()
+	var m map[string]any
+	if err := json.Unmarshal([]byte(r.EvidenceJSON), &m); err != nil {
+		t.Fatalf("evidence %q: %v", r.EvidenceJSON, err)
+	}
+	return m
+}
+
 func TestAlertVolumeGate(t *testing.T) {
 	for _, st := range openTestStores(t) {
 		t.Run(st.Driver(), func(t *testing.T) {
@@ -192,12 +220,22 @@ func runAVDemotion(t *testing.T, st store.Store) {
 	e.epoch = "ep-av-demote"
 	e.drain()
 
-	// Ordinary phone/laptop raw_ip: reviewed (medium, risk 60) but not mailed.
-	e.send(e.flow(e.at(0), "192.0.2.40", "203.0.113.10", 443, 4000), e.flow(e.at(0), "192.0.2.41", "203.0.113.11", 8080, 4000))
-	e.expectAlerts("phone/laptop raw_ip", 0, "")
+	// Ordinary phone/laptop raw_ip to web ports: reviewed (medium, risk 60)
+	// but not mailed. A phone's UDP to a random high port (voice/video) too.
+	e.send(e.flow(e.at(0), "192.0.2.40", "203.0.113.10", 443, 4000), e.flow(e.at(0), "192.0.2.41", "203.0.113.11", 443, 4000),
+		e.udpFlow(e.at(0), "192.0.2.40", "203.0.113.19", 50123, 4000))
+	e.expectAlerts("phone/laptop raw_ip to ordinary ports", 0, "")
 	if r := e.review("phone", "203.0.113.10"); r == nil || r.RiskScore != 60 {
 		t.Fatalf("phone raw_ip review must exist with demoted risk 60: %+v", r)
 	}
+	// Unusual TCP ports stay high: a laptop reverse shell to tcp/4444, a
+	// laptop on 8080, a phone on tcp/8883.
+	e.send(e.flow(e.at(time.Second), "192.0.2.41", "198.51.100.44", 4444, 200<<10))
+	e.expectAlerts("laptop raw_ip tcp/4444", 1, "high")
+	e.send(e.flow(e.at(time.Second), "192.0.2.41", "198.51.100.45", 8080, 4000))
+	e.expectAlerts("laptop raw_ip tcp/8080", 1, "high")
+	e.send(e.flow(e.at(time.Second), "192.0.2.40", "198.51.100.46", 8883, 4000))
+	e.expectAlerts("phone raw_ip tcp/8883", 1, "high")
 	// HTTP to a bare IP (sni_is_ip) on a phone: demoted too.
 	e.send(e.httpToIP(e.at(time.Minute), "192.0.2.40", "203.0.113.12"))
 	e.expectAlerts("phone sni_is_ip", 0, "")
@@ -244,6 +282,18 @@ func runAVDemotion(t *testing.T, st store.Store) {
 	e2.epoch = "ep-av-demote-off"
 	e2.send(e2.flow(e2.at(0), "192.0.2.40", "203.0.113.18", 443, 4000))
 	e2.expectAlerts("phone raw_ip with demotion off", 1, "high")
+
+	// raw_ip_demote_ports replaces the port list per role.
+	e3 := newAVEnv(t, st, func(c *config.ServerConfig) {
+		c.Triage.RawIPDemotePorts = map[string][]string{"workstation": {"tcp/8443"}, "mobile": {}}
+	})
+	e3.epoch = "ep-av-demote-ports"
+	e3.send(e3.flow(e3.at(0), "192.0.2.41", "203.0.113.20", 8443, 4000))
+	e3.expectAlerts("laptop tcp/8443 with custom ports", 0, "")
+	e3.send(e3.flow(e3.at(0), "192.0.2.41", "203.0.113.21", 443, 4000))
+	e3.expectAlerts("laptop tcp/443 not in custom ports", 1, "high")
+	e3.send(e3.flow(e3.at(0), "192.0.2.40", "203.0.113.22", 443, 4000))
+	e3.expectAlerts("mobile with an empty port list", 1, "high")
 }
 
 func runAVRealert(t *testing.T, st store.Store) {
@@ -259,6 +309,24 @@ func runAVRealert(t *testing.T, st store.Store) {
 	// After the 24h window the still-open review reminds once.
 	e.send(e.flow(e.at(25*time.Hour), "192.0.2.43", "198.51.100.30", 443, 4000))
 	e.expectAlerts("iot reminder after window", 1, "critical")
+
+	// One long-lived connection (all sightings carry the flow's start time)
+	// still reminds once its open time crosses the window.
+	e.send(e.longFlow(e.at(0), "shell", "192.0.2.43", "198.51.100.31", 443, time.Minute))
+	e.expectAlerts("long-lived connection, first sighting", 1, "critical")
+	// (At 6h the long-tunnel detector adds its own high beacon finding.)
+	e.send(e.longFlow(e.at(0), "shell", "192.0.2.43", "198.51.100.31", 443, 6*time.Hour))
+	e.expectAlerts("long-lived connection, 6h", 1, "high")
+	e.send(e.longFlow(e.at(0), "shell", "192.0.2.43", "198.51.100.31", 443, 25*time.Hour))
+	crit := 0
+	for _, a := range e.drain() {
+		if a.Severity == "critical" {
+			crit++
+		}
+	}
+	if crit != 1 {
+		t.Fatalf("long-lived connection, 25h: want one critical raw_ip reminder, got %d", crit)
+	}
 
 	// A dismissed review raised again is a new item and mails at once.
 	r := e.review("plug", "198.51.100.30")
@@ -284,49 +352,114 @@ func runAVRealert(t *testing.T, st store.Store) {
 }
 
 func runAVStaleDNS(t *testing.T, st store.Store) {
+	ctx := context.Background()
+	// A host-scoped domain_suffix suppression for the IDS SID used below
+	// (the shape of a live "SID X on *.taobao.com" rule) and a domain allow
+	// rule on the warn-mode workstation: neither may ever match a raw-IP
+	// flow through an expired DNS answer.
+	if err := st.CreateSignalSuppression(ctx, store.SignalSuppressionRecord{ID: store.NewID(), NetworkID: avNet, Source: "suricata",
+		MatchKind: "sid", MatchValue: "2030077", ScopeType: "host", ScopeID: "nas", TargetType: "domain_suffix", TargetValue: "benign-cdn.example",
+		L4Proto: "any", Reason: "test", CreatedBy: "test", CreatedAt: time.Now().UTC()}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.WithPolicyTx(ctx, func(tx store.PolicyTx) error {
+		return tx.InsertRule(ctx, store.PolicyRuleRecord{ID: store.NewID(), NetworkID: avNet, ScopeType: "host", ScopeID: "fort", Action: "allow",
+			MatchType: "exact_domain", Pattern: "allowed.example.net", L4Proto: "any", Kind: "permanent", Enabled: true, CreatedAt: time.Now().UTC()})
+	}); err != nil {
+		t.Fatal(err)
+	}
 	e := newAVEnv(t, st, nil)
 	e.epoch = "ep-av-stale"
 	e.drain()
 
-	// The server (raw_ip would be critical) resolves a name with TTL 60 and
-	// keeps using the address 30 minutes later: a domain observation.
-	e.send(e.dns(e.at(0), "192.0.2.45", "api.example.net", "203.0.113.50", 60))
-	e.send(e.flow(e.at(30*time.Minute), "192.0.2.45", "203.0.113.50", 443, 4000))
-	e.expectAlerts("server flow to a name resolved 30m ago", 0, "")
-	if r := e.review("nas", "203.0.113.50"); r != nil {
-		t.Fatalf("stale DNS answer must attribute the flow, got raw_ip review %+v", r)
+	// The server resolves a name with TTL 60 and uses the address 30 minutes
+	// later: still raw_ip (critical for a server), with the name as a hint.
+	e.send(e.dns(e.at(0), "192.0.2.45", "push.benign-cdn.example", "203.0.113.50", 60))
+	e.send(e.flow(e.at(30*time.Minute), "192.0.2.45", "203.0.113.50", 4444, 4000))
+	got := e.expectAlerts("server flow to a name resolved 30m ago", 1, "critical")
+	if !strings.Contains(got[0].Title, "203.0.113.50") || !strings.Contains(got[0].Body, "DNS hint: the host resolved push.benign-cdn.example") {
+		t.Fatalf("alert must name the raw IP and show the hint: %q / %q", got[0].Title, got[0].Body)
 	}
-	bl, err := st.ListBaselines(context.Background(), store.BaselineQuery{NetworkIDs: []string{avNet}, HostID: "nas", Limit: 50})
+	r := e.review("nas", "203.0.113.50")
+	if r == nil || r.TargetType != "raw_ip" || evidenceOf(t, r)["dns_stale_name"] != "push.benign-cdn.example" {
+		t.Fatalf("raw_ip review with dns_stale_name evidence expected, got %+v", r)
+	}
+	// No domain baseline for the connection (no bootstrap / draft-whitelist
+	// allow candidate "push.benign-cdn.example tcp/4444").
+	bl, err := st.ListBaselines(ctx, store.BaselineQuery{NetworkIDs: []string{avNet}, HostID: "nas", Limit: 50})
 	if err != nil {
 		t.Fatal(err)
 	}
-	found := false
 	for _, b := range bl {
-		if b.Target == "api.example.net" && strings.Contains(b.SignalSources, "dns_stale") {
-			found = true
+		// (The DNS lookup itself is recorded as the name on udp/53.)
+		if (b.Target == "push.benign-cdn.example" && b.DstPort != 53) || strings.Contains(b.SignalSources, "dns_stale") {
+			t.Fatalf("an expired DNS answer must not create a domain baseline: %+v", b)
 		}
 	}
-	if !found {
-		t.Fatalf("expected api.example.net baseline from dns_stale, got %+v", bl)
+	// An IDS hit on that raw-IP connection is not silenced by the
+	// domain_suffix suppression and keeps its own severity.
+	e.send(e.ids(e.at(31*time.Minute), "192.0.2.45", "203.0.113.50", 4444, 2030077, "high"))
+	e.expectAlerts("IDS hit on a stale-named raw IP", 1, "high")
+
+	// A domain allow rule does not decide a raw-IP flow via a stale name:
+	// the warn-mode workstation still gets a raw_ip review.
+	e.send(e.dns(e.at(time.Hour), "192.0.2.47", "allowed.example.net", "203.0.113.53", 60))
+	e.send(e.flow(e.at(time.Hour+30*time.Minute), "192.0.2.47", "203.0.113.53", 443, 4000))
+	if r := e.review("fort", "203.0.113.53"); r == nil || r.TargetType != "raw_ip" {
+		t.Fatalf("allow rule must not cover a raw-IP flow through a stale name, review %+v", r)
+	}
+	e.drain()
+
+	// IoT, container and protected hosts are never lowered by the hint.
+	for _, c := range []struct{ src, name, ip, sev string }{
+		{"192.0.2.43", "iot.example.net", "203.0.113.54", "critical"},
+		{"192.0.2.44", "pod.example.net", "203.0.113.55", "high"},
+		{"192.0.2.46", "exec.example.net", "203.0.113.56", "critical"},
+	} {
+		// The host knows the name on that port (baseline), then uses the
+		// address after the answer expired.
+		e.send(e.dns(e.at(2*time.Hour), c.src, c.name, c.ip, 60))
+		e.send(e.flow(e.at(2*time.Hour+10*time.Second), c.src, c.ip, 8443, 4000))
+		e.drain()
+		e.send(e.flow(e.at(2*time.Hour+40*time.Minute), c.src, c.ip, 8443, 4000))
+		e.expectAlerts("hint on "+c.src, 1, c.sev)
 	}
 
-	// Beyond the window (default 2h) the address is raw again: critical for a server.
-	e.send(e.flow(e.at(3*time.Hour), "192.0.2.45", "203.0.113.50", 443, 4000))
-	e.expectAlerts("server flow 3h after the lookup", 1, "critical")
+	// A workstation that has used the name on that port before: the hint
+	// lowers raw_ip on an unusual port to medium. Without that baseline, or
+	// with a large upload, it stays high.
+	e.send(e.dns(e.at(4*time.Hour), "192.0.2.41", "vpn.example.net", "203.0.113.57", 60))
+	e.send(e.flow(e.at(4*time.Hour+10*time.Second), "192.0.2.41", "203.0.113.57", 8443, 4000))
+	e.drain()
+	e.send(e.flow(e.at(4*time.Hour+40*time.Minute), "192.0.2.41", "203.0.113.57", 8443, 4000))
+	e.expectAlerts("laptop hint with baseline", 0, "")
+	if r := e.review("laptop", "203.0.113.57"); r == nil || evidenceOf(t, r)["dns_stale_demoted"] != true {
+		t.Fatalf("hint-demoted review expected, got %+v", r)
+	}
+	e.send(e.dns(e.at(5*time.Hour), "192.0.2.41", "other.example.net", "203.0.113.58", 60))
+	e.send(e.flow(e.at(5*time.Hour+40*time.Minute), "192.0.2.41", "203.0.113.58", 8443, 4000))
+	e.expectAlerts("laptop hint without baseline", 1, "high")
+	e.send(e.flow(e.at(5*time.Hour+50*time.Minute), "192.0.2.41", "203.0.113.57", 8444, 50<<20))
+	e.expectAlerts("laptop large upload", 1, "high")
 
-	// Another host's lookup never attributes: the container's raw_ip to the
-	// address the server resolved still alerts.
-	e.send(e.dns(e.at(4*time.Hour), "192.0.2.45", "cdn.example.net", "203.0.113.51", 60))
-	e.send(e.flow(e.at(4*time.Hour+10*time.Minute), "192.0.2.44", "203.0.113.51", 443, 4000))
-	e.expectAlerts("container to another host's resolved address", 1, "high")
+	// Another host's lookup is no hint.
+	e.send(e.dns(e.at(6*time.Hour), "192.0.2.45", "cdn.example.net", "203.0.113.51", 60))
+	e.send(e.flow(e.at(6*time.Hour+10*time.Minute), "192.0.2.44", "203.0.113.51", 443, 4000))
+	got = e.expectAlerts("container to another host's resolved address", 1, "high")
+	if strings.Contains(got[0].Body, "DNS hint") {
+		t.Fatalf("another host's lookup must not be a hint: %q", got[0].Body)
+	}
 
-	// dns_stale_attribution_sec: 0 restores strict TTL matching.
+	// dns_stale_attribution_sec: 0 turns the hint off.
 	zero := 0
 	e2 := newAVEnv(t, st, func(c *config.ServerConfig) { c.Triage.DNSStaleAttributionSec = &zero })
 	e2.epoch = "ep-av-stale-off"
 	e2.send(e2.dns(e2.at(0), "192.0.2.45", "api2.example.net", "203.0.113.52", 60))
 	e2.send(e2.flow(e2.at(30*time.Minute), "192.0.2.45", "203.0.113.52", 443, 4000))
-	e2.expectAlerts("strict TTL: stale answer ignored", 1, "critical")
+	got = e2.expectAlerts("hint off", 1, "critical")
+	if strings.Contains(got[0].Body, "DNS hint") {
+		t.Fatalf("hint must be off: %q", got[0].Body)
+	}
 }
 
 func runAVLegacy(t *testing.T, st store.Store) {

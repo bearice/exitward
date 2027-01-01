@@ -154,12 +154,16 @@ type TriageConfig struct {
 	ExemptFlows              []FlowExemptRule `yaml:"exempt_flows"`
 	Beacon                   BeaconConfig     `yaml:"beacon"`
 
-	// DNSStaleAttributionSec attributes a flow to a domain the same host
-	// resolved to its destination IP within this many seconds even after the
-	// answer's TTL expired (clients keep using cached or pooled answers well
-	// past a short TTL). Such a flow is recorded as a domain observation with
-	// signal "dns_stale,flow" instead of a raw_ip anomaly. nil defaults to
-	// DefaultDNSStaleAttributionSec; 0 keeps strict TTL matching.
+	// DNSStaleAttributionSec is how far back an expired DNS answer of the
+	// same host for a raw-IP flow's destination is looked up (nil defaults
+	// to DefaultDNSStaleAttributionSec; 0 disables it). The name is only a
+	// hint: the flow stays a raw_ip observation everywhere (target,
+	// baseline, suppressions, exemptions, allow rules); the name is shown in
+	// the review evidence and the alert, and it lowers raw_ip from high to
+	// medium only on an unprotected workstation or mobile host that already
+	// has a baseline for that name on the same protocol and port and sent
+	// less than RawIPDemoteMaxBytesOut. It never lowers server, infra, iot,
+	// container or protected findings, nor IDS, TI, beacon or policy ones.
 	DNSStaleAttributionSec *int `yaml:"dns_stale_attribution_sec"`
 	// RawIPDemoteRoles lists host roles whose raw-IP-only findings (raw_ip,
 	// sni_is_ip, no_sni) are scored medium instead of high: phones and
@@ -173,6 +177,61 @@ type TriageConfig struct {
 	// raw_ip flow from a demoted role is scored high again. 0 defaults to
 	// DefaultRawIPDemoteMaxBytesOut.
 	RawIPDemoteMaxBytesOut int64 `yaml:"raw_ip_demote_max_bytes_out"`
+	// RawIPDemotePorts limits demotion per role to ordinary destination
+	// ports ("tcp/443", "udp/*"). A raw-IP flow to any other port (a reverse
+	// shell on tcp/4444, C2 on 8443) stays high. Roles not listed use
+	// DefaultRawIPDemotePorts["workstation"]; a role listed with an empty
+	// list is never demoted. nil uses DefaultRawIPDemotePorts.
+	RawIPDemotePorts map[string][]string `yaml:"raw_ip_demote_ports"`
+}
+
+// DefaultRawIPDemotePorts are the ports demotion applies to per role.
+// Workstations: web (tcp/80, tcp/443, QUIC udp/443) and IMAPS (tcp/993):
+// on home-lan these carried every workstation demotion but one in 24 h.
+// Mobiles additionally: Apple push (tcp/5223) and Google FCM (tcp/5228),
+// which phones reach by cached address, and every UDP port, because voice,
+// video and game traffic (WeChat, FaceTime relays, STUN/RTP) uses random
+// high UDP ports to raw IPs all day. Uncommon TCP ports on phones (8080,
+// 5222, 8883, 53) stay high: about 2 alerts a day on home-lan.
+var DefaultRawIPDemotePorts = map[string][]string{
+	"workstation": {"tcp/80", "tcp/443", "udp/443", "tcp/993"},
+	"mobile":      {"tcp/80", "tcp/443", "udp/443", "tcp/993", "tcp/5223", "tcp/5228", "udp/*"},
+}
+
+// RawIPDemotesPort reports whether a raw-IP flow from role to proto/port
+// may be demoted (see RawIPDemotePorts).
+func (t TriageConfig) RawIPDemotesPort(role, proto string, port int) bool {
+	m := DefaultRawIPDemotePorts
+	if t.RawIPDemotePorts != nil {
+		m = t.RawIPDemotePorts
+	}
+	list, ok := m[role]
+	if !ok {
+		list = DefaultRawIPDemotePorts["workstation"]
+	}
+	proto = strings.ToLower(proto)
+	for _, e := range list {
+		p, portStr, _ := strings.Cut(strings.ToLower(strings.TrimSpace(e)), "/")
+		if p != proto {
+			continue
+		}
+		if portStr == "*" || portStr == strconv.Itoa(port) {
+			return true
+		}
+	}
+	return false
+}
+
+func validRawIPDemotePort(e string) bool {
+	p, portStr, ok := strings.Cut(strings.ToLower(strings.TrimSpace(e)), "/")
+	if !ok || (p != "tcp" && p != "udp") {
+		return false
+	}
+	if portStr == "*" {
+		return true
+	}
+	n, err := strconv.Atoi(portStr)
+	return err == nil && n > 0 && n <= 65535
 }
 
 // Defaults for the raw-IP noise controls in TriageConfig.
@@ -975,6 +1034,16 @@ func (c *ServerConfig) Validate() error {
 		for _, r := range *c.Triage.RawIPDemoteRoles {
 			if !slices.Contains(rawIPDemotableRoles, r) {
 				return fmt.Errorf("triage.raw_ip_demote_roles: unsupported role %q (want one of %s)", r, strings.Join(rawIPDemotableRoles, ", "))
+			}
+		}
+	}
+	for role, list := range c.Triage.RawIPDemotePorts {
+		if !slices.Contains(rawIPDemotableRoles, role) {
+			return fmt.Errorf("triage.raw_ip_demote_ports: unsupported role %q (want one of %s)", role, strings.Join(rawIPDemotableRoles, ", "))
+		}
+		for _, e := range list {
+			if !validRawIPDemotePort(e) {
+				return fmt.Errorf("triage.raw_ip_demote_ports.%s: %q: want tcp/<port>, udp/<port> or udp/*", role, e)
 			}
 		}
 	}

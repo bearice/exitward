@@ -38,6 +38,8 @@ func TestReviewAlertDedupKey(t *testing.T) {
 		"beacon":             key("high", []string{"beacon_suspected"}, nil, time.Hour),
 		"nrd":                key("high", []string{"newly_registered_domain"}, nil, time.Hour),
 		"backdated sighting": key("high", []string{"raw_ip"}, nil, -time.Hour),
+		"scenario a":         key("high", []string{"ids_alert"}, map[string]any{"signature": "crowdsecurity/ssh-bf"}, time.Hour),
+		"scenario b":         key("high", []string{"ids_alert"}, map[string]any{"signature": "crowdsecurity/http-probing"}, time.Hour),
 	}
 	seen := map[string]string{rawIP: "raw_ip"}
 	for name, k := range distinct {

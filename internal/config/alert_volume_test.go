@@ -84,3 +84,34 @@ func TestAlertVolumeYAML(t *testing.T) {
 		t.Fatalf("iot must not be demotable: %v", err)
 	}
 }
+
+func TestRawIPDemotePorts(t *testing.T) {
+	var tc TriageConfig
+	for _, c := range []struct {
+		role, proto string
+		port        int
+		want        bool
+	}{
+		{"workstation", "tcp", 443, true}, {"workstation", "udp", 443, true}, {"workstation", "tcp", 993, true},
+		{"workstation", "tcp", 4444, false}, {"workstation", "tcp", 8080, false}, {"workstation", "udp", 27036, false},
+		{"mobile", "tcp", 5223, true}, {"mobile", "udp", 50123, true}, {"mobile", "tcp", 8883, false}, {"mobile", "tcp", 53, false},
+		{"container", "tcp", 443, true}, {"container", "tcp", 4444, false},
+	} {
+		if got := tc.RawIPDemotesPort(c.role, c.proto, c.port); got != c.want {
+			t.Errorf("default RawIPDemotesPort(%s, %s/%d) = %v, want %v", c.role, c.proto, c.port, got, c.want)
+		}
+	}
+	tc.RawIPDemotePorts = map[string][]string{"workstation": {"TCP/8443"}, "mobile": {}}
+	if !tc.RawIPDemotesPort("workstation", "tcp", 8443) || tc.RawIPDemotesPort("workstation", "tcp", 443) || tc.RawIPDemotesPort("mobile", "udp", 443) {
+		t.Fatal("configured ports replace the defaults per role")
+	}
+	cfg := &ServerConfig{Database: DatabaseConfig{Driver: "sqlite", DSN: "x.db"}}
+	cfg.Triage.RawIPDemotePorts = map[string][]string{"workstation": {"tcp/4444x"}}
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "raw_ip_demote_ports") {
+		t.Fatalf("bad port entry must be rejected: %v", err)
+	}
+	cfg.Triage.RawIPDemotePorts = map[string][]string{"server": {"tcp/443"}}
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "raw_ip_demote_ports") {
+		t.Fatalf("server role must be rejected: %v", err)
+	}
+}

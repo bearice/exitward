@@ -238,16 +238,20 @@ triage:
   # observe mode is visibility-only: new destinations are baselined silently.
   # raw_ip / no_sni / ids_alert / beacon / overflow still raise reviews.
   review_first_seen_in_observe: false
-  # Attribute a flow to a name the SAME host resolved to its destination
-  # within this many seconds even if the answer's TTL expired (clients reuse
-  # cached answers); recorded as "dns_stale,flow" instead of raw_ip.
-  # 0 = strict TTL. (default 7200)
+  # A raw-IP flow to an address the SAME host resolved within this many
+  # seconds (TTL expired) gets the name as a hint in the review and mail.
+  # The flow stays raw_ip for baselines, suppressions and rules. 0 = off.
+  # (default 7200)
   dns_stale_attribution_sec: 7200
-  # raw_ip / sni_is_ip / no_sni from these roles score medium instead of high
-  # (app HTTPDNS, iCloud Private Relay). Protected hosts, flows that sent at
-  # least raw_ip_demote_max_bytes_out, and IDS/TI/beacon/policy findings are
-  # never demoted. [] disables. server, infra and iot cannot be listed.
+  # raw_ip / sni_is_ip / no_sni from these roles to an ordinary port for the
+  # role score medium instead of high (app HTTPDNS, iCloud Private Relay).
+  # Protected hosts, flows that sent at least raw_ip_demote_max_bytes_out,
+  # unusual ports, and IDS/TI/beacon/policy findings are never demoted.
+  # [] disables. server, infra and iot cannot be listed.
   raw_ip_demote_roles: ["mobile", "workstation"]
+  # Ordinary ports per role ("tcp/443", "udp/*"); unlisted roles use the
+  # workstation list, a role with [] is never demoted. (defaults shown)
+  raw_ip_demote_ports: {workstation: ["tcp/80", "tcp/443", "udp/443", "tcp/993"], mobile: ["tcp/80", "tcp/443", "udp/443", "tcp/993", "tcp/5223", "tcp/5228", "udp/*"]}
   raw_ip_demote_max_bytes_out: 10485760 # 10 MiB
   beacon:
     enabled: true
