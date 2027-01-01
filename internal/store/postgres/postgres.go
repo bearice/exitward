@@ -667,18 +667,28 @@ func (s *Store) InsertDNSObservation(ctx context.Context, obs store.DNSObservati
 }
 
 func (s *Store) LookupRecentDNS(ctx context.Context, networkID, hostID, resolvedIP string, at time.Time, maxLookback time.Duration) ([]store.DNSObservationRecord, error) {
+	grace := at.UTC().Add(-30 * time.Second)
+	return s.lookupDNS(ctx, networkID, hostID, resolvedIP, at, maxLookback, &grace)
+}
+
+func (s *Store) LookupStaleDNS(ctx context.Context, networkID, hostID, resolvedIP string, at time.Time, maxLookback time.Duration) ([]store.DNSObservationRecord, error) {
+	return s.lookupDNS(ctx, networkID, hostID, resolvedIP, at, maxLookback, nil)
+}
+
+// lookupDNS mirrors the sqlite store: expiryGrace nil drops the TTL bound.
+func (s *Store) lookupDNS(ctx context.Context, networkID, hostID, resolvedIP string, at time.Time, maxLookback time.Duration, expiryGrace *time.Time) ([]store.DNSObservationRecord, error) {
 	atUTC := at.UTC()
 	rows, err := s.db(ctx).Query(ctx, `
 		SELECT id, agent_id, network_id, host_id, client_ip, resolver_ip, sensor_source, qname, rrtype, rcode, resolved_ip, cname_chain_json::text, dns_ttl_sec, observed_at, expires_at
 		FROM dns_observations
 		WHERE network_id = $1 AND host_id = $2 AND resolved_ip = $3
 		  AND observed_at >= $4 AND observed_at <= $5
-		  AND expires_at >= $6
+		  AND ($6::timestamptz IS NULL OR expires_at >= $6)
 		ORDER BY observed_at DESC, id DESC
 		LIMIT 10`,
 		networkID, hostID, resolvedIP,
 		atUTC.Add(-maxLookback), atUTC.Add(5*time.Second),
-		atUTC.Add(-30*time.Second))
+		expiryGrace)
 	if err != nil {
 		return nil, err
 	}
@@ -1164,6 +1174,7 @@ func (s *Store) UpsertActiveReview(ctx context.Context, r store.ReviewItemRecord
 		finalRisk                   int
 		finalVer, finalOcc          int64
 		finalUpdated, finalLastOcc  time.Time
+		finalCreated                time.Time
 		created                     bool
 	)
 	err = tx.QueryRow(ctx, `
@@ -1183,11 +1194,11 @@ func (s *Store) UpsertActiveReview(ctx context.Context, r store.ReviewItemRecord
 			-- Every upsert is a real sighting (occurrence_count + 1).
 			-- GREATEST ignores a NULL (pre-0013) value.
 			last_occurrence_at = GREATEST(review_items.last_occurrence_at, EXCLUDED.last_occurrence_at)
-		RETURNING id, trigger_reasons_json::text, risk_score, version, occurrence_count, updated_at, last_occurrence_at, (xmax = 0) AS inserted`,
+		RETURNING id, trigger_reasons_json::text, risk_score, version, occurrence_count, updated_at, last_occurrence_at, created_at, (xmax = 0) AS inserted`,
 		r.ID, r.NetworkID, r.HostID, r.TargetType, r.Target, r.L4Proto, r.DstPort,
 		store.MarshalStringSlice(r.TriggerReasons), r.Status, r.RiskScore, r.EvidenceDigest, r.EvidenceJSON,
 		r.CreatedAt.UTC(), r.UpdatedAt.UTC()).
-		Scan(&existingID, &existingReasons, &finalRisk, &finalVer, &finalOcc, &finalUpdated, &finalLastOcc, &created)
+		Scan(&existingID, &existingReasons, &finalRisk, &finalVer, &finalOcc, &finalUpdated, &finalLastOcc, &finalCreated, &created)
 	if err != nil {
 		return false, nil, err
 	}
@@ -1211,6 +1222,7 @@ func (s *Store) UpsertActiveReview(ctx context.Context, r store.ReviewItemRecord
 	out.Version = finalVer
 	out.OccurrenceCount = finalOcc
 	out.UpdatedAt = finalUpdated.UTC()
+	out.CreatedAt = finalCreated.UTC() // the stored row's, not this sighting's
 	lo := finalLastOcc.UTC()
 	out.LastOccurrenceAt = &lo
 	return created, &out, nil

@@ -531,7 +531,7 @@ func (e *Engine) addReviewReasons(ctx context.Context, host *store.HostRecord, i
 		}
 		if ok {
 			trig := &anomalyTrigger{reasons: missing, risk: newRisk, severity: sev, evidence: evidence}
-			return e.enqueueReviewAlert(ctx, host, it.TargetType, it.Target, it.L4Proto, it.DstPort, trig, it.ID, evBytes, now)
+			return e.enqueueReviewAlert(ctx, host, it.TargetType, it.Target, it.L4Proto, it.DstPort, trig, &it, evBytes, now)
 		}
 		d, err := e.store.GetReviewDetail(ctx, []string{it.NetworkID}, it.ID)
 		if err != nil && !errors.Is(err, store.ErrNotFound) {

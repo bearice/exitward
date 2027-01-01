@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"gopkg.in/yaml.v3"
 
@@ -152,6 +153,123 @@ type TriageConfig struct {
 	RawIPLowRiskPorts        []PortRule       `yaml:"raw_ip_low_risk_ports"`
 	ExemptFlows              []FlowExemptRule `yaml:"exempt_flows"`
 	Beacon                   BeaconConfig     `yaml:"beacon"`
+
+	// DNSStaleAttributionSec is how far back an expired DNS answer of the
+	// same host for a raw-IP flow's destination is looked up (nil defaults
+	// to DefaultDNSStaleAttributionSec; 0 disables it). The name is only a
+	// hint: the flow stays a raw_ip observation everywhere (target,
+	// baseline, suppressions, exemptions, allow rules); the name is shown in
+	// the review evidence and the alert, and it lowers raw_ip from high to
+	// medium only on an unprotected workstation or mobile host that already
+	// has a baseline for that name on the same protocol and port and sent
+	// less than RawIPDemoteMaxBytesOut. It never lowers server, infra, iot,
+	// container or protected findings, nor IDS, TI, beacon or policy ones.
+	DNSStaleAttributionSec *int `yaml:"dns_stale_attribution_sec"`
+	// RawIPDemoteRoles lists host roles whose raw-IP-only findings (raw_ip,
+	// sni_is_ip, no_sni) are scored medium instead of high: phones and
+	// laptops reach many addresses from app-level DNS (HTTPDNS, iCloud
+	// Private Relay) that the gateway never sees. Protected hosts and
+	// uploads of at least RawIPDemoteMaxBytesOut stay high; IDS, TI, beacon
+	// and policy findings are never demoted. nil defaults to
+	// DefaultRawIPDemoteRoles; an empty list disables demotion.
+	RawIPDemoteRoles *[]string `yaml:"raw_ip_demote_roles"`
+	// RawIPDemoteMaxBytesOut is the outbound byte count (per flow) at which a
+	// raw_ip flow from a demoted role is scored high again. 0 defaults to
+	// DefaultRawIPDemoteMaxBytesOut.
+	RawIPDemoteMaxBytesOut int64 `yaml:"raw_ip_demote_max_bytes_out"`
+	// RawIPDemotePorts limits demotion per role to ordinary destination
+	// ports ("tcp/443", "udp/*"). A raw-IP flow to any other port (a reverse
+	// shell on tcp/4444, C2 on 8443) stays high. Roles not listed use
+	// DefaultRawIPDemotePorts["workstation"]; a role listed with an empty
+	// list is never demoted. nil uses DefaultRawIPDemotePorts.
+	RawIPDemotePorts map[string][]string `yaml:"raw_ip_demote_ports"`
+}
+
+// DefaultRawIPDemotePorts are the ports demotion applies to per role.
+// Workstations: web (tcp/80, tcp/443, QUIC udp/443) and IMAPS (tcp/993):
+// on home-lan these carried every workstation demotion but one in 24 h.
+// Mobiles additionally: Apple push (tcp/5223) and Google FCM (tcp/5228),
+// which phones reach by cached address, and every UDP port, because voice,
+// video and game traffic (WeChat, FaceTime relays, STUN/RTP) uses random
+// high UDP ports to raw IPs all day. Uncommon TCP ports on phones (8080,
+// 5222, 8883, 53) stay high: about 2 alerts a day on home-lan.
+var DefaultRawIPDemotePorts = map[string][]string{
+	"workstation": {"tcp/80", "tcp/443", "udp/443", "tcp/993"},
+	"mobile":      {"tcp/80", "tcp/443", "udp/443", "tcp/993", "tcp/5223", "tcp/5228", "udp/*"},
+}
+
+// RawIPDemotesPort reports whether a raw-IP flow from role to proto/port
+// may be demoted (see RawIPDemotePorts).
+func (t TriageConfig) RawIPDemotesPort(role, proto string, port int) bool {
+	m := DefaultRawIPDemotePorts
+	if t.RawIPDemotePorts != nil {
+		m = t.RawIPDemotePorts
+	}
+	list, ok := m[role]
+	if !ok {
+		list = DefaultRawIPDemotePorts["workstation"]
+	}
+	proto = strings.ToLower(proto)
+	for _, e := range list {
+		p, portStr, _ := strings.Cut(strings.ToLower(strings.TrimSpace(e)), "/")
+		if p != proto {
+			continue
+		}
+		if portStr == "*" || portStr == strconv.Itoa(port) {
+			return true
+		}
+	}
+	return false
+}
+
+func validRawIPDemotePort(e string) bool {
+	p, portStr, ok := strings.Cut(strings.ToLower(strings.TrimSpace(e)), "/")
+	if !ok || (p != "tcp" && p != "udp") {
+		return false
+	}
+	if portStr == "*" {
+		return true
+	}
+	n, err := strconv.Atoi(portStr)
+	return err == nil && n > 0 && n <= 65535
+}
+
+// Defaults for the raw-IP noise controls in TriageConfig.
+const (
+	DefaultDNSStaleAttributionSec = 7200
+	DefaultRawIPDemoteMaxBytesOut = 10 << 20
+)
+
+// DefaultRawIPDemoteRoles are the roles demoted when raw_ip_demote_roles is unset.
+var DefaultRawIPDemoteRoles = []string{"mobile", "workstation"}
+
+// rawIPDemotableRoles are the roles raw_ip_demote_roles accepts. server,
+// infra and iot score raw-IP findings critical and are deliberately absent.
+var rawIPDemotableRoles = []string{"workstation", "mobile", "container", "vpn_client", "unknown"}
+
+// DNSStaleAttribution returns the resolved stale-DNS attribution window.
+func (t TriageConfig) DNSStaleAttribution() time.Duration {
+	if t.DNSStaleAttributionSec == nil {
+		return DefaultDNSStaleAttributionSec * time.Second
+	}
+	return time.Duration(max(*t.DNSStaleAttributionSec, 0)) * time.Second
+}
+
+// DemotesRawIP reports whether raw-IP-only findings for role are demoted.
+func (t TriageConfig) DemotesRawIP(role string) bool {
+	roles := DefaultRawIPDemoteRoles
+	if t.RawIPDemoteRoles != nil {
+		roles = *t.RawIPDemoteRoles
+	}
+	return slices.Contains(roles, role)
+}
+
+// RawIPDemoteUploadBytes returns the resolved raw_ip_demote_max_bytes_out.
+func (t TriageConfig) RawIPDemoteUploadBytes() int64 {
+	if t.RawIPDemoteMaxBytesOut <= 0 {
+		return DefaultRawIPDemoteMaxBytesOut
+	}
+	return t.RawIPDemoteMaxBytesOut
 }
 
 // BeaconConfig tunes the deterministic periodic-beacon / long-tunnel detector.
@@ -354,8 +472,19 @@ type APITokenConfig struct {
 }
 
 type NotificationsConfig struct {
+	// DedupWindowSec is the fixed bucket for gateway health notices, and for
+	// review alerts only when ReviewRealertSec is 0.
 	DedupWindowSec int    `yaml:"dedup_window_sec"`
 	MinSeverity    string `yaml:"min_severity"`
+	// ReviewRealertSec controls repeat alerts for one review item. An active
+	// review alerts once per severity and strong signal (each IDS SID, ti_hit,
+	// policy_denied, beacon_suspected, newly_registered_domain, ...) and
+	// again only after this many seconds since the review was created, so
+	// a higher severity or a new IDS signature still alerts at once while an
+	// ongoing connection does not mail every hour. nil defaults to
+	// DefaultReviewRealertSec; 0 restores the legacy key (host, target,
+	// port, reasons, fixed dedup_window_sec bucket).
+	ReviewRealertSec *int `yaml:"review_realert_sec"`
 	// Categories limits which kinds of alert are delivered, on every
 	// channel: AlertCategoryGatewayHealth (gateway lost / recovered and
 	// adapter health) and AlertCategoryReview (review alerts). Empty means
@@ -364,6 +493,17 @@ type NotificationsConfig struct {
 	Categories []string        `yaml:"categories"`
 	SMTP       SMTPConfig      `yaml:"smtp"`
 	Webhooks   []WebhookConfig `yaml:"webhooks"`
+}
+
+// DefaultReviewRealertSec is the review re-alert window when unset.
+const DefaultReviewRealertSec = 86400
+
+// ReviewRealert returns the resolved review re-alert window (0 = legacy).
+func (n NotificationsConfig) ReviewRealert() time.Duration {
+	if n.ReviewRealertSec == nil {
+		return DefaultReviewRealertSec * time.Second
+	}
+	return time.Duration(max(*n.ReviewRealertSec, 0)) * time.Second
 }
 
 // Alert categories for notifications.categories.
@@ -889,6 +1029,23 @@ func (c *ServerConfig) Validate() error {
 	}
 	if strings.TrimSpace(c.Database.DSN) == "" {
 		return errors.New("database.dsn is required")
+	}
+	if c.Triage.RawIPDemoteRoles != nil {
+		for _, r := range *c.Triage.RawIPDemoteRoles {
+			if !slices.Contains(rawIPDemotableRoles, r) {
+				return fmt.Errorf("triage.raw_ip_demote_roles: unsupported role %q (want one of %s)", r, strings.Join(rawIPDemotableRoles, ", "))
+			}
+		}
+	}
+	for role, list := range c.Triage.RawIPDemotePorts {
+		if !slices.Contains(rawIPDemotableRoles, role) {
+			return fmt.Errorf("triage.raw_ip_demote_ports: unsupported role %q (want one of %s)", role, strings.Join(rawIPDemotableRoles, ", "))
+		}
+		for _, e := range list {
+			if !validRawIPDemotePort(e) {
+				return fmt.Errorf("triage.raw_ip_demote_ports.%s: %q: want tcp/<port>, udp/<port> or udp/*", role, e)
+			}
+		}
 	}
 	knownNets := make(map[string]struct{}, len(c.Networks))
 	for _, n := range c.Networks {

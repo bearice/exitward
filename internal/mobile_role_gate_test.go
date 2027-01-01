@@ -133,8 +133,10 @@ func runMobileRoleGate(t *testing.T, st store.Store) {
 		return items[0].RiskScore
 	}
 	phoneRisk, wsRisk, srvRisk, protRisk := risk("net-p", "phone-1"), risk("net-p", "ws-1"), risk("net-p", "srv-1"), risk("net-q", "phone-q")
-	if phoneRisk != wsRisk || phoneRisk >= srvRisk || protRisk != srvRisk {
-		t.Fatalf("raw_ip risk: mobile=%d workstation=%d server=%d protected-mobile=%d; want mobile==workstation<server==protected-mobile",
+	// (udp/30400: an ordinary port for a phone, so demoted to risk 60 by
+	// triage.raw_ip_demote_ports, but not for a workstation.)
+	if phoneRisk != 60 || wsRisk != 75 || wsRisk >= srvRisk || protRisk != srvRisk {
+		t.Fatalf("raw_ip risk: mobile=%d workstation=%d server=%d protected-mobile=%d; want mobile(60)<workstation(75)<server==protected-mobile",
 			phoneRisk, wsRisk, srvRisk, protRisk)
 	}
 	sendAs(gwP, sig("m-ids-phone", "192.0.2.40", "ids.example.org", 2019001, "198.51.100.61"))

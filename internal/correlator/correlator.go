@@ -721,11 +721,17 @@ func (e *Engine) processEvent(ctx context.Context, agent *authz.AgentPrincipal, 
 		}
 
 		if len(reasons) > 0 {
+			sev := "high"
+			evidence := map[string]any{"dst_ip": dstAddr.String(), "app_proto": ev.L7.AppProto, "ja4": ev.L7.JA4}
+			if e.demoteRawIP(host, l4, ev.L7.DstPort, 0) {
+				risk, sev = min(risk, demotedRawIPRisk), "medium"
+				evidence["demoted_role"] = host.Role
+			}
 			return e.recordObservation(ctx, host, targetType, target, l4, ev.L7.DstPort, sigSrc, 0, 0, 0, obsAt, true, false, &anomalyTrigger{
 				reasons:  reasons,
 				risk:     risk,
-				severity: "high",
-				evidence: map[string]any{"dst_ip": dstAddr.String(), "app_proto": ev.L7.AppProto, "ja4": ev.L7.JA4},
+				severity: sev,
+				evidence: evidence,
 			})
 		}
 		return e.recordObservation(ctx, host, targetType, target, l4, ev.L7.DstPort, sigSrc, 0, 0, 0, obsAt, false, suppress, nil)
@@ -761,13 +767,9 @@ func (e *Engine) processEvent(ctx context.Context, agent *authz.AgentPrincipal, 
 			return e.recordObservation(withExemptSighting(ctx), host, "raw_ip", dstAddr.String(), fl.L4Proto, fl.DstPort, "exempt_flow", fl.BytesOut, fl.BytesIn, fl.DurationSec, flowStart, false, true, nil)
 		}
 
-		dnsRecs, err := e.store.LookupRecentDNS(ctx, agent.NetworkID, host.ID, dstAddr.String(), flowStart, 2*time.Hour)
+		matchedDomain, dnsSignal, err := e.lookupFlowDNS(ctx, agent.NetworkID, host.ID, dstAddr.String(), flowStart)
 		if err != nil {
 			return err
-		}
-		matchedDomain := ""
-		if len(dnsRecs) > 0 {
-			matchedDomain = dnsRecs[0].QName
 		}
 
 		flowID := ev.SensorFlowID
@@ -845,7 +847,7 @@ func (e *Engine) processEvent(ctx context.Context, agent *authz.AgentPrincipal, 
 			}
 		}
 		if matchedDomain != "" {
-			if err := e.recordObservation(ctx, host, "domain", matchedDomain, fl.L4Proto, fl.DstPort, "dns,flow", flowRes.DeltaBytesOut, flowRes.DeltaBytesIn, fl.DurationSec, flowStart, false, false, nil); err != nil {
+			if err := e.recordObservation(ctx, host, "domain", matchedDomain, fl.L4Proto, fl.DstPort, dnsSignal, flowRes.DeltaBytesOut, flowRes.DeltaBytesIn, fl.DurationSec, flowStart, false, false, nil); err != nil {
 				return err
 			}
 			return e.scoreBeacon(ctx, host, "domain", matchedDomain, fl.L4Proto, fl.DstPort, flowStart, fl.DurationSec, flowRes.Inserted, flowRes.PrevDurationSec)
@@ -1257,7 +1259,7 @@ func (e *Engine) reconcileOne(txCtx context.Context, p pendingRawFlow) error {
 		return err
 	}
 	p.host = cur
-	dnsRecs, err := e.store.LookupRecentDNS(txCtx, p.networkID, p.host.ID, dstAddr.String(), p.flowStartAt, 2*time.Hour)
+	dom, dnsSignal, err := e.lookupFlowDNS(txCtx, p.networkID, p.host.ID, dstAddr.String(), p.flowStartAt)
 	if err != nil {
 		return err
 	}
@@ -1289,19 +1291,18 @@ func (e *Engine) reconcileOne(txCtx context.Context, p pendingRawFlow) error {
 		}
 		return e.scoreBeacon(txCtx, p.host, "domain", peer.l7Domain, p.flow.L4Proto, p.flow.DstPort, p.flowStartAt, p.flow.DurationSec, p.inserted, p.prevDurSec)
 	}
-	if len(dnsRecs) == 0 {
+	if dom == "" {
 		return e.finalizeRawIPFlow(txCtx, p.host, p.flow, p.deltaBytesOut, p.deltaBytesIn, p.flowStartAt, p.inserted, p.prevDurSec)
 	}
-	dom := dnsRecs[0].QName
 	// Late DNS may reveal a domain-scoped TI decision the IP-only
 	// check at ingest could not see.
-	if err := e.checkThreatIntel(txCtx, p.host, dstAddr, dom, p.flow.L4Proto, p.flow.DstPort, "dns,flow", p.flowStartAt); err != nil {
+	if err := e.checkThreatIntel(txCtx, p.host, dstAddr, dom, p.flow.L4Proto, p.flow.DstPort, dnsSignal, p.flowStartAt); err != nil {
 		return err
 	}
 	if err := e.store.UpdateFlowMatchedDomain(txCtx, p.networkID, p.agentID, p.sensorInstanceID, p.sensorRunID, p.sensorFlowID, dom); err != nil {
 		return err
 	}
-	if err := e.recordObservation(txCtx, p.host, "domain", dom, p.flow.L4Proto, p.flow.DstPort, "dns,flow", p.deltaBytesOut, p.deltaBytesIn, p.flow.DurationSec, p.flowStartAt, false, false, nil); err != nil {
+	if err := e.recordObservation(txCtx, p.host, "domain", dom, p.flow.L4Proto, p.flow.DstPort, dnsSignal, p.deltaBytesOut, p.deltaBytesIn, p.flow.DurationSec, p.flowStartAt, false, false, nil); err != nil {
 		return err
 	}
 	return e.scoreBeacon(txCtx, p.host, "domain", dom, p.flow.L4Proto, p.flow.DstPort, p.flowStartAt, p.flow.DurationSec, p.inserted, p.prevDurSec)
@@ -1328,6 +1329,35 @@ func (e *Engine) bufferPendingRaw(ctx context.Context, p pendingRawFlow) bool {
 	cp := p
 	e.pendingRaw = append(e.pendingRaw, &cp)
 	return true
+}
+
+// lookupFlowDNS attributes a flow to the domain the host resolved to ip
+// with an answer still within its TTL ("dns,flow"). Expired answers never
+// attribute a flow (see staleDNSHint).
+func (e *Engine) lookupFlowDNS(ctx context.Context, networkID, hostID, ip string, at time.Time) (string, string, error) {
+	recs, err := e.store.LookupRecentDNS(ctx, networkID, hostID, ip, at, 2*time.Hour)
+	if err != nil || len(recs) == 0 {
+		return "", "", err
+	}
+	return recs[0].QName, "dns,flow", nil
+}
+
+// staleDNSHint returns the newest name the same host resolved to ip within
+// triage.dns_stale_attribution_sec before at whose TTL has expired, or "".
+// Clients keep using cached or pooled answers past short TTLs, so the name
+// is a useful hint for the operator, but it is not proof: it is never used
+// as the flow's target, baseline, or to match a suppression, exemption or
+// allow rule.
+func (e *Engine) staleDNSHint(ctx context.Context, host *store.HostRecord, ip string, at time.Time) (string, error) {
+	stale := e.cfg.Triage.DNSStaleAttribution()
+	if stale <= 0 {
+		return "", nil
+	}
+	recs, err := e.store.LookupStaleDNS(ctx, host.NetworkID, host.ID, ip, at, stale)
+	if err != nil || len(recs) == 0 {
+		return "", err
+	}
+	return recs[0].QName, nil
 }
 
 // publishPendingRaw moves committed staged DNS-grace entries into the buffer.
@@ -1401,9 +1431,25 @@ func (e *Engine) finalizeRawIPFlow(ctx context.Context, host *store.HostRecord, 
 	}
 	risk := 75
 	sev := "high"
+	demoted := false
+	bytesOut := max(fl.BytesOut, deltaOut)
+	hint, err := e.staleDNSHint(ctx, host, dstAddr.String(), flowStart)
+	if err != nil {
+		return err
+	}
+	hintDemoted := false
 	if host.Protected || host.Role == "server" || host.Role == "infra" || host.Role == "iot" {
 		risk = 90
 		sev = "critical"
+	} else if e.demoteRawIP(host, fl.L4Proto, fl.DstPort, bytesOut) {
+		risk, sev, demoted = demotedRawIPRisk, "medium", true
+	} else if hint != "" {
+		if hintDemoted, err = e.staleHintDemotes(ctx, host, hint, fl.L4Proto, fl.DstPort, bytesOut); err != nil {
+			return err
+		}
+		if hintDemoted {
+			risk, sev = demotedRawIPRisk, "medium"
+		}
 	}
 	// A deny is actionable even when the flow would otherwise be suppressed as
 	// an unanswered probe or a low-risk infrastructure protocol.
@@ -1428,18 +1474,72 @@ func (e *Engine) finalizeRawIPFlow(ctx context.Context, host *store.HostRecord, 
 		reasons:  []string{"raw_ip"},
 		risk:     risk,
 		severity: sev,
-		evidence: map[string]any{
-			"dst_ip":       dstAddr.String(),
-			"dst_port":     fl.DstPort,
-			"l4_proto":     fl.L4Proto,
-			"bytes_out":    fl.BytesOut,
-			"bytes_in":     fl.BytesIn,
-			"duration_sec": fl.DurationSec,
-		},
+		evidence: rawIPEvidence(dstAddr.String(), fl, demoted, host.Role, hint, hintDemoted),
 	}); err != nil {
 		return err
 	}
 	return e.scoreBeacon(ctx, host, "raw_ip", dstAddr.String(), fl.L4Proto, fl.DstPort, flowStart, fl.DurationSec, inserted, prevDurSec)
+}
+
+// demotedRawIPRisk is the risk score of a demoted raw-IP-only finding.
+const demotedRawIPRisk = 60
+
+// demoteRawIP reports whether a raw-IP-only finding (raw_ip, sni_is_ip,
+// no_sni) from host to proto/port is scored medium instead of high: the
+// host's role is in triage.raw_ip_demote_roles, the port is an ordinary one
+// for that role (triage.raw_ip_demote_ports), the host is not protected,
+// and it sent fewer than triage.raw_ip_demote_max_bytes_out bytes on the
+// flow (bytesOut 0 when unknown). Mobile and workstation hosts reach many
+// addresses from names resolved outside the gateway's view (app HTTPDNS,
+// iCloud Private Relay), so raw_ip to a web port says little there; a raw
+// IP on an unusual port (reverse shell, C2) stays high. The review is
+// still raised, and IDS, TI, beacon, policy and newly-registered-domain
+// findings keep their own severity.
+func (e *Engine) demoteRawIP(host *store.HostRecord, proto string, port int, bytesOut int64) bool {
+	if host == nil || host.Protected || !e.cfg.Triage.DemotesRawIP(host.Role) {
+		return false
+	}
+	if !e.cfg.Triage.RawIPDemotesPort(host.Role, proto, port) {
+		return false
+	}
+	return bytesOut < e.cfg.Triage.RawIPDemoteUploadBytes()
+}
+
+// staleHintDemotes reports whether an expired DNS name (staleDNSHint) may
+// lower a raw_ip finding to medium: only for an unprotected workstation or
+// mobile host in triage.raw_ip_demote_roles, under the upload threshold,
+// that already has a baseline for that name on the same protocol and port
+// (it has talked to that service before, by name).
+func (e *Engine) staleHintDemotes(ctx context.Context, host *store.HostRecord, name, proto string, port int, bytesOut int64) (bool, error) {
+	if host == nil || host.Protected || (host.Role != "workstation" && host.Role != "mobile") || !e.cfg.Triage.DemotesRawIP(host.Role) {
+		return false, nil
+	}
+	if bytesOut >= e.cfg.Triage.RawIPDemoteUploadBytes() {
+		return false, nil
+	}
+	return e.store.BaselineExists(ctx, host.NetworkID, host.ID, "domain", name, proto, port)
+}
+
+func rawIPEvidence(dst string, fl protocol.FlowSummary, demoted bool, role, staleName string, staleDemoted bool) map[string]any {
+	ev := map[string]any{
+		"dst_ip":       dst,
+		"dst_port":     fl.DstPort,
+		"l4_proto":     fl.L4Proto,
+		"bytes_out":    fl.BytesOut,
+		"bytes_in":     fl.BytesIn,
+		"duration_sec": fl.DurationSec,
+	}
+	if demoted {
+		ev["demoted_role"] = role
+	}
+	if staleName != "" {
+		// Hint only: never a target, baseline or rule match.
+		ev["dns_stale_name"] = staleName
+		if staleDemoted {
+			ev["dns_stale_demoted"] = true
+		}
+	}
+	return ev
 }
 
 // matchExemptFlow combines static YAML triage.exempt_flows (first) with the
@@ -1656,6 +1756,9 @@ func (e *Engine) recordObservation(ctx context.Context, host *store.HostRecord, 
 	if proto == "" {
 		proto = "tcp"
 	}
+	if durSec > 0 {
+		ctx = withSightingEnd(ctx, obsAt.Add(time.Duration(durSec)*time.Second))
+	}
 
 	// Only apply new-baseline cardinality ceiling to genuinely new baseline keys so
 	// existing baselines and critical escalations are never suppressed.
@@ -1852,7 +1955,7 @@ func policyDenyTrigger(dec eval.Decision, trig *anomalyTrigger, signalSource, et
 }
 
 func (e *Engine) recordOverflow(ctx context.Context, host *store.HostRecord, sampleTarget string, obsAt time.Time) error {
-	return e.raiseReviewAndAlert(ctx, host, "domain", "__cardinality_overflow__", "any", 0, &anomalyTrigger{
+	return e.raiseReviewAndAlert(ctx, host, "domain", overflowTarget, "any", 0, &anomalyTrigger{
 		reasons:  []string{"cardinality_overflow"},
 		risk:     85,
 		severity: "high",
@@ -1861,7 +1964,7 @@ func (e *Engine) recordOverflow(ctx context.Context, host *store.HostRecord, sam
 }
 
 func (e *Engine) raiseReviewAndAlert(ctx context.Context, host *store.HostRecord, targetType, target, proto string, port int, trig *anomalyTrigger, obsAt time.Time) error {
-	if target != "__cardinality_overflow__" && trig.severity != "critical" && !slices.Contains(trig.reasons, "policy_denied") {
+	if target != overflowTarget && trig.severity != "critical" && !slices.Contains(trig.reasons, "policy_denied") {
 		activeCnt, err := e.store.CountActiveReviews(ctx, host.NetworkID, host.ID)
 		if err != nil {
 			return err
@@ -1878,7 +1981,7 @@ func (e *Engine) raiseReviewAndAlert(ctx context.Context, host *store.HostRecord
 			}
 		}
 	}
-	if target != "__cardinality_overflow__" {
+	if target != overflowTarget {
 		// src_ip / src_port / sensor_flow_id of the originating connection
 		// (evidence only; never part of the dedup key).
 		trig.evidence = originEvidence(ctx, trig.evidence)
@@ -1909,7 +2012,7 @@ func (e *Engine) raiseReviewAndAlert(ctx context.Context, host *store.HostRecord
 	if !created && trig.severity != "critical" && trig.severity != "high" {
 		return nil
 	}
-	return e.enqueueReviewAlert(ctx, host, targetType, target, proto, port, trig, item.ID, evBytes, obsAt)
+	return e.enqueueReviewAlert(ctx, host, targetType, target, proto, port, trig, item, evBytes, obsAt)
 }
 
 // activeReviewExists reports whether host already has an active review for
@@ -1956,16 +2059,27 @@ func (e *Engine) unapprovedReviewAlreadyHandled(ctx context.Context, host *store
 
 // enqueueReviewAlert queues the (deduplicated) notification for a review
 // raised or escalated by trig.
-func (e *Engine) enqueueReviewAlert(ctx context.Context, host *store.HostRecord, targetType, target, proto string, port int, trig *anomalyTrigger, reviewID string, evBytes []byte, obsAt time.Time) error {
+func (e *Engine) enqueueReviewAlert(ctx context.Context, host *store.HostRecord, targetType, target, proto string, port int, trig *anomalyTrigger, review *store.ReviewItemRecord, evBytes []byte, obsAt time.Time) error {
 	if severityRank(trig.severity) < severityRank(e.cfg.Notifications.MinSeverity) {
 		return nil
 	}
-	bucket := obsAt.UTC().Unix() / int64(max(e.cfg.Notifications.DedupWindowSec, 60))
-	dedupKey := fmt.Sprintf("%s:%s:%s:%s:%d:%s:%d", host.NetworkID, host.ID, target, proto, port, strings.Join(trig.reasons, "+"), bucket)
+	reviewID := review.ID
+	var dedupKey string
+	// The overflow review stands for many different destinations: it keeps
+	// the hourly bucket so a host flooding new targets mails every hour.
+	if window := e.cfg.Notifications.ReviewRealert(); window > 0 && target != overflowTarget {
+		dedupKey = reviewAlertDedupKey(review, trig, window, sightingTime(ctx, obsAt))
+	} else {
+		bucket := obsAt.UTC().Unix() / int64(max(e.cfg.Notifications.DedupWindowSec, 60))
+		dedupKey = fmt.Sprintf("%s:%s:%s:%s:%d:%s:%d", host.NetworkID, host.ID, target, proto, port, strings.Join(trig.reasons, "+"), bucket)
+	}
 	title := fmt.Sprintf("[Exitward][%s] %s -> %s (%s)", strings.ToUpper(trig.severity), host.DisplayName, target, strings.Join(trig.reasons, ", "))
 	body := fmt.Sprintf("Network: %s\nHost: %s (%s, role=%s, protected=%v)\nTarget: %s (%s %s/%d)\nReasons: %s\nRisk: %d/100\nEvidence: %s\n",
 		host.NetworkID, host.DisplayName, host.ID, host.Role, host.Protected,
 		target, targetType, proto, port, strings.Join(trig.reasons, ", "), trig.risk, string(evBytes))
+	if name, _ := trig.evidence["dns_stale_name"].(string); name != "" {
+		body += fmt.Sprintf("DNS hint: the host resolved %s to this address earlier (answer expired, not verified; not used for matching)\n", name)
+	}
 	_, err := e.store.EnqueueAlert(ctx, store.AlertOutboxRecord{
 		NetworkID:    host.NetworkID,
 		ReviewItemID: reviewID,
@@ -1976,6 +2090,71 @@ func (e *Engine) enqueueReviewAlert(ctx context.Context, host *store.HostRecord,
 		NextAttempt:  time.Now().UTC(),
 	})
 	return err
+}
+
+// overflowTarget is the target of the per-host cardinality overflow review.
+const overflowTarget = "__cardinality_overflow__"
+
+// sightingEndKey carries the time a long-lived connection was last seen
+// (flow start + duration) to the alert dedup key.
+type sightingEndKey struct{}
+
+// withSightingEnd records when the current observation was last seen.
+func withSightingEnd(ctx context.Context, t time.Time) context.Context {
+	return context.WithValue(ctx, sightingEndKey{}, t)
+}
+
+// sightingTime is the later of obsAt and the recorded sighting end, so a
+// connection open for days reaches the next re-alert window although its
+// observations all carry the flow's start time.
+func sightingTime(ctx context.Context, obsAt time.Time) time.Time {
+	if t, ok := ctx.Value(sightingEndKey{}).(time.Time); ok && t.After(obsAt) {
+		return t
+	}
+	return obsAt
+}
+
+// weakReviewReasons are findings that describe how a connection looked
+// (no name, first sighting, not yet approved) rather than new evidence of
+// harm. Repeats of them on one review collapse into one alert per re-alert
+// window; every other reason (ids_alert per SID, ti_hit, policy_denied,
+// beacon_suspected, newly_registered_domain, ...) is a distinct signal.
+var weakReviewReasons = map[string]bool{
+	"raw_ip": true, "sni_is_ip": true, "no_sni": true, "first_seen": true, "unapproved_egress": true,
+}
+
+// reviewAlertDedupKey is the alert_outbox dedup key under
+// notifications.review_realert_sec: one alert per (review item, severity,
+// strong signal set) per window counted from the review's creation. An
+// ongoing connection therefore mails once, not every hour; the same
+// connection raising raw_ip, sni_is_ip and no_sni mails once; a higher
+// severity, a new IDS SID, a TI match or a policy deny mails at once; a
+// review dismissed and raised again is a new item and mails at once.
+func reviewAlertDedupKey(review *store.ReviewItemRecord, trig *anomalyTrigger, window time.Duration, obsAt time.Time) string {
+	var strong []string
+	for _, r := range trig.reasons {
+		if weakReviewReasons[r] {
+			continue
+		}
+		if r == "ids_alert" {
+			if sid, ok := trig.evidence["sid"]; ok {
+				r = fmt.Sprintf("ids_alert/%v", sid)
+			} else if sig, _ := trig.evidence["signature"].(string); sig != "" {
+				// Signals without a SID (CrowdSec scenarios, other
+				// sources) are told apart by signature / scenario.
+				r = "ids_alert/sig-" + store.SHA256Hex([]byte(sig))[:12]
+			}
+		}
+		strong = append(strong, r)
+	}
+	slices.Sort(strong)
+	epoch := int64(0)
+	if !review.CreatedAt.IsZero() {
+		if age := obsAt.Sub(review.CreatedAt); age > 0 {
+			epoch = int64(age / window)
+		}
+	}
+	return fmt.Sprintf("review:%s:%s:%s:%d", review.ID, strings.ToLower(trig.severity), strings.Join(strong, "+"), epoch)
 }
 
 // resolveKnownHost applies identity precedence for addr at time at:

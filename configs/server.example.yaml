@@ -172,8 +172,13 @@ api_tokens:
     capabilities: ["read", "triage", "grant_temp", "policy_admin", "mode_admin"]
 
 notifications:
-  dedup_window_sec: 3600
+  dedup_window_sec: 3600 # adapter health alert bucket (and review alerts when review_realert_sec is 0)
   min_severity: "medium" # "info" | "medium" | "high" | "critical"
+  # An open review mails once per severity and strong signal (each IDS SID,
+  # ti_hit, policy_denied, beacon, newly registered domain) and then at most
+  # once per this many seconds while it stays open. 0 = legacy: every
+  # dedup_window_sec bucket while traffic continues. (default 86400)
+  review_realert_sec: 86400
   # Optional: deliver only these kinds of alert ("gateway_health" = gateway
   # lost/recovered and adapter health, "review" = review alerts). Empty = all.
   # categories: ["gateway_health"]
@@ -233,6 +238,21 @@ triage:
   # observe mode is visibility-only: new destinations are baselined silently.
   # raw_ip / no_sni / ids_alert / beacon / overflow still raise reviews.
   review_first_seen_in_observe: false
+  # A raw-IP flow to an address the SAME host resolved within this many
+  # seconds (TTL expired) gets the name as a hint in the review and mail.
+  # The flow stays raw_ip for baselines, suppressions and rules. 0 = off.
+  # (default 7200)
+  dns_stale_attribution_sec: 7200
+  # raw_ip / sni_is_ip / no_sni from these roles to an ordinary port for the
+  # role score medium instead of high (app HTTPDNS, iCloud Private Relay).
+  # Protected hosts, flows that sent at least raw_ip_demote_max_bytes_out,
+  # unusual ports, and IDS/TI/beacon/policy findings are never demoted.
+  # [] disables. server, infra and iot cannot be listed.
+  raw_ip_demote_roles: ["mobile", "workstation"]
+  # Ordinary ports per role ("tcp/443", "udp/*"); unlisted roles use the
+  # workstation list, a role with [] is never demoted. (defaults shown)
+  raw_ip_demote_ports: {workstation: ["tcp/80", "tcp/443", "udp/443", "tcp/993"], mobile: ["tcp/80", "tcp/443", "udp/443", "tcp/993", "tcp/5223", "tcp/5228", "udp/*"]}
+  raw_ip_demote_max_bytes_out: 10485760 # 10 MiB
   beacon:
     enabled: true
     min_samples: 8         # inter-arrival samples before periodicity scoring
