@@ -30,15 +30,27 @@ var (
 )
 
 type AgentRecord struct {
-	ID                string    `json:"id"`
-	NetworkID         string    `json:"network_id"`
-	Name              string    `json:"name"`
-	Role              string    `json:"role"`
-	DesiredRevision   int64     `json:"desired_revision"`
-	InstalledRevision int64     `json:"installed_revision"`
-	AckedRevision     int64     `json:"acked_revision"`
-	LastHeartbeatAt   time.Time `json:"last_heartbeat_at"`
-	HealthJSON        string    `json:"health_json"`
+	ID                string `json:"id"`
+	NetworkID         string `json:"network_id"`
+	Name              string `json:"name"`
+	Role              string `json:"role"`
+	DesiredRevision   int64  `json:"desired_revision"`
+	InstalledRevision int64  `json:"installed_revision"`
+	AckedRevision     int64  `json:"acked_revision"`
+	// LastHeartbeatAt is the server receive time of the latest batch
+	// carrying a health report (never the agent's reported_at).
+	LastHeartbeatAt time.Time `json:"last_heartbeat_at"`
+	HealthJSON      string    `json:"health_json"`
+	// LostAt (migration 0015) is when the server's liveness monitor declared
+	// this gateway lost; LostLastHeartbeatAt is the last heartbeat received
+	// before that outage. Both are nil when the gateway is not lost and are
+	// cleared by the monitor after the first heartbeat that follows.
+	LostAt              *time.Time `json:"lost_at,omitempty"`
+	LostLastHeartbeatAt *time.Time `json:"lost_last_heartbeat_at,omitempty"`
+	// HeartbeatSeq counts received heartbeats; LostHeartbeatSeq is its value
+	// when the gateway was declared lost (internal, migration 0015).
+	HeartbeatSeq     int64  `json:"-"`
+	LostHeartbeatSeq *int64 `json:"-"`
 }
 
 type HostRecord struct {

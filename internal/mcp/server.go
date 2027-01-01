@@ -251,7 +251,7 @@ func (s *Server) visibleTools(p *authz.Principal) []map[string]any {
 		toolDef("list_audit_log", "List immutable policy audit log entries scoped to allowed networks.", map[string]any{
 			"limit": map[string]any{"type": "integer", "maximum": 200},
 		}, nil),
-		toolDef("get_gateway_health", "Inspect connected gateway agents, revision convergence, and drop/spool counters. Each agent carries health_summary: overall status, reasons (adapter silence, recent capture drop rate, stale heartbeat), per-adapter reason/last_event_at and the windowed capture drop rate.", map[string]any{}, nil),
+		toolDef("get_gateway_health", "Inspect connected gateway agents, revision convergence, and drop/spool counters. Each agent carries health_summary: overall status, reasons (adapter silence, recent capture drop rate, stale heartbeat, gateway lost), per-adapter reason/last_event_at (status unknown with reported_status when the agent stopped reporting), last_seen_at (server receive time), lost/lost_since/lost_declared_at and the windowed capture drop rate.", map[string]any{}, nil),
 		toolDef("get_latest_revision", "Get the latest signed policy revision and its Ed25519 public key.", map[string]any{"network_id": map[string]any{"type": "string"}}, []string{"network_id"}),
 		toolDef("draft_host_whitelist", "Generate a read-only proposed allowlist draft from a host's observed domain baseline.", map[string]any{
 			"network_id": map[string]any{"type": "string"},

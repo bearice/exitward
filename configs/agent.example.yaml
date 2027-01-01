@@ -15,6 +15,8 @@ spool:
   max_bytes: 67108864 # 64 MiB bounded spool
   flush_interval_ms: 2000
   max_batch_events: 500
+  # Keep well below the server's fixed 5-minute "gateway lost" threshold
+  # (default 30, at most about 60); see ARCHITECTURE.md section 5.9.
   heartbeat_interval_sec: 30
 
 suricata:
