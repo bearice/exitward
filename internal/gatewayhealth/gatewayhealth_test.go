@@ -27,6 +27,12 @@ func TestSummarize(t *testing.T) {
 		t.Fatalf("details: %+v", sum)
 	}
 
+	// Policy signature posture counters pass through to the summary.
+	ps := `{"adapters":[{"name":"policy_sync","status":"ok","counters":{"signature_requires_mldsa65":1,"signature_mldsa65_verified":1}}]}`
+	if s := Summarize(store.AgentRecord{LastHeartbeatAt: now, HealthJSON: ps}, now); len(s.Adapters) != 1 || s.Adapters[0].Counters["signature_requires_mldsa65"] != 1 {
+		t.Fatalf("counters: %+v", s.Adapters)
+	}
+
 	// Heartbeat freshness.
 	ok := `{"adapters":[{"name":"dnstap","status":"ok"}]}`
 	if s := Summarize(store.AgentRecord{LastHeartbeatAt: now.Add(-5 * time.Minute), HealthJSON: ok}, now); s.Status != "degraded" || !strings.Contains(s.Reasons[0], "no heartbeat for 5m0s") {

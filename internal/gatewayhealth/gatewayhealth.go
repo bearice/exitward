@@ -39,6 +39,9 @@ type Adapter struct {
 	LastEventAt    *time.Time `json:"last_event_at,omitempty"`
 	Clients        *int       `json:"clients,omitempty"`
 	EventsRead     int64      `json:"events_read"`
+	// Counters are the adapter's informational counters as reported (for
+	// example policy_sync signature_requires_mldsa65). Additive.
+	Counters map[string]int64 `json:"counters,omitempty"`
 }
 
 // Summary is the derived gateway health.
@@ -131,7 +134,7 @@ func Summarize(rec store.AgentRecord, now time.Time) Summary {
 	stale := sum.Lost || (!rec.LastHeartbeatAt.IsZero() && age >= StaleAfter)
 	for _, a := range h.AdapterStatuses {
 		ad := Adapter{Name: a.Name, Status: a.Status, Reason: a.Reason, LastError: a.LastError,
-			LastEventAt: a.LastEventAt, Clients: a.Clients, EventsRead: a.EventsRead}
+			LastEventAt: a.LastEventAt, Clients: a.Clients, EventsRead: a.EventsRead, Counters: a.Counters}
 		if ad.Status == "" {
 			ad.Status = "ok"
 		}

@@ -134,7 +134,7 @@ harder: each algorithm's key could no longer be rotated on its own schedule.
 - `trusted_ed25519_keys`: number of pinned Ed25519 keys
 - `trusted_mldsa65_keys`: number of pinned ML-DSA-65 keys
 
-The `nft_helper` adapter reports `signature_requires_mldsa65` from the helper's
+The counters appear in the gateway `health_summary` (REST `GET /api/v1/gateways`, MCP `get_gateway_health`). The `nft_helper` adapter reports `signature_requires_mldsa65` from the helper’s
 own configured mode (`signature_mode` in the helper's `/v1/status`).
 
 ## Rollback protection across changes
