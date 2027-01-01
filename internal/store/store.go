@@ -87,6 +87,9 @@ type Store interface {
 
 	InsertDNSObservation(ctx context.Context, obs DNSObservationRecord) error
 	LookupRecentDNS(ctx context.Context, networkID, hostID, resolvedIP string, at time.Time, maxLookback time.Duration) ([]DNSObservationRecord, error)
+	// LookupStaleDNS is LookupRecentDNS without the TTL (expires_at) bound:
+	// answers the host received within maxLookback before at, newest first.
+	LookupStaleDNS(ctx context.Context, networkID, hostID, resolvedIP string, at time.Time, maxLookback time.Duration) ([]DNSObservationRecord, error)
 
 	UpsertFlowSummary(ctx context.Context, f FlowSummaryRecord) (FlowUpsertResult, error)
 	UpdateFlowMatchedDomain(ctx context.Context, networkID, agentID, sensorInstanceID, sensorRunID, sensorFlowID, matchedDomain string) error

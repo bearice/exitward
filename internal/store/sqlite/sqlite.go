@@ -920,20 +920,29 @@ func (s *Store) InsertDNSObservation(ctx context.Context, obs store.DNSObservati
 }
 
 func (s *Store) LookupRecentDNS(ctx context.Context, networkID, hostID, resolvedIP string, at time.Time, maxLookback time.Duration) ([]store.DNSObservationRecord, error) {
+	// A 30s grace past expires_at absorbs short-TTL (e.g. TTL=0/1 cached
+	// resolver answers) and client socket-open lag.
+	return s.lookupDNS(ctx, networkID, hostID, resolvedIP, at, maxLookback, store.FormatTime(at.UTC().Add(-30*time.Second)))
+}
+
+func (s *Store) LookupStaleDNS(ctx context.Context, networkID, hostID, resolvedIP string, at time.Time, maxLookback time.Duration) ([]store.DNSObservationRecord, error) {
+	return s.lookupDNS(ctx, networkID, hostID, resolvedIP, at, maxLookback, "")
+}
+
+// lookupDNS returns the host's answers for resolvedIP observed within
+// maxLookback before at (+5s clock skew for out-of-order EVE timestamps),
+// newest first; expiryGrace, when not empty, also requires expires_at >= it.
+func (s *Store) lookupDNS(ctx context.Context, networkID, hostID, resolvedIP string, at time.Time, maxLookback time.Duration, expiryGrace string) ([]store.DNSObservationRecord, error) {
 	since := store.FormatTime(at.UTC().Add(-maxLookback))
-	// Allow small clock skew (+5s) for out-of-order EVE timestamps, and a 30s grace
-	// past expires_at to absorb short-TTL (e.g. TTL=0/1 cached resolver answers) and
-	// client socket-open lag.
 	until := store.FormatTime(at.UTC().Add(5 * time.Second))
-	expiryGrace := store.FormatTime(at.UTC().Add(-30 * time.Second))
 	rows, err := s.readExec(ctx).QueryContext(ctx, `
 		SELECT id, agent_id, network_id, host_id, client_ip, resolver_ip, sensor_source, qname, rrtype, rcode, resolved_ip, cname_chain_json, dns_ttl_sec, observed_at, expires_at
 		FROM dns_observations
 		WHERE network_id = ? AND host_id = ? AND resolved_ip = ?
 		  AND observed_at >= ? AND observed_at <= ?
-		  AND expires_at >= ?
+		  AND (? = '' OR expires_at >= ?)
 		ORDER BY observed_at DESC, id DESC
-		LIMIT 10`, networkID, hostID, resolvedIP, since, until, expiryGrace)
+		LIMIT 10`, networkID, hostID, resolvedIP, since, until, expiryGrace, expiryGrace)
 	if err != nil {
 		return nil, err
 	}
@@ -1377,7 +1386,7 @@ func (s *Store) UpsertActiveReview(ctx context.Context, r store.ReviewItemRecord
 	var created bool
 	var out store.ReviewItemRecord
 	err := s.withWriteTx(ctx, func(tx *sql.Tx) error {
-		var existingID, existingReasons, existingUpdated string
+		var existingID, existingReasons, existingUpdated, existingCreated string
 		var existingLastOcc sql.NullString
 		var existingRisk int
 		var existingVer, existingOcc int64
@@ -1386,12 +1395,12 @@ func (s *Store) UpsertActiveReview(ctx context.Context, r store.ReviewItemRecord
 			return err
 		}
 		err = tx.QueryRowContext(ctx, `
-			SELECT id, trigger_reasons_json, risk_score, version, occurrence_count, updated_at, last_occurrence_at
+			SELECT id, trigger_reasons_json, risk_score, version, occurrence_count, updated_at, last_occurrence_at, created_at
 			FROM review_items
 			WHERE network_id = ? AND host_id = ? AND target_type = ? AND target = ? AND l4_proto = ? AND dst_port = ?
 			  AND status IN ('new', 'enriching', 'agent_triaged', 'needs_human')`,
 			r.NetworkID, r.HostID, r.TargetType, r.Target, r.L4Proto, r.DstPort).
-			Scan(&existingID, &existingReasons, &existingRisk, &existingVer, &existingOcc, &existingUpdated, &existingLastOcc)
+			Scan(&existingID, &existingReasons, &existingRisk, &existingVer, &existingOcc, &existingUpdated, &existingLastOcc, &existingCreated)
 		if errors.Is(err, sql.ErrNoRows) {
 			created = true
 			reasonsJSON := store.MarshalStringSlice(r.TriggerReasons)
@@ -1462,6 +1471,7 @@ func (s *Store) UpsertActiveReview(ctx context.Context, r store.ReviewItemRecord
 		}
 		out = r
 		out.ID = existingID
+		out.CreatedAt = store.ParseTime(existingCreated) // the stored row's, not this sighting's
 		out.TriggerReasons = mergedReasons
 		out.RiskScore = newRisk
 		out.Version = existingVer + 1

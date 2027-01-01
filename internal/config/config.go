@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"gopkg.in/yaml.v3"
 
@@ -152,6 +153,64 @@ type TriageConfig struct {
 	RawIPLowRiskPorts        []PortRule       `yaml:"raw_ip_low_risk_ports"`
 	ExemptFlows              []FlowExemptRule `yaml:"exempt_flows"`
 	Beacon                   BeaconConfig     `yaml:"beacon"`
+
+	// DNSStaleAttributionSec attributes a flow to a domain the same host
+	// resolved to its destination IP within this many seconds even after the
+	// answer's TTL expired (clients keep using cached or pooled answers well
+	// past a short TTL). Such a flow is recorded as a domain observation with
+	// signal "dns_stale,flow" instead of a raw_ip anomaly. nil defaults to
+	// DefaultDNSStaleAttributionSec; 0 keeps strict TTL matching.
+	DNSStaleAttributionSec *int `yaml:"dns_stale_attribution_sec"`
+	// RawIPDemoteRoles lists host roles whose raw-IP-only findings (raw_ip,
+	// sni_is_ip, no_sni) are scored medium instead of high: phones and
+	// laptops reach many addresses from app-level DNS (HTTPDNS, iCloud
+	// Private Relay) that the gateway never sees. Protected hosts and
+	// uploads of at least RawIPDemoteMaxBytesOut stay high; IDS, TI, beacon
+	// and policy findings are never demoted. nil defaults to
+	// DefaultRawIPDemoteRoles; an empty list disables demotion.
+	RawIPDemoteRoles *[]string `yaml:"raw_ip_demote_roles"`
+	// RawIPDemoteMaxBytesOut is the outbound byte count (per flow) at which a
+	// raw_ip flow from a demoted role is scored high again. 0 defaults to
+	// DefaultRawIPDemoteMaxBytesOut.
+	RawIPDemoteMaxBytesOut int64 `yaml:"raw_ip_demote_max_bytes_out"`
+}
+
+// Defaults for the raw-IP noise controls in TriageConfig.
+const (
+	DefaultDNSStaleAttributionSec = 7200
+	DefaultRawIPDemoteMaxBytesOut = 10 << 20
+)
+
+// DefaultRawIPDemoteRoles are the roles demoted when raw_ip_demote_roles is unset.
+var DefaultRawIPDemoteRoles = []string{"mobile", "workstation"}
+
+// rawIPDemotableRoles are the roles raw_ip_demote_roles accepts. server,
+// infra and iot score raw-IP findings critical and are deliberately absent.
+var rawIPDemotableRoles = []string{"workstation", "mobile", "container", "vpn_client", "unknown"}
+
+// DNSStaleAttribution returns the resolved stale-DNS attribution window.
+func (t TriageConfig) DNSStaleAttribution() time.Duration {
+	if t.DNSStaleAttributionSec == nil {
+		return DefaultDNSStaleAttributionSec * time.Second
+	}
+	return time.Duration(max(*t.DNSStaleAttributionSec, 0)) * time.Second
+}
+
+// DemotesRawIP reports whether raw-IP-only findings for role are demoted.
+func (t TriageConfig) DemotesRawIP(role string) bool {
+	roles := DefaultRawIPDemoteRoles
+	if t.RawIPDemoteRoles != nil {
+		roles = *t.RawIPDemoteRoles
+	}
+	return slices.Contains(roles, role)
+}
+
+// RawIPDemoteUploadBytes returns the resolved raw_ip_demote_max_bytes_out.
+func (t TriageConfig) RawIPDemoteUploadBytes() int64 {
+	if t.RawIPDemoteMaxBytesOut <= 0 {
+		return DefaultRawIPDemoteMaxBytesOut
+	}
+	return t.RawIPDemoteMaxBytesOut
 }
 
 // BeaconConfig tunes the deterministic periodic-beacon / long-tunnel detector.
@@ -354,8 +413,19 @@ type APITokenConfig struct {
 }
 
 type NotificationsConfig struct {
+	// DedupWindowSec is the fixed bucket for gateway health notices, and for
+	// review alerts only when ReviewRealertSec is 0.
 	DedupWindowSec int    `yaml:"dedup_window_sec"`
 	MinSeverity    string `yaml:"min_severity"`
+	// ReviewRealertSec controls repeat alerts for one review item. An active
+	// review alerts once per severity and strong signal (each IDS SID, ti_hit,
+	// policy_denied, beacon_suspected, newly_registered_domain, ...) and
+	// again only after this many seconds since the review was created, so
+	// a higher severity or a new IDS signature still alerts at once while an
+	// ongoing connection does not mail every hour. nil defaults to
+	// DefaultReviewRealertSec; 0 restores the legacy key (host, target,
+	// port, reasons, fixed dedup_window_sec bucket).
+	ReviewRealertSec *int `yaml:"review_realert_sec"`
 	// Categories limits which kinds of alert are delivered, on every
 	// channel: AlertCategoryGatewayHealth (gateway lost / recovered and
 	// adapter health) and AlertCategoryReview (review alerts). Empty means
@@ -364,6 +434,17 @@ type NotificationsConfig struct {
 	Categories []string        `yaml:"categories"`
 	SMTP       SMTPConfig      `yaml:"smtp"`
 	Webhooks   []WebhookConfig `yaml:"webhooks"`
+}
+
+// DefaultReviewRealertSec is the review re-alert window when unset.
+const DefaultReviewRealertSec = 86400
+
+// ReviewRealert returns the resolved review re-alert window (0 = legacy).
+func (n NotificationsConfig) ReviewRealert() time.Duration {
+	if n.ReviewRealertSec == nil {
+		return DefaultReviewRealertSec * time.Second
+	}
+	return time.Duration(max(*n.ReviewRealertSec, 0)) * time.Second
 }
 
 // Alert categories for notifications.categories.
@@ -889,6 +970,13 @@ func (c *ServerConfig) Validate() error {
 	}
 	if strings.TrimSpace(c.Database.DSN) == "" {
 		return errors.New("database.dsn is required")
+	}
+	if c.Triage.RawIPDemoteRoles != nil {
+		for _, r := range *c.Triage.RawIPDemoteRoles {
+			if !slices.Contains(rawIPDemotableRoles, r) {
+				return fmt.Errorf("triage.raw_ip_demote_roles: unsupported role %q (want one of %s)", r, strings.Join(rawIPDemotableRoles, ", "))
+			}
+		}
 	}
 	knownNets := make(map[string]struct{}, len(c.Networks))
 	for _, n := range c.Networks {
