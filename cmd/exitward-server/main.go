@@ -159,6 +159,11 @@ func main() {
 	}
 
 	dispatcher := notify.NewDispatcher(st, cfg.Notifications)
+	if !cfg.Notifications.AnyChannelEnabled() {
+		logger.Warn("no notification channel is enabled (notifications.smtp.enabled is false or has no host/recipient, and no webhook is enabled): alerts are recorded as undelivered and will not be sent later")
+	} else if len(cfg.Notifications.Categories) > 0 {
+		logger.Info("notifications limited to categories", "categories", cfg.Notifications.Categories)
+	}
 	mcpSrv := mcp.NewServer(st, authorizer, cfg.TrustedOrigins).WithPolicy(policySvc)
 	apiSrv := api.NewServer(cfg, st, authorizer, cor, mcpSrv).WithPolicy(policySvc)
 	if enricher != nil {

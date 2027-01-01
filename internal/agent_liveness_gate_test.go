@@ -336,6 +336,18 @@ func runAgentLivenessGate(t *testing.T, st store.Store) {
 		delivered = nil
 		return out
 	}
+	// Notices from the steps above were never dispatched; record them as
+	// delivered, since the dispatcher holds a gateway's newer notice while
+	// an older one about it is still pending.
+	leftover, err := st.ClaimPendingAlerts(ctx, 100, time.Now().UTC().Add(365*24*time.Hour), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, a := range leftover {
+		if err := st.MarkAlertResult(ctx, a.ID, true, "", nil); err != nil {
+			t.Fatal(err)
+		}
+	}
 	t4 := time.Now().UTC()
 	send("agent-a-secret", t4)
 	check(m, t4.Add(gatewayhealth.LostAfter+time.Second), 1, 0)

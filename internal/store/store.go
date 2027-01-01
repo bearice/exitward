@@ -179,6 +179,13 @@ type Store interface {
 	// waiting for a retry. A superseded alert that an in-flight send then
 	// delivers is still recorded as sent.
 	SupersedeAlert(ctx context.Context, dedupKey, reason string) (bool, time.Time, error)
+	// OlderPendingAlert reports whether an alert created before a (by
+	// created_at, then id) whose dedup key starts with one of prefixes is
+	// still pending, and the earliest next_attempt among them.
+	OlderPendingAlert(ctx context.Context, prefixes []string, a AlertOutboxRecord) (bool, time.Time, error)
+	// DeferAlert puts a claimed, still pending alert back until next
+	// without counting an attempt or touching last_error.
+	DeferAlert(ctx context.Context, id string, next time.Time) error
 
 	PruneRetention(ctx context.Context, cfg config.RetentionConfig, alertDedupWindow time.Duration, now time.Time) (RetentionStats, error)
 
