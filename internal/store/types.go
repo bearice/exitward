@@ -505,6 +505,15 @@ type AlertOutboxRecord struct {
 	SentAt       *time.Time `json:"sent_at,omitempty"`
 }
 
+// EnqueueStatus is the status EnqueueAlert stores: "held" (kept for the
+// daily digest at once, never sent alone) when asked for, else "pending".
+func EnqueueStatus(status string) string {
+	if status == "held" {
+		return "held"
+	}
+	return "pending"
+}
+
 // AlertDigestRecord is one daily digest period (alert_digests).
 type AlertDigestRecord struct {
 	ID          string

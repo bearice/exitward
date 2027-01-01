@@ -1644,9 +1644,9 @@ func (s *Store) EnqueueAlert(ctx context.Context, a store.AlertOutboxRecord) (bo
 	}
 	tag, err := s.db(ctx).Exec(ctx, `
 		INSERT INTO alert_outbox (id, network_id, review_item_id, dedup_key, severity, title, body, status, attempts, last_error, next_attempt, created_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, 'pending', 0, '', $8, $9)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $10, 0, '', $8, $9)
 		ON CONFLICT (dedup_key) DO NOTHING`,
-		a.ID, a.NetworkID, a.ReviewItemID, a.DedupKey, a.Severity, a.Title, a.Body, a.NextAttempt.UTC(), a.CreatedAt.UTC())
+		a.ID, a.NetworkID, a.ReviewItemID, a.DedupKey, a.Severity, a.Title, a.Body, a.NextAttempt.UTC(), a.CreatedAt.UTC(), store.EnqueueStatus(a.Status))
 	if err != nil {
 		return false, err
 	}

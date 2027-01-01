@@ -1951,9 +1951,9 @@ func (s *Store) EnqueueAlert(ctx context.Context, a store.AlertOutboxRecord) (bo
 	err := s.withWriteTx(ctx, func(tx *sql.Tx) error {
 		res, err := tx.ExecContext(ctx, `
 			INSERT INTO alert_outbox (id, network_id, review_item_id, dedup_key, severity, title, body, status, attempts, last_error, next_attempt, created_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', 0, '', ?, ?)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, '', ?, ?)
 			ON CONFLICT(dedup_key) DO NOTHING`,
-			a.ID, a.NetworkID, a.ReviewItemID, a.DedupKey, a.Severity, a.Title, a.Body,
+			a.ID, a.NetworkID, a.ReviewItemID, a.DedupKey, a.Severity, a.Title, a.Body, store.EnqueueStatus(a.Status),
 			store.FormatTime(a.NextAttempt), store.FormatTime(a.CreatedAt))
 		if err != nil {
 			return err
