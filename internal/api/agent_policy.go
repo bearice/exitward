@@ -191,8 +191,15 @@ func (s *Server) handleAgentPolicy(w http.ResponseWriter, r *http.Request) {
 			writeError(w, 500, e.Error())
 			return
 		}
-		sha, sig := s.policy.Signer().Sign(raw)
-		cached = cachedAgentPolicy{envelope: protocol.AgentPolicyEnvelope{PayloadJSON: raw, SHA256: sha, SignatureEd25519: sig}, bundle: b, issuedAt: issued, validUntil: issued.Add(ttl)}
+		// Both signatures cover the exact payload bytes; the ML-DSA-65 one
+		// lives beside payload_json so v0.14.0 verifiers are unaffected.
+		ds, e := s.policy.Signer().SignDual(raw, protocol.MLDSA65ContextAgentPolicy)
+		if e != nil {
+			writeError(w, 500, e.Error())
+			return
+		}
+		env := protocol.AgentPolicyEnvelope{PayloadJSON: raw, SHA256: ds.SHA256, SignatureEd25519: ds.SignatureEd25519, SignatureMLDSA65: ds.SignatureMLDSA65, MLDSA65KeyID: ds.MLDSA65KeyID}
+		cached = cachedAgentPolicy{envelope: env, bundle: b, issuedAt: issued, validUntil: issued.Add(ttl)}
 		entry.cached, entry.exists = cached, true
 	}
 	w.Header().Set("ETag", "\""+cached.envelope.SHA256+"\"")

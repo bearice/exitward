@@ -127,7 +127,7 @@ func verifyLatest(t *testing.T, e *p2Env) (*store.PolicyRevisionRecord, *protoco
 	if err != nil {
 		t.Fatalf("latest revision: %v", err)
 	}
-	snap, err := protocol.VerifyPolicySnapshot(e.svc.Signer().PublicKey(), []byte(rev.PayloadJSON), rev.SHA256, rev.SignatureEd25519)
+	snap, err := e.svc.Signer().Trust().VerifyPolicySnapshot([]byte(rev.PayloadJSON), rev.SHA256, rev.SignatureEd25519, rev.MLDSA65KeyID, rev.SignatureMLDSA65)
 	if err != nil {
 		t.Fatalf("revision %d failed Ed25519 verification: %v", rev.Revision, err)
 	}
@@ -136,7 +136,7 @@ func verifyLatest(t *testing.T, e *p2Env) (*store.PolicyRevisionRecord, *protoco
 	}
 	// Tampering must be detected.
 	tampered := strings.Replace(rev.PayloadJSON, `"net-p"`, `"net-x"`, 1)
-	if _, err := protocol.VerifyPolicySnapshot(e.svc.Signer().PublicKey(), []byte(tampered), rev.SHA256, rev.SignatureEd25519); err == nil {
+	if _, err := e.svc.Signer().Trust().VerifyPolicySnapshot([]byte(tampered), rev.SHA256, rev.SignatureEd25519, rev.MLDSA65KeyID, rev.SignatureMLDSA65); err == nil {
 		t.Fatal("tampered revision payload verified")
 	}
 	return rev, snap
@@ -535,7 +535,7 @@ func TestPhase2HTTPAndMCPGate(t *testing.T) {
 			if rv.Revision == nil || rv.Note != policy.DesiredOnlyNote {
 				t.Fatalf("latest revision response: %+v", rv)
 			}
-			if _, err := protocol.VerifyPolicySnapshot(e.svc.Signer().PublicKey(), []byte(rv.Revision.PayloadJSON), rv.Revision.SHA256, rv.Revision.SignatureEd25519); err != nil {
+			if _, err := e.svc.Signer().Trust().VerifyPolicySnapshot([]byte(rv.Revision.PayloadJSON), rv.Revision.SHA256, rv.Revision.SignatureEd25519, rv.Revision.MLDSA65KeyID, rv.Revision.SignatureMLDSA65); err != nil {
 				t.Fatalf("served revision does not verify: %v", err)
 			}
 			// Cross-origin browser writes are rejected.

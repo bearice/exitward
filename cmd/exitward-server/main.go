@@ -72,8 +72,10 @@ func main() {
 		os.Exit(1)
 	}
 
-	// Phase 2: Ed25519 signer + transactional policy service.
-	signer, err := policy.LoadOrCreateSigner(cfg.Policy, defaultDataDir(cfg))
+	// Phase 2: Ed25519 + ML-DSA-65 signer + transactional policy service.
+	// The key registry (migration 0016) refuses to replace a key that
+	// gateways may already pin; see docs/POLICY_SIGNING.md.
+	signer, err := policy.LoadSigner(ctx, cfg.Policy, defaultDataDir(cfg), st, logger, time.Now().UTC())
 	if err != nil {
 		logger.Error("load policy signing key failed", "err", err)
 		os.Exit(1)
@@ -81,6 +83,7 @@ func main() {
 	policySvc := policy.NewService(st, signer, cfg.Policy)
 	policySvc.SetTriageDefaults(cfg.Triage)
 	logger.Info("policy signer ready", "key_id", signer.KeyID(), "public_key_b64", signer.PublicKeyBase64(), "note", policy.DesiredOnlyNote)
+	logger.Info("policy ML-DSA-65 signer ready", "algorithm", policy.AlgorithmMLDSA65, "mldsa65_key_id", signer.MLDSA65KeyID(), "mldsa65_public_key_b64", signer.MLDSA65PublicKeyBase64())
 
 	var wg sync.WaitGroup
 

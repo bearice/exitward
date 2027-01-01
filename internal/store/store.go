@@ -203,6 +203,15 @@ type Store interface {
 	ListNetworksWithElapsedRules(ctx context.Context, now time.Time) ([]string, error)
 	GetLatestRevision(ctx context.Context, networkID string) (*PolicyRevisionRecord, error)
 	GetRevision(ctx context.Context, networkID string, revision int64) (*PolicyRevisionRecord, error)
+	// LatestRevisionKeyIDs returns the Ed25519 and ML-DSA-65 key ids of the
+	// most recently issued revision across all networks ("" when none).
+	LatestRevisionKeyIDs(ctx context.Context) (ed25519KeyID, mldsa65KeyID string, err error)
+	// ListSigningKeys returns the policy signing key registry (migration 0016).
+	ListSigningKeys(ctx context.Context) ([]SigningKeyRecord, error)
+	// RecordSigningKey inserts rec as the active key of its algorithm (no-op
+	// if already present) and, when retireKeyID is set, marks that key of the
+	// same algorithm retired, atomically.
+	RecordSigningKey(ctx context.Context, rec SigningKeyRecord, retireKeyID string) error
 	ListPendingPolicyOutbox(ctx context.Context, limit int) ([]PolicyOutboxRecord, error)
 	MarkPolicyOutboxPublished(ctx context.Context, id string, at time.Time) error
 

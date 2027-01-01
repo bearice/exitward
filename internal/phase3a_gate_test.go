@@ -100,7 +100,7 @@ func TestPhase3APolicyAndBootstrapGate(t *testing.T) {
 			if err := json.Unmarshal(raw, &env); err != nil {
 				t.Fatal(err)
 			}
-			bundle, err := protocol.VerifyAgentPolicyEnvelope(e.svc.Signer().PublicKey(), env, time.Now().UTC(), 5*time.Second)
+			bundle, err := e.svc.Signer().Trust().VerifyAgentPolicyEnvelope(env, time.Now().UTC(), 5*time.Second)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -198,7 +198,7 @@ func TestPhase3APolicyAndBootstrapGate(t *testing.T) {
 				t.Fatalf("updated bundle: %d %s", code, raw)
 			}
 			_ = json.Unmarshal(raw, &env)
-			bundle, err = protocol.VerifyAgentPolicyEnvelope(e.svc.Signer().PublicKey(), env, time.Now().UTC(), 5*time.Second)
+			bundle, err = e.svc.Signer().Trust().VerifyAgentPolicyEnvelope(env, time.Now().UTC(), 5*time.Second)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -219,7 +219,7 @@ func TestPhase3APolicyAndBootstrapGate(t *testing.T) {
 				t.Fatalf("observed-host bundle: %d %s", code, raw)
 			}
 			_ = json.Unmarshal(raw, &env)
-			newBundle, err := protocol.VerifyAgentPolicyEnvelope(e.svc.Signer().PublicKey(), env, time.Now().UTC(), 5*time.Second)
+			newBundle, err := e.svc.Signer().Trust().VerifyAgentPolicyEnvelope(env, time.Now().UTC(), 5*time.Second)
 			if err != nil {
 				t.Fatal(err)
 			}

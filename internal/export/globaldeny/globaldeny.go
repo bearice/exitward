@@ -9,7 +9,6 @@
 package globaldeny
 
 import (
-	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -60,10 +59,10 @@ type Set struct {
 	Skipped        []Skipped `json:"skipped"`
 }
 
-// VerifyEnvelope verifies env with the pinned key (independently of the
+// VerifyEnvelope verifies env with the pinned trust (independently of the
 // agent's policy syncer) and returns the bundle.
-func VerifyEnvelope(pub ed25519.PublicKey, env protocol.AgentPolicyEnvelope, now time.Time, skew time.Duration) (*protocol.AgentPolicyBundle, error) {
-	return protocol.VerifyAgentPolicyEnvelope(pub, env, now, skew)
+func VerifyEnvelope(trust *protocol.PolicyTrust, env protocol.AgentPolicyEnvelope, now time.Time, skew time.Duration) (*protocol.AgentPolicyBundle, error) {
+	return trust.VerifyAgentPolicyEnvelope(env, now, skew)
 }
 
 // ldh reports whether s is a lowercase LDH dotted name (zone-file safe).

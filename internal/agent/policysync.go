@@ -2,7 +2,6 @@ package agent
 
 import (
 	"context"
-	"crypto/ed25519"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -36,16 +35,24 @@ type policyCacheFile struct {
 }
 
 type PolicySyncer struct {
-	mu             sync.RWMutex
-	client         *http.Client
-	endpoint       string
-	token          string
-	pub            ed25519.PublicKey
-	cfg            config.PolicySyncConfig
-	now            func() time.Time
-	current        *protocol.AgentPolicyBundle
-	currentEnv     protocol.AgentPolicyEnvelope
-	hwm            policyHighWater
+	mu         sync.RWMutex
+	client     *http.Client
+	endpoint   string
+	token      string
+	trust      *protocol.PolicyTrust
+	lastCheck  protocol.SignatureCheck
+	cfg        config.PolicySyncConfig
+	now        func() time.Time
+	current    *protocol.AgentPolicyBundle
+	currentEnv protocol.AgentPolicyEnvelope
+	hwm        policyHighWater
+	// dualFloor is the newest accepted bundle whose ML-DSA-65 signature
+	// verified (persisted at dualFloorPath). A bundle lacking a valid
+	// ML-DSA-65 signature may replace it only if strictly newer, so a
+	// stripped copy of the current bundle (e.g. from a network attacker on
+	// the plain-HTTP link) cannot turn the mark Ed25519-only before the
+	// switch to ed25519+mldsa65.
+	dualFloor      *policyHighWater
 	etag           string
 	status         string
 	lastError      string
@@ -54,17 +61,40 @@ type PolicySyncer struct {
 }
 
 func NewPolicySyncer(client *http.Client, serverURL, token string, cfg config.PolicySyncConfig) (*PolicySyncer, error) {
-	pub, err := cfg.ParsePublicKey()
+	trust, err := cfg.ParseTrust()
 	if err != nil {
 		return nil, err
 	}
-	return &PolicySyncer{client: client, endpoint: strings.TrimRight(serverURL, "/") + "/api/v1/agent/policy", token: token, pub: pub, cfg: cfg, now: func() time.Time { return time.Now().UTC() }, status: "degraded"}, nil
+	return &PolicySyncer{client: client, endpoint: strings.TrimRight(serverURL, "/") + "/api/v1/agent/policy", token: token, trust: trust, cfg: cfg, now: func() time.Time { return time.Now().UTC() }, status: "degraded"}, nil
 }
 func (s *PolicySyncer) SetClock(now func() time.Time) { s.mu.Lock(); defer s.mu.Unlock(); s.now = now }
 func (s *PolicySyncer) Status() protocol.Adapter {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return protocol.Adapter{Name: "policy_sync", Status: s.status, LastError: s.lastError}
+	return protocol.Adapter{Name: "policy_sync", Status: s.status, LastError: s.lastError, Counters: s.signatureCountersLocked()}
+}
+
+// Trust returns the verifier trust set shared with the proxy, evictor and
+// exporters.
+func (s *PolicySyncer) Trust() *protocol.PolicyTrust { return s.trust }
+
+// signatureCountersLocked exposes the signature posture in agent health:
+// whether both signatures are required, whether the current bundle carried a
+// valid ML-DSA-65 signature from a pinned key (useful before switching to
+// dual mode), and how many keys are pinned per algorithm.
+func (s *PolicySyncer) signatureCountersLocked() map[string]int64 {
+	b := func(v bool) int64 {
+		if v {
+			return 1
+		}
+		return 0
+	}
+	return map[string]int64{
+		"signature_requires_mldsa65": b(s.trust.RequiresMLDSA65()),
+		"signature_mldsa65_verified": b(s.current != nil && s.lastCheck.MLDSA65Verified()),
+		"trusted_ed25519_keys":       int64(len(s.trust.Ed25519KeyIDs())),
+		"trusted_mldsa65_keys":       int64(len(s.trust.MLDSA65KeyIDs())),
+	}
 }
 func (s *PolicySyncer) Snapshot() (*protocol.AgentPolicyBundle, string) {
 	s.mu.RLock()
@@ -101,33 +131,54 @@ func (s *PolicySyncer) setError(err error) {
 // revision numbers. Losing both signed copies fails closed.
 func (s *PolicySyncer) highWaterPath() string { return s.cfg.CachePath + ".hwm" }
 
-func (s *PolicySyncer) verifyStored(env protocol.AgentPolicyEnvelope) (*protocol.AgentPolicyBundle, policyHighWater, bool, error) {
+// storedPolicy is a persisted envelope that verified under the Ed25519-only
+// floor trust. enforceable reports whether it also passes the configured
+// trust; only then may it become the current policy or the rollback
+// high-water mark. A floor-only copy under ed25519+mldsa65 mode is a legacy
+// mark written before the switch: it is ignored rather than trusted, because
+// a mark forged with a compromised Ed25519 key would otherwise lock out real
+// policy for good (docs/POLICY_SIGNING.md describes the residual window).
+type storedPolicy struct {
+	bundle      *protocol.AgentPolicyBundle
+	hwm         policyHighWater
+	expired     bool
+	enforceable bool
+	check       protocol.SignatureCheck
+}
+
+func (s *PolicySyncer) verifyStored(env protocol.AgentPolicyEnvelope) (storedPolicy, error) {
 	var issued struct {
 		IssuedAt string `json:"issued_at"`
 	}
 	if err := json.Unmarshal(env.PayloadJSON, &issued); err != nil {
-		return nil, policyHighWater{}, false, err
+		return storedPolicy{}, err
 	}
 	at, err := time.Parse(time.RFC3339Nano, issued.IssuedAt)
 	if err != nil {
-		return nil, policyHighWater{}, false, err
+		return storedPolicy{}, err
 	}
-	b, err := protocol.VerifyAgentPolicyEnvelope(s.pub, env, at, time.Duration(s.cfg.MaxClockSkewSec)*time.Second)
+	skew := time.Duration(s.cfg.MaxClockSkewSec) * time.Second
+	b, err := s.trust.FloorOnly().VerifyAgentPolicyEnvelope(env, at, skew)
 	if err != nil {
-		return nil, policyHighWater{}, false, err
+		return storedPolicy{}, err
 	}
-	if at.After(s.now().Add(time.Duration(s.cfg.MaxClockSkewSec) * time.Second)) {
-		return nil, policyHighWater{}, false, errors.New("cached policy issue time exceeds clock skew")
+	if at.After(s.now().Add(skew)) {
+		return storedPolicy{}, errors.New("cached policy issue time exceeds clock skew")
 	}
 	until, err := time.Parse(time.RFC3339Nano, b.ValidUntil)
 	if err != nil {
-		return nil, policyHighWater{}, false, err
+		return storedPolicy{}, err
 	}
 	h := policyHighWater{AgentID: b.AgentID, NetworkID: b.NetworkID, PolicyRevision: b.PolicyRevision, PolicyRevisionSHA256: b.PolicyRevisionSHA256, StateVersion: b.StateVersion, IssuedAt: b.IssuedAt, BundleSHA256: env.SHA256}
-	return b, h, !until.After(s.now()), nil
+	_, chk, fullErr := s.trust.VerifyAgentPolicyEnvelopeDetail(env, at, skew)
+	return storedPolicy{bundle: b, hwm: h, expired: !until.After(s.now()), enforceable: fullErr == nil, check: chk}, nil
 }
 
 func sameHighWater(a, b policyHighWater) bool { return a == b }
+
+func nextOf(b *protocol.AgentPolicyBundle, env protocol.AgentPolicyEnvelope) policyHighWater {
+	return policyHighWater{AgentID: b.AgentID, NetworkID: b.NetworkID, PolicyRevision: b.PolicyRevision, PolicyRevisionSHA256: b.PolicyRevisionSHA256, StateVersion: b.StateVersion, IssuedAt: b.IssuedAt, BundleSHA256: env.SHA256}
+}
 
 func highWaterPrecedes(old, next policyHighWater) bool {
 	if old.AgentID != next.AgentID || old.NetworkID != next.NetworkID ||
@@ -148,31 +199,111 @@ func highWaterPrecedes(old, next policyHighWater) bool {
 	return !sameHighWater(old, next)
 }
 
+func (s *PolicySyncer) dualFloorPath() string { return s.highWaterPath() + ".mldsa65" }
+
+// loadDualFloor restores the dual-signed floor. A file failing even the
+// Ed25519 check is corrupt and fails closed; one whose ML-DSA-65 signature no
+// longer verifies (its key was unpinned) is ignored.
+func (s *PolicySyncer) loadDualFloor() error {
+	raw, err := os.ReadFile(s.dualFloorPath())
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	var env protocol.AgentPolicyEnvelope
+	if err == nil {
+		err = json.Unmarshal(raw, &env)
+	}
+	var sp storedPolicy
+	if err == nil {
+		sp, err = s.verifyStored(env)
+	}
+	if err != nil {
+		err = fmt.Errorf("dual-signed policy high-water mark invalid (%v); manual reset required", err)
+		s.mu.Lock()
+		s.requireFresher = true
+		s.blocked = true
+		s.mu.Unlock()
+		s.setError(err)
+		return err
+	}
+	if sp.check.MLDSA65Verified() {
+		h := sp.hwm
+		s.mu.Lock()
+		s.dualFloor = &h
+		s.mu.Unlock()
+	}
+	return nil
+}
+
+// seedDualFloor records env as the dual-signed floor if it is newer.
+func (s *PolicySyncer) seedDualFloor(env protocol.AgentPolicyEnvelope, sp storedPolicy) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !sp.check.MLDSA65Verified() || (s.dualFloor != nil && !highWaterPrecedes(*s.dualFloor, sp.hwm)) {
+		return
+	}
+	if err := savePolicyEnvelope(s.dualFloorPath(), env); err != nil {
+		return
+	}
+	h := sp.hwm
+	s.dualFloor = &h
+}
+
 func (s *PolicySyncer) LoadCache() error {
+	if err := s.loadDualFloor(); err != nil {
+		return err
+	}
 	sideRaw, sideErr := os.ReadFile(s.highWaterPath())
 	cacheRaw, cacheErr := os.ReadFile(s.cfg.CachePath)
 	if errors.Is(sideErr, os.ErrNotExist) && errors.Is(cacheErr, os.ErrNotExist) {
+		s.mu.Lock()
+		if s.dualFloor != nil {
+			s.hwm = *s.dualFloor
+		}
+		s.mu.Unlock()
 		return nil
 	}
 	var sideEnv protocol.AgentPolicyEnvelope
 	var sideH policyHighWater
-	sideValid := false
+	sideValid, legacy := false, false
 	if sideErr == nil && json.Unmarshal(sideRaw, &sideEnv) == nil {
-		_, h, _, err := s.verifyStored(sideEnv)
-		if err == nil {
-			sideH, sideValid = h, true
+		if sp, err := s.verifyStored(sideEnv); err == nil {
+			s.seedDualFloor(sideEnv, sp)
+			if sp.enforceable {
+				sideH, sideValid = sp.hwm, true
+			} else {
+				legacy = true
+			}
 		}
 	}
 	var saved policyCacheFile
-	var cacheBundle *protocol.AgentPolicyBundle
+	var cached storedPolicy
 	var cacheH policyHighWater
-	var cacheExpired bool
 	cacheValid := false
 	if cacheErr == nil && json.Unmarshal(cacheRaw, &saved) == nil {
-		b, h, expired, err := s.verifyStored(saved.Envelope)
-		if err == nil && sameHighWater(saved.HighWater, h) {
-			cacheBundle, cacheH, cacheExpired, cacheValid = b, h, expired, true
+		sp, err := s.verifyStored(saved.Envelope)
+		if err == nil && sameHighWater(saved.HighWater, sp.hwm) {
+			if sp.enforceable {
+				cached, cacheH, cacheValid = sp, sp.hwm, true
+			} else {
+				legacy = true
+			}
 		}
+	}
+	if !sideValid && !cacheValid && legacy {
+		// Only Ed25519-only copies under a mode that also requires
+		// ML-DSA-65: fall back to the dual-signed floor, if any.
+		s.mu.Lock()
+		floor := "none"
+		if s.dualFloor != nil {
+			s.hwm = *s.dualFloor
+			floor = fmt.Sprintf("revision %d", s.dualFloor.PolicyRevision)
+		}
+		err := errors.New("stored policy and high-water mark are not signed with ML-DSA-65 and signature_mode is " + string(s.trust.Mode()) + "; ignored them (dual-signed rollback floor: " + floor + "), fresh bundle required")
+		s.status = "degraded"
+		s.lastError = err.Error()
+		s.mu.Unlock()
+		return err
 	}
 	if !sideValid && !cacheValid {
 		err := errors.New("policy cache and signed high-water mark unavailable or invalid; manual reset required")
@@ -212,7 +343,7 @@ func (s *PolicySyncer) LoadCache() error {
 		s.setError(err)
 		return err
 	}
-	if cacheExpired {
+	if cached.expired {
 		err := errors.New("cached policy expired")
 		s.mu.Lock()
 		s.status = "degraded"
@@ -221,8 +352,9 @@ func (s *PolicySyncer) LoadCache() error {
 		return err
 	}
 	s.mu.Lock()
-	s.current = cacheBundle
+	s.current = cached.bundle
 	s.currentEnv = saved.Envelope
+	s.lastCheck = cached.check
 	s.etag = "\"" + saved.Envelope.SHA256 + "\""
 	s.status = "ok"
 	s.lastError = ""
@@ -288,7 +420,7 @@ func (s *PolicySyncer) SyncOnce(ctx context.Context) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := s.now()
-	b, err := protocol.VerifyAgentPolicyEnvelope(s.pub, env, now, time.Duration(s.cfg.MaxClockSkewSec)*time.Second)
+	b, chk, err := s.trust.VerifyAgentPolicyEnvelopeDetail(env, now, time.Duration(s.cfg.MaxClockSkewSec)*time.Second)
 	if err != nil {
 		s.status = "error"
 		s.lastError = err.Error()
@@ -324,12 +456,33 @@ func (s *PolicySyncer) SyncOnce(ctx context.Context) (bool, error) {
 	if err == nil && s.requireFresher && !oldIssued.IsZero() && !issued.After(oldIssued) && env.SHA256 != h.BundleSHA256 {
 		err = errors.New("fresh agent policy required after invalid cache")
 	}
+	if err == nil && s.dualFloor != nil {
+		df := *s.dualFloor
+		switch {
+		case df.AgentID != b.AgentID || df.NetworkID != b.NetworkID:
+			err = errors.New("agent policy identity mismatch")
+		case !sameHighWater(df, nextOf(b, env)) && !highWaterPrecedes(df, nextOf(b, env)):
+			err = errors.New("agent policy rollback rejected (below the dual-signed high-water mark)")
+		case !chk.MLDSA65Verified() && env.SHA256 == df.BundleSHA256:
+			err = errors.New("agent policy would replace a dual-signed high-water mark with a copy lacking a valid ML-DSA-65 signature")
+		}
+	}
 	if err != nil {
 		s.status = "error"
 		s.lastError = err.Error()
 		return false, err
 	}
 	next := policyHighWater{AgentID: b.AgentID, NetworkID: b.NetworkID, PolicyRevision: b.PolicyRevision, PolicyRevisionSHA256: b.PolicyRevisionSHA256, StateVersion: b.StateVersion, IssuedAt: b.IssuedAt, BundleSHA256: env.SHA256}
+	if chk.MLDSA65Verified() {
+		// The ratchet is written first, so it is never older than the mark.
+		if err = savePolicyEnvelope(s.dualFloorPath(), env); err != nil {
+			s.status = "error"
+			s.lastError = err.Error()
+			return false, err
+		}
+		df := next
+		s.dualFloor = &df
+	}
 	if err = savePolicyEnvelope(s.highWaterPath(), env); err != nil {
 		s.status = "error"
 		s.lastError = err.Error()
@@ -344,6 +497,7 @@ func (s *PolicySyncer) SyncOnce(ctx context.Context) (bool, error) {
 	changed := s.current == nil || s.etag != "\""+env.SHA256+"\""
 	s.current = b
 	s.currentEnv = env
+	s.lastCheck = chk
 	s.hwm = next
 	s.etag = "\"" + env.SHA256 + "\""
 	s.status = "ok"

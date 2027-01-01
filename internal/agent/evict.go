@@ -111,6 +111,9 @@ func (t *FlowTable) Overflow() int64 {
 
 // EvictorOptions configures a FlowEvictor.
 type EvictorOptions struct {
+	// Trust is the pinned policy trust; PublicKey is the legacy
+	// Ed25519-only shorthand.
+	Trust        *protocol.PolicyTrust
 	PublicKey    ed25519.PublicKey
 	MaxClockSkew time.Duration
 	// Deleter / Table enable conntrack eviction (nil: proxy connections only).
@@ -153,9 +156,11 @@ type FlowEvictor struct {
 
 // NewFlowEvictor validates opts.
 func NewFlowEvictor(opts EvictorOptions) (*FlowEvictor, error) {
-	if len(opts.PublicKey) != ed25519.PublicKeySize {
-		return nil, errors.New("evictor: pinned ed25519 public key required")
+	trust, err := protocol.ResolveTrust(opts.Trust, opts.PublicKey)
+	if err != nil {
+		return nil, fmt.Errorf("evictor: %w", err)
 	}
+	opts.Trust = trust
 	if (opts.Deleter == nil) != (opts.Table == nil) {
 		return nil, errors.New("evictor: conntrack deleter and flow table go together")
 	}
@@ -199,7 +204,7 @@ func (e *FlowEvictor) policyFor(env protocol.AgentPolicyEnvelope, now time.Time)
 	if e.pol != nil && e.polSHA == env.SHA256 {
 		return e.pol, nil
 	}
-	b, err := protocol.VerifyAgentPolicyEnvelope(e.opts.PublicKey, env, now, e.opts.MaxClockSkew)
+	b, err := e.opts.Trust.VerifyAgentPolicyEnvelope(env, now, e.opts.MaxClockSkew)
 	if err != nil {
 		return nil, err
 	}

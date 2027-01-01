@@ -116,7 +116,7 @@ func compile(t *testing.T, s bundleSpec) *Policy {
 	t.Helper()
 	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
 	env := signEnvelope(t, priv, mkBundle(pub, s))
-	b, err := protocol.VerifyAgentPolicyEnvelope(pub, env, time.Now().UTC(), time.Minute)
+	b, err := mustEdTrust(t, pub).VerifyAgentPolicyEnvelope(env, time.Now().UTC(), time.Minute)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -712,4 +712,13 @@ func TestCloseCancelsInflight(t *testing.T) {
 	if e.srv.Healthy() == nil {
 		t.Fatal("closed server must be unhealthy")
 	}
+}
+
+func mustEdTrust(t testing.TB, pub ed25519.PublicKey) *protocol.PolicyTrust {
+	t.Helper()
+	tr, err := protocol.Ed25519Trust(pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tr
 }

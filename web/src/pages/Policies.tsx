@@ -126,12 +126,12 @@ export function PoliciesPage() {
     const agents = (gwData.agents || []).filter(a => !net || a.network_id === net);
     recordHosts(hostsData.hosts, { complete: !net });
     updateNetworks([...(hostsData.hosts || []), ...(gwData.agents || [])]);
-    let revision: { rev: Revision | null; key_id?: string; net: string } | null = null;
+    let revision: { rev: Revision | null; key_id?: string; mldsa65_key_id?: string; net: string } | null = null;
     const revNet = net || (me && (me.networks || []).length === 1 ? (me.networks || [])[0] : '') || (rules[0] && rules[0].network_id) || (hosts[0] && hosts[0].network_id) || '';
     if (revNet && c.feature('policy_writes')) {
       try {
-        const rv = await api<{ revision?: Revision | null; key_id?: string }>('/api/v1/revisions/latest', { network_id: revNet }, signal);
-        revision = { rev: rv.revision || null, key_id: rv.key_id, net: revNet };
+        const rv = await api<{ revision?: Revision | null; key_id?: string; mldsa65_key_id?: string }>('/api/v1/revisions/latest', { network_id: revNet }, signal);
+        revision = { rev: rv.revision || null, key_id: rv.key_id, mldsa65_key_id: rv.mldsa65_key_id, net: revNet };
       } catch (err) {
         if (err instanceof Error && (err.name === 'AbortError' || err.name === 'AuthError')) throw err;
       }
@@ -225,6 +225,7 @@ export function PoliciesPage() {
           {rv ? <span className="muted small">{`network ${rv.net}`}</span> : null}
           {rv?.rev ? <span className="muted small">{`issued ${fmtRel(rv.rev.issued_at)} · valid until ${fmtAbs(rv.rev.valid_until)}`}</span> : null}
           {rv?.key_id ? <span className="muted small mono">{`ed25519 key ${rv.key_id}`}</span> : null}
+          {rv?.mldsa65_key_id ? <span className="muted small mono">{`ml-dsa-65 key ${rv.mldsa65_key_id}`}</span> : null}
           {rv?.rev ? <Copyable text={rv.rev.content_sha256 || ''} display={'sha256 ' + String(rv.rev.content_sha256 || '').slice(0, 12) + '…'} /> : null}
         </div></div>
       ) : null}

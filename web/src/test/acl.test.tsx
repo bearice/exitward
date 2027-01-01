@@ -39,7 +39,7 @@ const routes = (extra: Record<string, unknown> = {}) => ({
   'GET /api/v1/hosts': { hosts: HOSTS },
   'GET /api/v1/policies': { rules: RULES },
   'GET /api/v1/gateways': { agents: [{ id: 'gw-1', network_id: 'net-a', desired_revision: 5, installed_revision: 5, acked_revision: 5 }] },
-  'GET /api/v1/revisions/latest': { revision: { revision: 5, issued_at: '2026-12-31T04:55:00Z', valid_until: '2027-01-01T04:55:00Z', content_sha256: 'abcdef1234567890' }, key_id: 'k1' },
+  'GET /api/v1/revisions/latest': { revision: { revision: 5, issued_at: '2026-12-31T04:55:00Z', valid_until: '2027-01-01T04:55:00Z', content_sha256: 'abcdef1234567890' }, key_id: 'k1', mldsa65_key_id: 'm1' },
   'GET /api/v1/reviews': { items: [] },
   ...extra,
 });
@@ -112,6 +112,8 @@ describe('ACL page & Hosts badge fix', () => {
     expect(within(summary).getByText('Active denies')).toBeInTheDocument();
     expect(screen.getByText('gateways in sync (1/1)')).toBeInTheDocument();
     expect(screen.getByText('Signed Policy Revision #5')).toBeInTheDocument();
+    expect(screen.getByText('ed25519 key k1')).toBeInTheDocument();
+    expect(screen.getByText('ml-dsa-65 key m1')).toBeInTheDocument();
 
     // Shared Global & Role band
     const shared = screen.getByTestId('acl-shared-band');

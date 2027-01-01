@@ -328,12 +328,12 @@ func (p *policyTx) InsertAudit(ctx context.Context, a store.PolicyAuditRecord) e
 	return err
 }
 
-const sqliteRevisionCols = "network_id, revision, state_version, content_sha256, sha256, signature_ed25519, key_id, payload_json, issued_at, valid_until"
+const sqliteRevisionCols = "network_id, revision, state_version, content_sha256, sha256, signature_ed25519, key_id, payload_json, issued_at, valid_until, signature_mldsa65, mldsa65_key_id"
 
 func scanSQLiteRevision(sc interface{ Scan(...any) error }) (*store.PolicyRevisionRecord, error) {
 	var r store.PolicyRevisionRecord
 	var iAt, vAt string
-	if err := sc.Scan(&r.NetworkID, &r.Revision, &r.StateVersion, &r.ContentSHA256, &r.SHA256, &r.SignatureEd25519, &r.KeyID, &r.PayloadJSON, &iAt, &vAt); err != nil {
+	if err := sc.Scan(&r.NetworkID, &r.Revision, &r.StateVersion, &r.ContentSHA256, &r.SHA256, &r.SignatureEd25519, &r.KeyID, &r.PayloadJSON, &iAt, &vAt, &r.SignatureMLDSA65, &r.MLDSA65KeyID); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, store.ErrNotFound
 		}
@@ -350,9 +350,9 @@ func (p *policyTx) LatestRevision(ctx context.Context, networkID string) (*store
 
 func (p *policyTx) InsertRevision(ctx context.Context, r store.PolicyRevisionRecord) error {
 	_, err := p.tx.ExecContext(ctx, `
-		INSERT INTO policy_revisions (`+sqliteRevisionCols+`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		INSERT INTO policy_revisions (`+sqliteRevisionCols+`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		r.NetworkID, r.Revision, r.StateVersion, r.ContentSHA256, r.SHA256, r.SignatureEd25519, r.KeyID, r.PayloadJSON,
-		store.FormatTime(r.IssuedAt), store.FormatTime(r.ValidUntil))
+		store.FormatTime(r.IssuedAt), store.FormatTime(r.ValidUntil), r.SignatureMLDSA65, r.MLDSA65KeyID)
 	return err
 }
 
@@ -730,4 +730,57 @@ func (p *policyTx) SelectActiveReviews(ctx context.Context, f store.ActiveReview
 		out = append(out, r)
 	}
 	return out, total, rows.Err()
+}
+
+func (s *Store) LatestRevisionKeyIDs(ctx context.Context) (string, string, error) {
+	var ed, ml string
+	err := s.readExec(ctx).QueryRowContext(ctx, `SELECT key_id, mldsa65_key_id FROM policy_revisions ORDER BY issued_at DESC, revision DESC LIMIT 1`).Scan(&ed, &ml)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", "", nil
+	}
+	return ed, ml, err
+}
+
+func (s *Store) ListSigningKeys(ctx context.Context) ([]store.SigningKeyRecord, error) {
+	rows, err := s.readExec(ctx).QueryContext(ctx, `SELECT algorithm, key_id, public_key_b64, first_used_at, retired_at FROM policy_signing_keys ORDER BY algorithm, first_used_at`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []store.SigningKeyRecord
+	for rows.Next() {
+		var r store.SigningKeyRecord
+		var first string
+		var retired sql.NullString
+		if err := rows.Scan(&r.Algorithm, &r.KeyID, &r.PublicKeyB64, &first, &retired); err != nil {
+			return nil, err
+		}
+		r.FirstUsedAt = store.ParseTime(first)
+		if retired.Valid && retired.String != "" {
+			t := store.ParseTime(retired.String)
+			r.RetiredAt = &t
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) RecordSigningKey(ctx context.Context, rec store.SigningKeyRecord, retireKeyID string) error {
+	tx, err := s.writer.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if retireKeyID != "" {
+		if _, err := tx.ExecContext(ctx, `UPDATE policy_signing_keys SET retired_at = ? WHERE algorithm = ? AND key_id = ? AND retired_at IS NULL`,
+			store.FormatTime(rec.FirstUsedAt), rec.Algorithm, retireKeyID); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO policy_signing_keys (algorithm, key_id, public_key_b64, first_used_at) VALUES (?, ?, ?, ?)
+		ON CONFLICT (algorithm, key_id) DO UPDATE SET retired_at = NULL`,
+		rec.Algorithm, rec.KeyID, rec.PublicKeyB64, store.FormatTime(rec.FirstUsedAt)); err != nil {
+		return err
+	}
+	return tx.Commit()
 }

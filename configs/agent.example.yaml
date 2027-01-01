@@ -156,6 +156,12 @@ policy_sync:
   enabled: false
   # public_key: "<base64 or hex Ed25519 public key>"
   # public_key_file: "/etc/exitward/policy-public.pem" # PKIX PEM or raw base64/hex
+  # Dual signatures and key rotation (docs/POLICY_SIGNING.md). All optional;
+  # omitted = v0.14.0 behaviour (one Ed25519 key, ML-DSA not required).
+  # additional_public_keys: ["<Ed25519 key>"]       # extra trusted keys while rotating
+  # mldsa65_public_keys: ["<base64 raw ML-DSA-65 key>"] # mldsa65_public_key_b64
+  # mldsa65_public_key_files: ["/etc/exitward/policy-mldsa65.pem"]
+  # signature_mode: ed25519                           # or ed25519+mldsa65 (both required)
   cache_path: "/var/lib/exitward-agent/spool/policy-cache.json"
   sync_interval_sec: 30
   max_clock_skew_sec: 300

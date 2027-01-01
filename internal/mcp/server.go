@@ -252,7 +252,7 @@ func (s *Server) visibleTools(p *authz.Principal) []map[string]any {
 			"limit": map[string]any{"type": "integer", "maximum": 200},
 		}, nil),
 		toolDef("get_gateway_health", "Inspect connected gateway agents, revision convergence, and drop/spool counters. Each agent carries health_summary: overall status, reasons (adapter silence, recent capture drop rate, stale heartbeat, gateway lost), per-adapter reason/last_event_at (status unknown with reported_status when the agent stopped reporting), last_seen_at (server receive time), lost/lost_since/lost_declared_at and the windowed capture drop rate.", map[string]any{}, nil),
-		toolDef("get_latest_revision", "Get the latest signed policy revision and its Ed25519 public key.", map[string]any{"network_id": map[string]any{"type": "string"}}, []string{"network_id"}),
+		toolDef("get_latest_revision", "Get the latest signed policy revision and its signing public keys (Ed25519 and ML-DSA-65, with key ids and algorithms).", map[string]any{"network_id": map[string]any{"type": "string"}}, []string{"network_id"}),
 		toolDef("draft_host_whitelist", "Generate a read-only proposed allowlist draft from a host's observed domain baseline.", map[string]any{
 			"network_id": map[string]any{"type": "string"},
 			"host_id":    map[string]any{"type": "string"},
@@ -348,7 +348,10 @@ func (s *Server) executeTool(ctx context.Context, p *authz.Principal, name strin
 			return nil, errors.New("policy service unavailable")
 		}
 		rev, err := s.policy.LatestRevision(ctx, a.NetworkID)
-		out := map[string]any{"network_id": a.NetworkID, "key_id": s.policy.Signer().KeyID(), "public_key_b64": s.policy.Signer().PublicKeyBase64(), "revision": int64(0)}
+		sg := s.policy.Signer()
+		out := map[string]any{"network_id": a.NetworkID, "key_id": sg.KeyID(), "public_key_b64": sg.PublicKeyBase64(), "revision": int64(0),
+			"algorithms": []string{policy.AlgorithmEd25519, policy.AlgorithmMLDSA65}, "mldsa65_key_id": sg.MLDSA65KeyID(),
+			"mldsa65_public_key_b64": sg.MLDSA65PublicKeyBase64(), "signing_keys": sg.PublicKeys()}
 		if err == nil {
 			out["revision"] = rev.Revision
 			out["latest"] = rev

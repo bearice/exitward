@@ -40,7 +40,7 @@ func TestPhase4HostL7InspectGate(t *testing.T) {
 				if err := json.Unmarshal(raw, &env); err != nil {
 					t.Fatal(err)
 				}
-				b, err := protocol.VerifyAgentPolicyEnvelope(e.svc.Signer().PublicKey(), env, time.Now().UTC(), 5*time.Second)
+				b, err := e.svc.Signer().Trust().VerifyAgentPolicyEnvelope(env, time.Now().UTC(), 5*time.Second)
 				if err != nil {
 					t.Fatalf("agent bundle must verify: %v", err)
 				}

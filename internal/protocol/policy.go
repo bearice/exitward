@@ -1,9 +1,7 @@
 package protocol
 
 import (
-	"crypto/ed25519"
 	"crypto/sha256"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -17,7 +15,7 @@ const PolicySchemaV1 = "exitward.policy.v1"
 // only; data-plane enforcement activates in Phase 3.
 const EnforcementDesiredOnly = "desired_only"
 
-// PolicySnapshot is the canonical, Ed25519-signed desired-policy revision.
+// PolicySnapshot is the canonical, Ed25519 (+ ML-DSA-65) signed desired-policy revision.
 // Field order is fixed by the struct definition and slices are sorted by the
 // producer, so encoding/json yields a deterministic byte sequence.
 type PolicySnapshot struct {
@@ -80,27 +78,25 @@ func (c PolicyContent) ContentDigest() (string, error) {
 	return hex.EncodeToString(sum[:]), nil
 }
 
-// VerifyPolicySnapshot checks the payload digest, the Ed25519 signature over
-// the exact payload bytes, and the embedded content digest. It returns the
-// decoded snapshot only when every check passes.
-func VerifyPolicySnapshot(pub ed25519.PublicKey, payloadJSON []byte, sha256Hex, signatureB64 string) (*PolicySnapshot, error) {
-	if len(pub) != ed25519.PublicKeySize {
-		return nil, errors.New("invalid ed25519 public key size")
+// VerifyPolicySnapshot checks the payload digest, the signatures required by
+// the trust (Ed25519 selected by the payload key_id; ML-DSA-65 with context
+// MLDSA65ContextPolicyRevision, selected by mlKeyID) over the exact payload
+// bytes, and the embedded content digest. It returns the decoded snapshot only
+// when every check passes.
+func (t *PolicyTrust) VerifyPolicySnapshot(payloadJSON []byte, sha256Hex, signatureB64, mlKeyID, mlSignatureB64 string) (*PolicySnapshot, error) {
+	if t == nil {
+		return nil, errors.New("no policy trust configured")
 	}
 	sum := sha256.Sum256(payloadJSON)
 	if hex.EncodeToString(sum[:]) != sha256Hex {
 		return nil, errors.New("policy snapshot sha256 mismatch")
 	}
-	sig, err := base64.StdEncoding.DecodeString(signatureB64)
-	if err != nil {
-		return nil, fmt.Errorf("decode signature: %w", err)
-	}
-	if !ed25519.Verify(pub, payloadJSON, sig) {
-		return nil, errors.New("policy snapshot signature verification failed")
-	}
 	var snap PolicySnapshot
 	if err := json.Unmarshal(payloadJSON, &snap); err != nil {
 		return nil, fmt.Errorf("decode snapshot: %w", err)
+	}
+	if _, err := t.VerifySignatures(payloadJSON, snap.KeyID, signatureB64, mlKeyID, mlSignatureB64, MLDSA65ContextPolicyRevision); err != nil {
+		return nil, fmt.Errorf("policy snapshot signature verification failed: %w", err)
 	}
 	if snap.SchemaVersion != PolicySchemaV1 {
 		return nil, fmt.Errorf("unsupported policy schema %q", snap.SchemaVersion)

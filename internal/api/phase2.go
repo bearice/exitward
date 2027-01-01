@@ -220,6 +220,7 @@ func (s *Server) handleWhoAmI(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.policy != nil {
 		resp["policy_key_id"] = s.policy.Signer().KeyID()
+		resp["policy_mldsa65_key_id"] = s.policy.Signer().MLDSA65KeyID()
 	}
 	writeJSON(w, http.StatusOK, resp)
 }
@@ -262,6 +263,12 @@ func (s *Server) handleLatestRevision(w http.ResponseWriter, r *http.Request) {
 		"public_key_b64": signer.PublicKeyBase64(),
 		"public_key":     signer.PublicKeyBase64(),
 		"note":           policy.DesiredOnlyNote,
+		// Additive: both signing keys. Every revision and agent policy
+		// bundle carries an Ed25519 and an ML-DSA-65 signature.
+		"algorithms":             []string{policy.AlgorithmEd25519, policy.AlgorithmMLDSA65},
+		"mldsa65_key_id":         signer.MLDSA65KeyID(),
+		"mldsa65_public_key_b64": signer.MLDSA65PublicKeyBase64(),
+		"signing_keys":           signer.PublicKeys(),
 	}
 	rev, err := s.policy.LatestRevision(r.Context(), netID)
 	switch {

@@ -18,7 +18,6 @@ import (
 	"github.com/bearice/exitward/internal/correlator"
 	"github.com/bearice/exitward/internal/mcp"
 	"github.com/bearice/exitward/internal/policy"
-	"github.com/bearice/exitward/internal/protocol"
 	"github.com/bearice/exitward/internal/store"
 )
 
@@ -228,7 +227,7 @@ func runConsoleE2E(t *testing.T, st store.Store) {
 	if err := json.Unmarshal(revRaw, &rev); code != http.StatusOK || err != nil || rev.Revision == 0 || revResp["key_id"] != signer.KeyID() {
 		t.Fatalf("latest revision: %d %v", code, revResp)
 	}
-	if _, err := protocol.VerifyPolicySnapshot(signer.PublicKey(), []byte(rev.PayloadJSON), rev.SHA256, rev.SignatureEd25519); err != nil {
+	if _, err := signer.Trust().VerifyPolicySnapshot([]byte(rev.PayloadJSON), rev.SHA256, rev.SignatureEd25519, rev.MLDSA65KeyID, rev.SignatureMLDSA65); err != nil {
 		t.Fatalf("signed revision badge does not verify: %v", err)
 	}
 

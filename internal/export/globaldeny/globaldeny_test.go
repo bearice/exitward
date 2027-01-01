@@ -83,7 +83,7 @@ func TestSelectOnlyUnconditionalGlobalDenies(t *testing.T) {
 	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
 	now := time.Now().UTC().Truncate(time.Second)
 	env := signedEnv(t, priv, pub, 3, now, fixtureRules(now.Add(time.Hour).Format(time.RFC3339Nano)))
-	b, err := VerifyEnvelope(pub, env, now, time.Minute)
+	b, err := VerifyEnvelope(mustTrust(t, pub), env, now, time.Minute)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -160,4 +160,13 @@ func TestWriteFileAtomic(t *testing.T) {
 	if string(raw) != "two" || len(ents) != 1 {
 		t.Fatalf("content %q entries %d", raw, len(ents))
 	}
+}
+
+func mustTrust(t *testing.T, pub ed25519.PublicKey) *protocol.PolicyTrust {
+	t.Helper()
+	tr, err := protocol.Ed25519Trust(pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tr
 }

@@ -922,10 +922,15 @@ func (s *Service) publishIfChanged(ctx context.Context, tx store.PolicyTx, netwo
 	if err != nil {
 		return nil, err
 	}
-	sum, sig := s.signer.Sign(payload)
+	ds, err := s.signer.SignDual(payload, protocol.MLDSA65ContextPolicyRevision)
+	if err != nil {
+		return nil, err
+	}
+	sum := ds.SHA256
 	rev := store.PolicyRevisionRecord{
 		NetworkID: networkID, Revision: next, StateVersion: newSV, ContentSHA256: cd, SHA256: sum,
-		SignatureEd25519: sig, KeyID: s.signer.KeyID(), PayloadJSON: string(payload),
+		SignatureEd25519: ds.SignatureEd25519, KeyID: s.signer.KeyID(), PayloadJSON: string(payload),
+		SignatureMLDSA65: ds.SignatureMLDSA65, MLDSA65KeyID: ds.MLDSA65KeyID,
 		IssuedAt: now, ValidUntil: now.Add(time.Duration(s.cfg.RevisionValiditySec) * time.Second),
 	}
 	if err := tx.InsertRevision(ctx, rev); err != nil {
@@ -1024,7 +1029,15 @@ func (s *Service) RelayOutbox(ctx context.Context) (int, error) {
 			return n, fmt.Errorf("outbox %s digest %s does not match revision %d digest %s", o.ID, o.SHA256, o.Revision, rev.SHA256)
 		}
 		if rev.KeyID == s.signer.KeyID() {
-			if _, err := protocol.VerifyPolicySnapshot(s.signer.PublicKey(), []byte(rev.PayloadJSON), rev.SHA256, rev.SignatureEd25519); err != nil {
+			// Revisions written by this key are re-verified. Both signatures
+			// are required when the revision carries the current ML-DSA-65
+			// key id; revisions written before the upgrade (no ML-DSA-65
+			// signature) or under a rotated ML-DSA-65 key need Ed25519 only.
+			trust := s.signer.Trust()
+			if rev.SignatureMLDSA65 == "" || rev.MLDSA65KeyID != s.signer.MLDSA65KeyID() {
+				trust = trust.FloorOnly()
+			}
+			if _, err := trust.VerifyPolicySnapshot([]byte(rev.PayloadJSON), rev.SHA256, rev.SignatureEd25519, rev.MLDSA65KeyID, rev.SignatureMLDSA65); err != nil {
 				return n, fmt.Errorf("outbox %s revision %d failed verification: %w", o.ID, o.Revision, err)
 			}
 		} else if store.SHA256Hex([]byte(rev.PayloadJSON)) != rev.SHA256 {

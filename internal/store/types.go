@@ -417,7 +417,9 @@ type IdempotencyRecord struct {
 	CreatedAt      time.Time `json:"created_at"`
 }
 
-// PolicyRevisionRecord is an immutable Ed25519-signed desired-policy snapshot.
+// PolicyRevisionRecord is an immutable desired-policy snapshot signed with
+// Ed25519 and (since migration 0016) ML-DSA-65 over the same payload bytes.
+// Rows written before 0016 have empty ML-DSA-65 fields.
 type PolicyRevisionRecord struct {
 	NetworkID        string    `json:"network_id"`
 	Revision         int64     `json:"revision"`
@@ -426,9 +428,20 @@ type PolicyRevisionRecord struct {
 	SHA256           string    `json:"sha256"`
 	SignatureEd25519 string    `json:"signature_ed25519"`
 	KeyID            string    `json:"key_id"`
+	SignatureMLDSA65 string    `json:"signature_mldsa65,omitempty"`
+	MLDSA65KeyID     string    `json:"mldsa65_key_id,omitempty"`
 	PayloadJSON      string    `json:"payload_json"`
 	IssuedAt         time.Time `json:"issued_at"`
 	ValidUntil       time.Time `json:"valid_until"`
+}
+
+// SigningKeyRecord is one policy signing key the server has used.
+type SigningKeyRecord struct {
+	Algorithm    string     `json:"algorithm"`
+	KeyID        string     `json:"key_id"`
+	PublicKeyB64 string     `json:"public_key_b64"`
+	FirstUsedAt  time.Time  `json:"first_used_at"`
+	RetiredAt    *time.Time `json:"retired_at,omitempty"`
 }
 
 type PolicyOutboxRecord struct {
