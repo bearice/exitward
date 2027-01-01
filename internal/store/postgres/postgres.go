@@ -1708,6 +1708,30 @@ func (s *Store) MarkAlertResult(ctx context.Context, id string, sent bool, errMs
 	return err
 }
 
+func (s *Store) OlderPendingAlert(ctx context.Context, prefixes []string, a store.AlertOutboxRecord) (bool, time.Time, error) {
+	if len(prefixes) == 0 {
+		return false, time.Time{}, nil
+	}
+	var next *time.Time
+	err := s.db(ctx).QueryRow(ctx, `
+		SELECT MIN(next_attempt) FROM alert_outbox
+		WHERE status = 'pending' AND (created_at, id) < ($1, $2)
+		AND EXISTS (SELECT 1 FROM unnest($3::text[]) p WHERE starts_with(dedup_key, p))`,
+		a.CreatedAt.UTC(), a.ID, prefixes).Scan(&next)
+	if err != nil {
+		return false, time.Time{}, err
+	}
+	if next == nil {
+		return false, time.Time{}, nil
+	}
+	return true, next.UTC(), nil
+}
+
+func (s *Store) DeferAlert(ctx context.Context, id string, next time.Time) error {
+	_, err := s.db(ctx).Exec(ctx, `UPDATE alert_outbox SET next_attempt = $1 WHERE id = $2 AND status = 'pending'`, next.UTC(), id)
+	return err
+}
+
 func (s *Store) PruneRetention(ctx context.Context, cfg config.RetentionConfig, alertDedupWindow time.Duration, now time.Time) (store.RetentionStats, error) {
 	var stats store.RetentionStats
 	nowUTC := now.UTC()

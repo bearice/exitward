@@ -2028,6 +2028,38 @@ func (s *Store) SupersedeAlert(ctx context.Context, dedupKey, reason string) (bo
 	return found, next, err
 }
 
+func (s *Store) OlderPendingAlert(ctx context.Context, prefixes []string, a store.AlertOutboxRecord) (bool, time.Time, error) {
+	if len(prefixes) == 0 {
+		return false, time.Time{}, nil
+	}
+	conds := make([]string, 0, len(prefixes))
+	args := []any{store.FormatTime(a.CreatedAt.UTC()), store.FormatTime(a.CreatedAt.UTC()), a.ID, a.ID}
+	for _, p := range prefixes {
+		conds = append(conds, "substr(dedup_key, 1, ?) = ?")
+		args = append(args, len(p), p)
+	}
+	var nAt sql.NullString
+	err := s.reader.QueryRowContext(ctx, `
+		SELECT MIN(next_attempt) FROM alert_outbox
+		WHERE status = 'pending' AND (created_at < ? OR (created_at = ? AND id < ?)) AND id <> ?
+		AND (`+strings.Join(conds, " OR ")+`)`, args...).Scan(&nAt)
+	if err != nil {
+		return false, time.Time{}, err
+	}
+	if !nAt.Valid {
+		return false, time.Time{}, nil
+	}
+	return true, store.ParseTime(nAt.String), nil
+}
+
+func (s *Store) DeferAlert(ctx context.Context, id string, next time.Time) error {
+	return s.withWriteTx(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `UPDATE alert_outbox SET next_attempt = ? WHERE id = ? AND status = 'pending'`,
+			store.FormatTime(next.UTC()), id)
+		return err
+	})
+}
+
 func (s *Store) PruneRetention(ctx context.Context, cfg config.RetentionConfig, alertDedupWindow time.Duration, now time.Time) (store.RetentionStats, error) {
 	var stats store.RetentionStats
 	nowUTC := now.UTC()
