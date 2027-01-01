@@ -342,16 +342,16 @@ type APITokenConfig struct {
 }
 
 type NotificationsConfig struct {
-	DedupWindowSec int             `yaml:"dedup_window_sec"`
-	MinSeverity    string          `yaml:"min_severity"`
+	DedupWindowSec int    `yaml:"dedup_window_sec"`
+	MinSeverity    string `yaml:"min_severity"`
 	// Categories limits which kinds of alert are delivered, on every
 	// channel: AlertCategoryGatewayHealth (gateway lost / recovered and
 	// adapter health) and AlertCategoryReview (review alerts). Empty means
 	// every category. min_severity still applies. An excluded alert is
 	// recorded as undelivered and never sent later.
 	Categories []string        `yaml:"categories"`
-	SMTP           SMTPConfig      `yaml:"smtp"`
-	Webhooks       []WebhookConfig `yaml:"webhooks"`
+	SMTP       SMTPConfig      `yaml:"smtp"`
+	Webhooks   []WebhookConfig `yaml:"webhooks"`
 }
 
 // Alert categories for notifications.categories.
