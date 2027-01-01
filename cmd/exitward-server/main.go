@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"log"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -28,6 +30,7 @@ import (
 	"github.com/bearice/exitward/internal/policy"
 	"github.com/bearice/exitward/internal/store"
 	"github.com/bearice/exitward/internal/store/factory"
+	"github.com/bearice/exitward/internal/tlsutil"
 	"github.com/bearice/exitward/internal/triage"
 )
 
@@ -328,25 +331,89 @@ func main() {
 		logger.Info("llm triage worker enabled", "model", cfg.LLM.Model, "daily_budget", cfg.LLM.DailyBudgetRequests)
 	}
 
+	// Optional native HTTPS listener next to the plain one (same handler).
+	// A bad configured certificate/key is fatal here, never a silent
+	// fallback to plain HTTP; later renewals are picked up without restart.
+	var httpsSrv *http.Server
+	var httpsLn net.Listener
+	if cfg.TLS.Enabled() {
+		reloader, err := tlsutil.NewCertReloader(cfg.TLS.CertFile, cfg.TLS.KeyFile,
+			time.Duration(cfg.TLS.ReloadCheckSec)*time.Second, logger)
+		if err != nil {
+			logger.Error("load tls certificate failed", "err", err)
+			os.Exit(1)
+		}
+		httpsLn, err = net.Listen("tcp", cfg.TLS.ListenAddr)
+		if err != nil {
+			logger.Error("tls listen failed", "addr", cfg.TLS.ListenAddr, "err", err)
+			os.Exit(1)
+		}
+		httpsSrv = &http.Server{
+			Handler:           httpSrv.Handler,
+			ReadHeaderTimeout: httpSrv.ReadHeaderTimeout,
+			TLSConfig:         reloader.TLSConfig(),
+			// Handshake failures from scanners and probes are routine on a
+			// TLS port: keep them at debug level instead of Go's default
+			// logger; other server errors stay warnings.
+			ErrorLog: log.New(tlsErrorLogWriter{logger: logger}, "", 0),
+		}
+		wg.Add(1)
+		go func() { defer wg.Done(); reloader.Run(ctx) }()
+	}
+
 	shutdownDone := make(chan struct{})
 	go func() {
 		<-ctx.Done()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
+		// Drain both listeners in parallel so one slow side does not use up
+		// the other's shutdown budget.
+		var sd sync.WaitGroup
+		if httpsSrv != nil {
+			sd.Add(1)
+			go func() { defer sd.Done(); _ = httpsSrv.Shutdown(shutdownCtx) }()
+		}
 		_ = httpSrv.Shutdown(shutdownCtx)
+		sd.Wait()
 		close(shutdownDone)
 	}()
 
+	serveErr := make(chan error, 2)
+	if httpsSrv != nil {
+		logger.Info("exitward-server https listener starting", "addr", cfg.TLS.ListenAddr)
+		go func() { serveErr <- httpsSrv.ServeTLS(httpsLn, "", "") }()
+	}
 	logger.Info("exitward-server starting", "addr", cfg.ListenAddr, "db_driver", st.Driver())
-	if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-		logger.Error("http server failed", "err", err)
-		stop()
-		wg.Wait()
-		os.Exit(1)
+	go func() { serveErr <- httpSrv.ListenAndServe() }()
+	listeners := 1
+	if httpsSrv != nil {
+		listeners = 2
+	}
+	for i := 0; i < listeners; i++ {
+		if err := <-serveErr; err != nil && err != http.ErrServerClosed {
+			logger.Error("http server failed", "err", err)
+			stop()
+			wg.Wait()
+			os.Exit(1)
+		}
 	}
 	<-shutdownDone
 	wg.Wait()
 	logger.Info("exitward-server stopped")
+}
+
+// tlsErrorLogWriter routes the HTTPS listener's http.Server error log to
+// slog: TLS handshake errors at debug, anything else as a warning.
+type tlsErrorLogWriter struct{ logger *slog.Logger }
+
+func (w tlsErrorLogWriter) Write(p []byte) (int, error) {
+	msg := strings.TrimSpace(string(p))
+	if strings.Contains(msg, "TLS handshake error") {
+		w.logger.Debug("https listener", "err", msg)
+	} else {
+		w.logger.Warn("https listener", "err", msg)
+	}
+	return len(p), nil
 }
 
 // defaultDataDir places an auto-generated signing key next to the SQLite DB,

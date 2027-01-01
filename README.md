@@ -37,7 +37,7 @@ CGO_ENABLED=0 GOOS=linux go build ./cmd/exitward-nft-helper  # Linux-only privil
 ./exitward-agent -config configs/agent.example.yaml
 ```
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the complete architecture specification, security boundaries, and release gates.
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the complete architecture specification, security boundaries, and release gates, and [docs/TLS.md](docs/TLS.md) for optional native TLS between agent and server (with ACME certificate rotation).
 
 ## License
 
