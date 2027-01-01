@@ -208,11 +208,28 @@ curl -s --unix-socket /run/exitward-nft-helper/nft-helper.sock http://helper/v1/
 
 The helper status has `signature_mode`, `mldsa65_verified`,
 `mldsa65_key_id`, `mldsa65_error` (why it did not verify, for example
-`ml-dsa-65 key_id "…" is not pinned`), `trusted_mldsa65_key_ids`, and
-`last_rejection` (the latest refused stage or commit with its reason and time;
-it stays set after later successes), and `mldsa65_floor_revision` (the
-revision of its dual-signed rollback floor, see below). `mldsa65_verified` is
-absent while the helper runs its bootstrap ruleset.
+`ml-dsa-65 key_id "…" is not pinned`), `trusted_mldsa65_key_ids`,
+`last_rejection`, `mldsa65_floor_revision` (the revision of its dual-signed
+rollback floor, see below), `mldsa65_floor_ignored` (informational, see
+below), and `blocked` / `blocked_reason`.
+`mldsa65_verified` is absent while the helper runs its bootstrap ruleset.
+
+- `blocked: true` means the helper refuses **every** stage and commit because
+  one of its own stored marks (`hwm_path` or `hwm_path.mldsa65`) could not be
+  loaded. `blocked_reason` names the file, the problem and how to recover
+  (see "Recovering from a blocked high-water mark" below). The helper sets it
+  at start from its own files; nothing on the socket can change or clear it.
+  The reason is also copied into `last_error`, so agents older than this
+  field still report `nft_helper` as degraded. The policy the helper already
+  applied stays enforced.
+- `last_rejection` is **informational only**: the latest refused stage or
+  commit, with its reason and time. It stays set after later successes, but
+  the agent can overwrite it with any request the helper refuses (for example
+  a commit with an unknown `stage_id`), so a compromised agent can hide an
+  earlier signature or rollback rejection there. Do not rely on it for
+  security decisions; use `blocked` / `blocked_reason` and the helper journal
+  (every rejection is logged as `policy stage rejected` or `policy commit
+  rejected`).
 
 ## Rollback protection across changes
 
@@ -239,10 +256,18 @@ is pinned, in either mode).
   is used instead (if there is none, there is no floor). No manual reset is
   needed: the agent fetches a fresh bundle and the helper loads its strict
   bootstrap ruleset until the agent stages one.
-- A stored envelope (either file) that fails Ed25519 too is corrupt or
-  foreign: the agent and helper fail closed with "manual reset required", as
-  before. A dual-signed floor whose ML-DSA-65 key is no longer pinned is
-  ignored with a warning.
+- A stored envelope (either file) that cannot be read or fails Ed25519 too
+  (corrupt, foreign, or signed by an Ed25519 key that is no longer pinned)
+  fails closed: every update is refused ("manual reset required") until the
+  operator fixes it, and the file is never overwritten. The helper status
+  shows `blocked: true` and `blocked_reason`; the agent's `policy_sync` or
+  `nft_helper` adapter is `error` with the same reason, and so is the
+  gateway `health_summary`. See "Recovering from a blocked high-water mark".
+  A dual-signed floor whose ML-DSA-65 key is no longer pinned is ignored
+  with a warning (every bundle signed with the new key is newer than it);
+  the helper status shows this as information in `mldsa65_floor_ignored`
+  (not `blocked`) until the next bundle with a valid ML-DSA-65 signature
+  re-seeds the floor.
 
 Why Ed25519-only marks are ignored in dual mode: if the Ed25519 key was ever
 compromised, an attacker could have written a mark with a huge revision
@@ -267,11 +292,51 @@ Other notes:
   SHA-256, so it passes the HWM check. A newer bundle passes as well. An older
   one is refused as a rollback.
 - Key rotation does not affect the HWM. It does not depend on the key. One
-  limit: the signed sidecar must still verify under pinned keys. **Remove an
-  old key only after both sidecars hold a bundle signed by the new key** (see
-  the check in the rotation steps). If you remove an old Ed25519 key too
-  early, the agent and helper fail closed with "manual reset required"; if you
-  remove an old ML-DSA-65 key too early, the stored mark is ignored as above.
+  limit: every stored mark, including the dual-signed floors, must still
+  verify under pinned keys. **Remove an old key only after all four files
+  (`<cache_path>.hwm`, `<cache_path>.hwm.mldsa65`, `hwm_path`,
+  `hwm_path.mldsa65`) hold a bundle signed by the new key** (see the check in
+  the rotation steps). If you remove an old Ed25519 key too early, the agent
+  and helper fail closed and report `blocked` as above; if you remove an old
+  ML-DSA-65 key too early, the stored mark is ignored as above.
+
+### Recovering from a blocked high-water mark
+
+What the operator sees:
+
+- Helper socket status: `blocked: true`; `blocked_reason` like `helper
+  dual-signed high-water mark /var/lib/exitward-nft-helper/policy.hwm.mldsa65
+  cannot be loaded (…); every policy update is refused until it is fixed
+  (manual reset required). To recover, …`; the same text at the start of
+  `last_error`. `mode` stays `active` if the normal mark was restored (that
+  policy is still enforced) or `bootstrap` if the normal mark itself is bad.
+- Agent health: `nft_helper` is `error` with `nft helper refuses policy
+  updates: <blocked_reason>`; for the agent's own files, `policy_sync` is
+  `error` with the reason in `reason`. The gateway `health_summary` (REST
+  `GET /api/v1/gateways`, MCP `get_gateway_health`) lists the same text under
+  `reasons`.
+- Helper journal: `helper high-water mark unusable; refusing policy updates`
+  with the path.
+
+How to recover depends on the problem in the reason:
+
+1. **`ed25519 key_id "…" is not pinned`**: the file was signed by a key you
+   removed too early. Pin that key again as an additional key (next to the
+   current one) in the helper and/or agent config and deploy. Both start
+   unblocked. Wait until a bundle signed with the current key has been
+   applied and, for the floor, one carrying a valid ML-DSA-65 signature
+   (`mldsa65_floor_revision == applied_revision` in the helper status), then
+   remove the old key again. If the server cannot sign with ML-DSA-65 right
+   now (rolled back), keep the old key pinned until it can.
+2. **Anything else** (corrupt JSON, unreadable, foreign signature), or if you
+   cannot re-pin the key: stop the service, move the named file aside (keep
+   it for inspection) and start it again. For a `.mldsa65` floor file the
+   helper re-seeds it from `hwm_path` if that is dual-signed, otherwise from
+   the next dual-signed bundle; for `hwm_path` the helper starts like a fresh
+   install (bootstrap until the agent stages a bundle). Moving a floor file
+   aside gives up the ratchet it held (see "Remaining window" above): do it
+   only in `ed25519` mode, or make sure the agent then relays the current
+   server revision.
 
 **If you suspect the Ed25519 key was compromised before the switch** (in
 `ed25519` mode a forged mark can block real policy with "rollback rejected"):
@@ -358,11 +423,11 @@ another machine over the LAN, and cross-check the key id.
 
      ```sh
      curl -s --unix-socket /run/exitward-nft-helper/nft-helper.sock http://helper/v1/status \
-       | jq '{mode, signature_mode, mldsa65_verified, mldsa65_key_id, mldsa65_error, trusted_mldsa65_key_ids, applied_revision, mldsa65_floor_revision}'
+       | jq '{mode, signature_mode, mldsa65_verified, mldsa65_key_id, mldsa65_error, trusted_mldsa65_key_ids, applied_revision, mldsa65_floor_revision, blocked, blocked_reason}'
      ```
 
-     expect `mode=active`, `signature_mode=ed25519`, `mldsa65_verified=true`
-     and `mldsa65_key_id` equal to the server's key id. If it is false,
+     expect `mode=active`, `signature_mode=ed25519`, `mldsa65_verified=true`,
+     `blocked` null, and `mldsa65_key_id` equal to the server's key id. If it is false,
      `mldsa65_error` says why; fix the pin before continuing.
    - The **helper's own** floor is current: in the same status,
      `mldsa65_floor_revision` equals `applied_revision`, or on the gateway
@@ -375,8 +440,8 @@ another machine over the LAN, and cross-check the key id.
    agent with its new config.
 5. Check:
    - Helper socket status: `mode=active`, `signature_mode=ed25519+mldsa65`,
-     `mldsa65_verified=true`, empty `last_error`, and no new
-     `last_rejection`.
+     `mldsa65_verified=true`, no `blocked`, empty `last_error`, and no new
+     `last_rejection` (informational; see above).
    - `signature_requires_mldsa65=1` on both the `policy_sync` and
      `nft_helper` adapters.
    - Policy changes still reach the gateway.
@@ -418,10 +483,30 @@ another machine over the LAN, and cross-check the key id.
    new key is active it allows nothing further. Right after the restart,
    compare the key id in the server log (`signer ready`) with the
    `policy-keygen` output.
-4. Check that `jq -r '.payload_json.key_id' <cache_path>.hwm` and
-   `jq -r '.payload_json.key_id' <hwm_path>` show the new Ed25519 key id. For
-   ML-DSA, use `jq -r .mldsa65_key_id`, or `mldsa65_key_id` in the helper
-   socket status.
+4. Before removing the old key, check **all four** stored marks, not only
+   the `.hwm` files:
+   - `jq -r '.payload_json.key_id'` on `<cache_path>.hwm`,
+     `<cache_path>.hwm.mldsa65`, `<hwm_path>` and `<hwm_path>.mldsa65` shows
+     the new Ed25519 key id (for ML-DSA, `jq -r .mldsa65_key_id` on the same
+     files). A `.mldsa65` file that does not exist yet (no ML-DSA key pinned)
+     is fine.
+   - In the helper socket status, `mldsa65_floor_revision` equals
+     `applied_revision` (once an ML-DSA-65 key is pinned), `blocked` is
+     absent, and `mldsa65_key_id` shows the new key for an ML-DSA rotation.
+
+   The floor files only move forward on a bundle whose ML-DSA-65 signature
+   verified. If the server ran an old binary for a while (it signs with
+   Ed25519 only), the `.hwm` files can show the new Ed25519 key while the
+   floors still hold an older bundle signed by the old one. **Example:** the
+   ML-DSA key is pinned and the floor is at revision 15; the server is rolled
+   back to an older version; the Ed25519 key is rotated under it, so
+   revisions 16 and 17 arrive Ed25519-only from the new key and `.hwm` shows
+   the new key id; the floor stays at 15 under the old key. Removing the old
+   key now blocks the agent and the helper (`blocked_reason` says `ed25519
+   key_id "<old id>" is not pinned`). Instead, roll the server forward first,
+   wait until the floor check above passes (a dual-signed bundle from the new
+   key has been applied), and only then remove the old key. If it already
+   happened, follow "Recovering from a blocked high-water mark" step 1.
 5. Remove the old public key from the gateway configs and deploy.
 6. Rotating the Ed25519 key invalidates protected-host confirmation tokens
    that are still outstanding (TTL 300 s by default), because their key is

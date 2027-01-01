@@ -672,9 +672,12 @@ bootstrap guard: sources in `strict_bootstrap_cidrs` may reach only
 `local_cidrs` and gateway DNS, and everything else is dropped. If strict CIDRs
 are configured and this load fails, the process exits non-zero. A ticker
 reverts to the bootstrap guard once the applied bundle's `valid_until`
-passes. A corrupt or unverifiable `hwm_path` keeps the bootstrap guard and
-refuses all stages until manual reset (stop the helper, delete `hwm_path`,
-restart). `dry_run` renders, verifies and records digests and the high-water
+passes. A corrupt or unverifiable `hwm_path` (or dual-signed floor
+`hwm_path.mldsa65`) refuses all stages until manual reset, and the helper
+status reports `blocked: true` with `blocked_reason` naming the file and the
+recovery (see `docs/POLICY_SIGNING.md`, "Recovering from a blocked high-water
+mark"). A bad `hwm_path` keeps the bootstrap guard; a bad floor file keeps the
+policy restored from `hwm_path` enforced. `dry_run` renders, verifies and records digests and the high-water
 mark without invoking `nft`.
 
 **Agent side.** The optional `enforcement` block (`enabled: false`,

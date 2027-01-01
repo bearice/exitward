@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -59,9 +60,18 @@ type Server struct {
 	// only if strictly newer, so an agent cannot strip the signature from
 	// the current bundle to turn the mark Ed25519-only before the switch.
 	dualFloor *highWater
-	blocked   bool
-	applied   applied
-	lastError string
+	// blocked refuses every stage and commit until an operator fixes the
+	// stored marks and restarts the helper. blockedReason says why and how to
+	// recover. It is set only at start from the helper's own files; nothing
+	// on the socket can change or clear it (unlike lastRejection, which the
+	// agent can overwrite with any request the helper refuses).
+	blocked       bool
+	blockedReason string
+	// floorIgnored says why a dual-signed floor file was ignored at start
+	// (its ML-DSA-65 key is no longer pinned). Informational, not blocking.
+	floorIgnored string
+	applied      applied
+	lastError    string
 	// check is the signature check of the applied signed bundle (nil in
 	// bootstrap); lastRejection is the latest stage/commit rejection.
 	check         *protocol.SignatureCheck
@@ -106,8 +116,21 @@ func (s *Server) statusLocked() protocol.NFTHelperStatus {
 		RulesetSHA256: s.applied.rulesetSHA, BundleSHA256: s.applied.bundleSHA, Mode: mode, LastError: s.lastError,
 		DNSAllowActive: len(s.dns.live), SignatureMode: string(s.trust.Mode()),
 		TrustedMLDSA65KeyIDs: s.trust.MLDSA65KeyIDs(), LastRejection: s.lastRejection}
+	if s.blocked {
+		// last_error carries the reason too, so agents that predate
+		// blocked/blocked_reason still report the helper as degraded.
+		st.Blocked = true
+		st.BlockedReason = s.blockedReason
+		if s.lastError == "" || s.lastError == s.blockedReason {
+			st.LastError = s.blockedReason
+		} else {
+			st.LastError = s.blockedReason + "; " + s.lastError
+		}
+	}
 	if s.dualFloor != nil {
 		st.MLDSA65FloorRevision = s.dualFloor.PolicyRevision
+	} else {
+		st.MLDSA65FloorIgnored = s.floorIgnored
 	}
 	if s.check != nil {
 		ok := s.check.MLDSA65Verified()
@@ -161,23 +184,22 @@ func (s *Server) Start(ctx context.Context) error {
 	switch {
 	case errors.Is(err, os.ErrNotExist):
 	case err != nil:
-		s.blocked = true
-		s.lastError = "read high-water mark: " + err.Error()
+		s.blockLocked(s.cfg.HWMPath, "high-water mark", "cannot be read ("+err.Error()+")")
 	default:
 		if jerr := json.Unmarshal(raw, &cachedEnv); jerr != nil {
-			s.blocked = true
-			s.lastError = "helper high-water mark corrupt; manual reset required"
+			s.blockLocked(s.cfg.HWMPath, "high-water mark", "is corrupt ("+jerr.Error()+")")
 			break
 		}
 		b, chk, enforceable, verr := s.verifyStored(cachedEnv)
 		if verr != nil {
-			s.blocked = true
-			s.lastError = "helper high-water mark invalid (" + verr.Error() + "); manual reset required"
+			s.blockLocked(s.cfg.HWMPath, "high-water mark", "does not verify ("+verr.Error()+")")
 			break
 		}
 		h := highWaterOf(b, cachedEnv.SHA256)
-		if chk.MLDSA65Verified() && (s.dualFloor == nil || checkHighWater(s.dualFloor, h) == nil) {
+		if !s.blocked && chk.MLDSA65Verified() && (s.dualFloor == nil || checkHighWater(s.dualFloor, h) == nil) {
 			// Seeds the ratchet on upgrade and repairs a lost floor file.
+			// Never over a floor file that failed to load: that would
+			// silently drop the floor the operator has to look at.
 			s.saveDualFloorLocked(cachedEnv, h)
 		}
 		if !enforceable {
@@ -192,7 +214,7 @@ func (s *Server) Start(ctx context.Context) error {
 				floor = "revision " + fmt.Sprint(s.dualFloor.PolicyRevision)
 			}
 			s.logger.Warn("ignoring Ed25519-only helper high-water mark under dual signature mode", "revision", b.PolicyRevision, "mldsa65_error", chk.MLDSA65Error, "dual_signed_floor", floor)
-			s.lastError = "helper high-water mark (revision " + fmt.Sprint(b.PolicyRevision) + ") is not signed with ML-DSA-65 and signature_mode is " + string(s.trust.Mode()) + "; ignored it (dual-signed rollback floor: " + floor + "), strict bootstrap loaded until the agent stages a dual-signed bundle"
+			s.lastError = "helper high-water mark (revision " + fmt.Sprint(b.PolicyRevision) + ") is not signed with ML-DSA-65 by a pinned key (" + chk.MLDSA65Error + ") and signature_mode is " + string(s.trust.Mode()) + "; ignored it (dual-signed rollback floor: " + floor + "), strict bootstrap loaded until the agent stages a dual-signed bundle"
 			break
 		}
 		s.hwm = &h
@@ -279,7 +301,7 @@ func (s *Server) Stage(ctx context.Context, env protocol.AgentPolicyEnvelope) (_
 	defer func() { s.noteRejection("stage", err) }()
 	now := s.now()
 	if s.blocked {
-		return nil, reject(http.StatusConflict, errors.New("helper high-water mark unavailable; manual reset required"))
+		return nil, reject(http.StatusConflict, s.blockedErrLocked())
 	}
 	b, chk, err := s.trust.VerifyAgentPolicyEnvelopeDetail(env, now, s.skew)
 	if err != nil {
@@ -329,7 +351,7 @@ func (s *Server) Commit(ctx context.Context, req protocol.NFTHelperCommitRequest
 		return nil, reject(http.StatusConflict, errors.New("stage expired"))
 	}
 	if s.blocked {
-		return nil, reject(http.StatusConflict, errors.New("helper high-water mark unavailable; manual reset required"))
+		return nil, reject(http.StatusConflict, s.blockedErrLocked())
 	}
 	// Re-verify: the bundle may have expired between stage and commit.
 	if _, err := s.trust.VerifyAgentPolicyEnvelope(st.env, now, s.skew); err != nil {
@@ -403,9 +425,10 @@ func (s *Server) checkFloorsLocked(next highWater, chk protocol.SignatureCheck) 
 
 func (s *Server) dualFloorPath() string { return s.cfg.HWMPath + ".mldsa65" }
 
-// loadDualFloorLocked restores the dual-signed floor. A file that fails even
-// the Ed25519 check is corrupt or foreign and blocks, like the normal mark.
-// One whose ML-DSA-65 signature no longer verifies (its key was unpinned) is
+// loadDualFloorLocked restores the dual-signed floor. A file that cannot be
+// read or fails even the Ed25519 check (corrupt, foreign, or signed by an
+// Ed25519 key that is no longer pinned) blocks, like the normal mark. One
+// whose ML-DSA-65 signature no longer verifies (its key was unpinned) is
 // ignored with a warning.
 func (s *Server) loadDualFloorLocked() {
 	raw, err := os.ReadFile(s.dualFloorPath())
@@ -422,17 +445,54 @@ func (s *Server) loadDualFloorLocked() {
 		b, chk, _, err = s.verifyStored(env)
 	}
 	if err != nil {
-		s.blocked = true
-		s.lastError = "helper dual-signed high-water mark invalid (" + err.Error() + "); manual reset required"
+		s.blockLocked(s.dualFloorPath(), "dual-signed high-water mark", "cannot be loaded ("+err.Error()+")")
 		return
 	}
 	if !chk.MLDSA65Verified() {
 		s.logger.Warn("ignoring dual-signed high-water mark whose ML-DSA-65 signature no longer verifies", "revision", b.PolicyRevision, "mldsa65_error", chk.MLDSA65Error)
+		s.floorIgnored = "dual-signed floor " + s.dualFloorPath() + " (revision " + fmt.Sprint(b.PolicyRevision) + ") ignored: " +
+			chk.MLDSA65Error + "; the next bundle with a valid ML-DSA-65 signature re-seeds it"
 		return
 	}
 	h := highWaterOf(b, env.SHA256)
 	s.dualFloor = &h
 }
+
+// errBlockedPrefix starts every refusal while the helper is blocked.
+const errBlockedPrefix = "helper refuses policy updates: "
+
+// blockLocked marks the helper blocked because the stored mark at path
+// failed to load. The file is left untouched for the operator.
+func (s *Server) blockLocked(path, what, problem string) {
+	reason := "helper " + what + " " + path + " " + problem + "; every policy update is refused until it is fixed (manual reset required). " +
+		recoveryHint(problem) + " (docs/POLICY_SIGNING.md, \"Recovering from a blocked high-water mark\")"
+	s.logger.Error("helper high-water mark unusable; refusing policy updates", "path", path, "problem", problem)
+	if s.blockedReason != "" {
+		reason = s.blockedReason + " | " + reason
+	}
+	s.blocked = true
+	s.blockedReason = reason
+}
+
+// recoveryHint tells the operator how to unblock. A mark signed by a key that
+// is no longer pinned is best fixed by pinning that key again until a bundle
+// signed with the current key is committed; anything else needs the file
+// moved aside, which gives up the rollback floor it held.
+func recoveryHint(problem string) string {
+	if strings.Contains(problem, "is not pinned") {
+		return "To recover, pin the key named above again (as an additional key, next to the current one) and restart the helper. " +
+			"Remove the old key only once this helper's status shows mldsa65_floor_revision == applied_revision " +
+			"(a bundle signed with the current key and carrying a valid ML-DSA-65 signature was applied); a newer Ed25519-only bundle " +
+			"does not move the floor, so if the server cannot sign with ML-DSA-65 yet, keep the old key pinned until it can. " +
+			"Alternatively stop the helper and move the file aside, which gives up the rollback floor it held."
+	}
+	return "To recover, stop the helper, move the file aside (keep it for inspection) and start the helper again. " +
+		"For hwm_path.mldsa65 the helper re-seeds the floor from hwm_path if that is dual-signed, otherwise from the next bundle " +
+		"with a valid ML-DSA-65 signature; until then the rollback floor it held is given up (do this in ed25519 mode, or make sure " +
+		"the agent relays the current server revision). For hwm_path the helper starts in strict bootstrap until the agent stages a bundle."
+}
+
+func (s *Server) blockedErrLocked() error { return errors.New(errBlockedPrefix + s.blockedReason) }
 
 func (s *Server) saveDualFloorLocked(env protocol.AgentPolicyEnvelope, h highWater) {
 	if s.dualFloor != nil && *s.dualFloor == h {
