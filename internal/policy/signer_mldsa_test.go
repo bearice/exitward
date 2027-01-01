@@ -143,9 +143,15 @@ func TestGenerateKeyFileForRotation(t *testing.T) {
 				t.Fatal("keygen key id differs from server key id")
 			}
 		} else {
-			ps.MLDSA65PublicKeyFiles = []string{pubFile}
+			// Both public forms name the same key; pinning both at once is a
+			// duplicate (config error), so check each form on its own.
 			ps.MLDSA65PublicKeys = []string{k.PublicKeyB64}
 			ps.SignatureMode = "ed25519+mldsa65"
+			if tr, err := ps.ParseTrust(); err != nil || tr.MLDSA65KeyIDs()[0] != k.KeyID {
+				t.Fatalf("base64 public form: %v", err)
+			}
+			ps.MLDSA65PublicKeys = nil
+			ps.MLDSA65PublicKeyFiles = []string{pubFile}
 			if k.KeyID != s.MLDSA65KeyID() {
 				t.Fatal("keygen key id differs from server key id")
 			}

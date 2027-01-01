@@ -85,12 +85,18 @@ type PolicyConfig struct {
 	// <data_dir>/policy_signing_mldsa65.pem generated (0600) if missing.
 	MLDSA65SigningKeyPath string `yaml:"mldsa65_signing_key_path"`
 	MLDSA65SigningKeyEnv  string `yaml:"mldsa65_signing_key_env"`
-	DataDir               string `yaml:"data_dir"`               // fallback location for an auto-generated signing key
-	MaxTempTTLSec         int    `yaml:"max_temp_ttl_sec"`       // per-grant TTL ceiling (default 24h)
-	MaxRenewalWindowSec   int    `yaml:"max_renewal_window_sec"` // aggregate renewal lifetime cap per grant key (default 72h)
-	ConfirmationTTLSec    int    `yaml:"confirmation_ttl_sec"`   // protected-host confirmation token lifetime (default 300s)
-	RevisionValiditySec   int    `yaml:"revision_validity_sec"`  // signed revision valid_until horizon (default 24h)
-	ReaperIntervalSec     int    `yaml:"reaper_interval_sec"`    // expiry reaper tick (default 30s)
+	// RotateFromKeyID / MLDSA65RotateFromKeyID acknowledge a deliberate key
+	// rotation: set to the currently active key id to let the server start
+	// with a different key and retire the old one. Without it, a missing or
+	// different key is a startup error (see docs/POLICY_SIGNING.md).
+	RotateFromKeyID        string `yaml:"rotate_from_key_id"`
+	MLDSA65RotateFromKeyID string `yaml:"mldsa65_rotate_from_key_id"`
+	DataDir                string `yaml:"data_dir"`               // fallback location for an auto-generated signing key
+	MaxTempTTLSec          int    `yaml:"max_temp_ttl_sec"`       // per-grant TTL ceiling (default 24h)
+	MaxRenewalWindowSec    int    `yaml:"max_renewal_window_sec"` // aggregate renewal lifetime cap per grant key (default 72h)
+	ConfirmationTTLSec     int    `yaml:"confirmation_ttl_sec"`   // protected-host confirmation token lifetime (default 300s)
+	RevisionValiditySec    int    `yaml:"revision_validity_sec"`  // signed revision valid_until horizon (default 24h)
+	ReaperIntervalSec      int    `yaml:"reaper_interval_sec"`    // expiry reaper tick (default 30s)
 }
 
 // EnrichmentConfig controls the SSRF-hardened RDAP enricher.

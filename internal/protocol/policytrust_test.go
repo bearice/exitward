@@ -147,6 +147,13 @@ func TestNewPolicyTrustValidation(t *testing.T) {
 			t.Errorf("ParseSignatureMode(%q) = %q, %v", in, got, err)
 		}
 	}
+	k65 := policytest.NewMLKey(t)
+	if _, err := protocol.NewPolicyTrust(protocol.SignatureModeEd25519, []ed25519.PublicKey{pub, pub}, nil); err == nil || !strings.Contains(err.Error(), "more than once") {
+		t.Fatalf("duplicate Ed25519 key accepted: %v", err)
+	}
+	if _, err := protocol.NewPolicyTrust(protocol.SignatureModeDual, []ed25519.PublicKey{pub}, []*mldsa.PublicKey{k65.Pub, k65.Pub}); err == nil || !strings.Contains(err.Error(), "more than once") {
+		t.Fatalf("duplicate ML-DSA key accepted: %v", err)
+	}
 	if _, err := protocol.ParseSignatureMode("mldsa65"); err == nil {
 		t.Fatal("unknown mode accepted")
 	}

@@ -91,7 +91,7 @@ func NewPolicyTrust(mode SignatureMode, ed []ed25519.PublicKey, ml []*mldsa.Publ
 		}
 		id := ExpectedKeyID(k)
 		if _, dup := t.ed[id]; dup {
-			continue
+			return nil, fmt.Errorf("ed25519 key %s is pinned more than once", id)
 		}
 		t.ed[id] = append(ed25519.PublicKey(nil), k...)
 		t.edOrder = append(t.edOrder, id)
@@ -102,7 +102,7 @@ func NewPolicyTrust(mode SignatureMode, ed []ed25519.PublicKey, ml []*mldsa.Publ
 		}
 		id := MLDSA65KeyID(k)
 		if _, dup := t.ml[id]; dup {
-			continue
+			return nil, fmt.Errorf("ml-dsa-65 key %s is pinned more than once", id)
 		}
 		t.ml[id] = k
 		t.mlOrder = append(t.mlOrder, id)

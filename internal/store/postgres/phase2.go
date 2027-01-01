@@ -663,3 +663,54 @@ func (p *policyTx) SelectActiveReviews(ctx context.Context, f store.ActiveReview
 	}
 	return out, total, rows.Err()
 }
+
+func (s *Store) LatestRevisionKeyIDs(ctx context.Context) (string, string, error) {
+	var ed, ml string
+	err := s.db(ctx).QueryRow(ctx, `SELECT key_id, mldsa65_key_id FROM policy_revisions ORDER BY issued_at DESC, revision DESC LIMIT 1`).Scan(&ed, &ml)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", "", nil
+	}
+	return ed, ml, err
+}
+
+func (s *Store) ListSigningKeys(ctx context.Context) ([]store.SigningKeyRecord, error) {
+	rows, err := s.db(ctx).Query(ctx, `SELECT algorithm, key_id, public_key_b64, first_used_at, retired_at FROM policy_signing_keys ORDER BY algorithm, first_used_at`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []store.SigningKeyRecord
+	for rows.Next() {
+		var r store.SigningKeyRecord
+		if err := rows.Scan(&r.Algorithm, &r.KeyID, &r.PublicKeyB64, &r.FirstUsedAt, &r.RetiredAt); err != nil {
+			return nil, err
+		}
+		r.FirstUsedAt = r.FirstUsedAt.UTC()
+		if r.RetiredAt != nil {
+			t := r.RetiredAt.UTC()
+			r.RetiredAt = &t
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) RecordSigningKey(ctx context.Context, rec store.SigningKeyRecord, retireKeyID string) error {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	if retireKeyID != "" {
+		if _, err := tx.Exec(ctx, `UPDATE policy_signing_keys SET retired_at = $1 WHERE algorithm = $2 AND key_id = $3 AND retired_at IS NULL`,
+			rec.FirstUsedAt.UTC(), rec.Algorithm, retireKeyID); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO policy_signing_keys (algorithm, key_id, public_key_b64, first_used_at) VALUES ($1, $2, $3, $4)
+		ON CONFLICT (algorithm, key_id) DO UPDATE SET retired_at = NULL`,
+		rec.Algorithm, rec.KeyID, rec.PublicKeyB64, rec.FirstUsedAt.UTC()); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}

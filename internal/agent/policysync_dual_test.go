@@ -172,9 +172,11 @@ func TestPolicySyncEd25519ModeIsDefaultAndReportsMLDSA(t *testing.T) {
 	}
 }
 
-// Switching an agent with a legacy (Ed25519-only) cache to dual mode must
-// neither block policy nor lose the rollback floor.
-func TestPolicySyncSwitchToDualKeepsHighWaterMark(t *testing.T) {
+// Switching an agent with a legacy (Ed25519-only) cache to dual mode must not
+// block policy. The legacy copies are not trusted as the rollback floor (they
+// could have been forged with a compromised Ed25519 key); the next
+// dual-signed bundle becomes the floor.
+func TestPolicySyncSwitchToDualIgnoresLegacyHighWaterMark(t *testing.T) {
 	f := newDualFixture(t)
 	ed := f.syncer(f.cfg("ed25519", []ed25519.PublicKey{f.pub}, nil), f.now)
 	legacy5 := f.legacy(5, f.now)
@@ -185,7 +187,7 @@ func TestPolicySyncSwitchToDualKeepsHighWaterMark(t *testing.T) {
 	at := f.now.Add(time.Minute)
 	dualCfg := f.cfg("ed25519+mldsa65", []ed25519.PublicKey{f.pub}, []policytest.MLKey{f.ml})
 	s := f.syncer(dualCfg, at)
-	if err := s.LoadCache(); err == nil || !strings.Contains(err.Error(), "fresh bundle required") {
+	if err := s.LoadCache(); err == nil || !strings.Contains(err.Error(), "not signed with ML-DSA-65") {
 		t.Fatalf("legacy cache in dual mode: %v", err)
 	}
 	if st := s.Status(); st.Status != "degraded" {
@@ -197,15 +199,15 @@ func TestPolicySyncSwitchToDualKeepsHighWaterMark(t *testing.T) {
 	if _, ok := s.CurrentEnvelope(); ok {
 		t.Fatal("legacy cache relayed to the helper in dual mode")
 	}
-	// The floor survived the switch: an older dual-signed bundle is a rollback.
-	f.srv.set(f.dual(4, at))
-	if _, err := s.SyncOnce(context.Background()); err == nil || !strings.Contains(err.Error(), "rollback") {
-		t.Fatalf("rollback below legacy floor accepted: %v", err)
-	}
-	// The same bundle re-signed with both keys (identical payload and sha) is accepted.
+	// The same bundle re-signed with both keys (identical payload and sha) is
+	// accepted and becomes the floor.
 	f.srv.set(policytest.AddMLDSA65(t, legacy5, f.ml))
 	if changed, err := s.SyncOnce(context.Background()); err != nil || !changed {
 		t.Fatalf("dual re-signature of floor bundle: %v %v", changed, err)
+	}
+	f.srv.set(f.dual(4, at))
+	if _, err := s.SyncOnce(context.Background()); err == nil || !strings.Contains(err.Error(), "rollback") {
+		t.Fatalf("rollback below the new dual floor accepted: %v", err)
 	}
 	// So is a newer one; and the now dual-signed cache survives a restart.
 	f.srv.set(f.dual(6, at))
@@ -240,6 +242,51 @@ func TestPolicySyncSwitchToDualKeepsHighWaterMark(t *testing.T) {
 	_ = back.LoadCache()
 	if _, err := back.SyncOnce(context.Background()); err != nil {
 		t.Fatalf("switch back to ed25519: %v", err)
+	}
+}
+
+// The normal rollout stores dual-signed copies while still in ed25519 mode;
+// they keep the rollback floor across the switch.
+func TestPolicySyncSwitchToDualKeepsDualSignedHighWaterMark(t *testing.T) {
+	f := newDualFixture(t)
+	ed := f.syncer(f.cfg("ed25519", []ed25519.PublicKey{f.pub}, nil), f.now)
+	f.srv.set(f.dual(5, f.now))
+	if _, err := ed.SyncOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	at := f.now.Add(time.Minute)
+	s := f.syncer(f.cfg("ed25519+mldsa65", []ed25519.PublicKey{f.pub}, []policytest.MLKey{f.ml}), at)
+	if err := s.LoadCache(); err != nil || s.Status().Status != "ok" {
+		t.Fatalf("dual-signed cache must load in dual mode: %v %+v", err, s.Status())
+	}
+	f.srv.set(f.dual(4, at))
+	if _, err := s.SyncOnce(context.Background()); err == nil || !strings.Contains(err.Error(), "rollback") {
+		t.Fatalf("rollback below the dual floor accepted: %v", err)
+	}
+}
+
+// A mark forged with a compromised Ed25519 key before the switch locks out
+// real policy in ed25519 mode (the reported risk); after the switch the real
+// dual-signed policy is accepted again.
+func TestPolicySyncForgedEd25519HighWaterMarkRecoversAfterSwitch(t *testing.T) {
+	f := newDualFixture(t)
+	ed := f.syncer(f.cfg("ed25519", []ed25519.PublicKey{f.pub}, []policytest.MLKey{f.ml}), f.now)
+	f.srv.set(f.legacy(1<<40, f.now))
+	if _, err := ed.SyncOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	at := f.now.Add(time.Minute)
+	f.srv.set(f.dual(7, at))
+	if _, err := ed.SyncOnce(context.Background()); err == nil {
+		t.Fatal("expected the forged mark to block real policy in ed25519 mode")
+	}
+	s := f.syncer(f.cfg("ed25519+mldsa65", []ed25519.PublicKey{f.pub}, []policytest.MLKey{f.ml}), at)
+	_ = s.LoadCache()
+	if _, err := s.SyncOnce(context.Background()); err != nil {
+		t.Fatalf("real dual-signed policy must be accepted after the switch: %v", err)
+	}
+	if b, _ := s.Snapshot(); b == nil || b.PolicyRevision != 7 {
+		t.Fatalf("snapshot: %+v", b)
 	}
 }
 

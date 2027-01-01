@@ -31,6 +31,22 @@ type NFTHelperStatus struct {
 	// SignatureMode is the helper's own configured policy signature mode
 	// ("ed25519" or "ed25519+mldsa65"). Empty from v0.14.0 helpers.
 	SignatureMode string `json:"signature_mode,omitempty"`
+	// MLDSA65Verified reports whether the applied bundle's ML-DSA-65
+	// signature verifies against this helper's own pinned ML-DSA-65 keys. It
+	// is computed in both signature modes, so the pin can be checked before
+	// signature_mode requires it. nil while no signed bundle is applied
+	// (bootstrap) and from older helpers.
+	MLDSA65Verified *bool `json:"mldsa65_verified,omitempty"`
+	// MLDSA65KeyID is the pinned ML-DSA-65 key that verified the applied
+	// bundle; MLDSA65Error says why it did not.
+	MLDSA65KeyID string `json:"mldsa65_key_id,omitempty"`
+	MLDSA65Error string `json:"mldsa65_error,omitempty"`
+	// TrustedMLDSA65KeyIDs lists the helper's pinned ML-DSA-65 key ids.
+	TrustedMLDSA65KeyIDs []string `json:"trusted_mldsa65_key_ids,omitempty"`
+	// LastRejection is the most recent stage or commit rejection (for
+	// example a missing ML-DSA-65 signature); it is not cleared by a later
+	// success, so a transient rejection stays visible.
+	LastRejection string `json:"last_rejection,omitempty"`
 }
 
 type NFTHelperStageResponse struct {

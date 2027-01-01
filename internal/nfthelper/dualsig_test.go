@@ -104,10 +104,11 @@ func TestHelperStrictDecoderAcceptsMLDSAFields(t *testing.T) {
 	}
 }
 
-// Switching the helper to dual mode with a legacy (Ed25519-only) sidecar keeps
-// the rollback floor, enforces nothing from the legacy copy, and accepts the
-// agent's next dual-signed bundle.
-func TestHelperSwitchToDualKeepsHighWaterMark(t *testing.T) {
+// Switching the helper to dual mode with a legacy (Ed25519-only) sidecar does
+// not trust it as the rollback floor (it could have been forged with a
+// compromised Ed25519 key), does not block, and accepts the agent's next
+// dual-signed bundle as the new floor.
+func TestHelperSwitchToDualIgnoresLegacyHighWaterMark(t *testing.T) {
 	k := newTestKey(t)
 	ml := policytest.NewMLKey(t)
 	o := renderFixture(k)
@@ -121,28 +122,130 @@ func TestHelperSwitchToDualKeepsHighWaterMark(t *testing.T) {
 		t.Fatal(err)
 	}
 	st := d.Status()
-	if st.Mode != ModeBootstrap || !strings.Contains(st.LastError, "signature_mode") {
+	if st.Mode != ModeBootstrap || !strings.Contains(st.LastError, "not signed with ML-DSA-65") || st.MLDSA65Verified != nil {
 		t.Fatalf("legacy sidecar in dual mode must load bootstrap: %+v", st)
 	}
-	if d.blocked || d.hwm == nil || d.hwm.PolicyRevision != 5 {
-		t.Fatalf("legacy sidecar must keep the floor without blocking: blocked=%v hwm=%+v", d.blocked, d.hwm)
+	if d.blocked || d.hwm != nil {
+		t.Fatalf("legacy sidecar must be ignored without blocking: blocked=%v hwm=%+v", d.blocked, d.hwm)
+	}
+	// The identical bundle, now dual-signed, restores enforcement and
+	// becomes the floor.
+	if st := stageCommit(t, d, policytest.AddMLDSA65(t, legacy, ml)); st.Mode != ModeActive || st.AppliedRevision != 5 {
+		t.Fatalf("status: %+v", st)
 	}
 	older := o
 	older.rev, older.state, older.revSHA, older.issued = 4, 4, "rev-4", testNow.Add(time.Second)
 	if _, err := d.Stage(context.Background(), dualEnvelope(t, k, ml, older)); httpCode(err) != http.StatusConflict {
-		t.Fatalf("rollback below legacy floor must be refused, got %v", err)
+		t.Fatalf("rollback below the new dual floor must be refused, got %v", err)
 	}
-	// The identical bundle, now dual-signed, restores enforcement.
-	if st := stageCommit(t, d, policytest.AddMLDSA65(t, legacy, ml)); st.Mode != ModeActive || st.AppliedRevision != 5 {
-		t.Fatalf("status: %+v", st)
+	if !strings.Contains(d.Status().LastRejection, "stage:") {
+		t.Fatalf("rejection must be visible in status: %+v", d.Status())
 	}
 	// After that the sidecar is dual-signed and a restart restores it directly.
 	r, _, _ := newTestServer(t, k, func(c *Config) { c.HWMPath = cfg.HWMPath; dualMode(ml)(c) })
 	if err := r.Start(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if st := r.Status(); st.Mode != ModeActive || st.LastError != "" {
+	if st := r.Status(); st.Mode != ModeActive || st.LastError != "" || st.MLDSA65Verified == nil || !*st.MLDSA65Verified {
 		t.Fatalf("dual sidecar must restore: %+v", st)
+	}
+}
+
+// The normal rollout stores dual-signed marks while still in ed25519 mode;
+// such a mark keeps the rollback floor across the switch.
+func TestHelperSwitchToDualKeepsDualSignedHighWaterMark(t *testing.T) {
+	k := newTestKey(t)
+	ml := policytest.NewMLKey(t)
+	o := renderFixture(k)
+	o.rev, o.state, o.revSHA = 5, 5, "rev-5"
+	s, _, cfg := newTestServer(t, k, func(c *Config) {
+		c.MLDSA65PublicKeys = []string{base64.StdEncoding.EncodeToString(ml.Pub.Bytes())}
+	})
+	stageCommit(t, s, dualEnvelope(t, k, ml, o))
+
+	d, _, _ := newTestServer(t, k, func(c *Config) { c.HWMPath = cfg.HWMPath; dualMode(ml)(c) })
+	if err := d.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if st := d.Status(); st.Mode != ModeActive || d.hwm == nil || d.hwm.PolicyRevision != 5 {
+		t.Fatalf("dual-signed sidecar must restore and keep the floor: %+v hwm=%+v", st, d.hwm)
+	}
+	older := o
+	older.rev, older.state, older.revSHA, older.issued = 4, 4, "rev-4", testNow.Add(time.Second)
+	if _, err := d.Stage(context.Background(), dualEnvelope(t, k, ml, older)); httpCode(err) != http.StatusConflict {
+		t.Fatalf("rollback below the dual floor must be refused, got %v", err)
+	}
+}
+
+// A high-water mark forged with a compromised Ed25519 key while still in
+// ed25519 mode would lock out real policy forever; after the switch to dual
+// mode the real (lower-revision) dual-signed bundle is accepted again.
+func TestHelperForgedEd25519HighWaterMarkRecoversAfterSwitch(t *testing.T) {
+	k := newTestKey(t)
+	ml := policytest.NewMLKey(t)
+	s, _, cfg := newTestServer(t, k, func(c *Config) {
+		c.MLDSA65PublicKeys = []string{base64.StdEncoding.EncodeToString(ml.Pub.Bytes())}
+	})
+	forged := renderFixture(k)
+	forged.rev, forged.state, forged.revSHA = 1<<40, 1<<40, "forged"
+	stageCommit(t, s, makeEnvelope(k, forged))
+
+	real := renderFixture(k)
+	real.rev, real.state, real.revSHA, real.issued = 7, 7, "rev-7", testNow.Add(time.Second)
+	if _, err := s.Stage(context.Background(), dualEnvelope(t, k, ml, real)); httpCode(err) != http.StatusConflict {
+		t.Fatalf("in ed25519 mode the forged mark blocks real policy (the reported risk), got %v", err)
+	}
+	d, _, _ := newTestServer(t, k, func(c *Config) { c.HWMPath = cfg.HWMPath; dualMode(ml)(c) })
+	if err := d.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if st := stageCommit(t, d, dualEnvelope(t, k, ml, real)); st.Mode != ModeActive || st.AppliedRevision != 7 {
+		t.Fatalf("real dual-signed policy must be accepted after the switch: %+v", st)
+	}
+}
+
+// Point of the pin check: while still in ed25519 mode the status says whether
+// the applied bundle's ML-DSA-65 signature verifies against the helper's own
+// pinned keys, so a wrong pin is caught before the mode is switched on.
+func TestHelperStatusReportsMLDSAPinInEd25519Mode(t *testing.T) {
+	k := newTestKey(t)
+	ml, wrong := policytest.NewMLKey(t), policytest.NewMLKey(t)
+	env := dualEnvelope(t, k, ml, renderFixture(k))
+
+	pin := func(key policytest.MLKey) func(*Config) {
+		return func(c *Config) { c.MLDSA65PublicKeys = []string{base64.StdEncoding.EncodeToString(key.Pub.Bytes())} }
+	}
+	good, _, _ := newTestServer(t, k, pin(ml))
+	if st := good.Status(); st.MLDSA65Verified != nil || len(st.TrustedMLDSA65KeyIDs) != 1 || st.TrustedMLDSA65KeyIDs[0] != ml.ID {
+		t.Fatalf("bootstrap status: %+v", st)
+	}
+	st := stageCommit(t, good, env)
+	if st.SignatureMode != string(protocol.SignatureModeEd25519) || st.MLDSA65Verified == nil || !*st.MLDSA65Verified || st.MLDSA65KeyID != ml.ID || st.MLDSA65Error != "" {
+		t.Fatalf("correct pin must verify: %+v", st)
+	}
+	// Status over the socket handler carries the same fields.
+	rec := httptest.NewRecorder()
+	good.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, protocol.NFTHelperStatusPath, nil))
+	if !strings.Contains(rec.Body.String(), `"mldsa65_verified":true`) {
+		t.Fatalf("status JSON: %s", rec.Body)
+	}
+
+	bad, _, badCfg := newTestServer(t, k, pin(wrong))
+	st = stageCommit(t, bad, env)
+	if st.Mode != ModeActive || st.MLDSA65Verified == nil || *st.MLDSA65Verified || !strings.Contains(st.MLDSA65Error, "not pinned") {
+		t.Fatalf("wrong pin must show unverified while still enforcing in ed25519 mode: %+v", st)
+	}
+	// The check survives a restart (restored from the sidecar).
+	r, _, _ := newTestServer(t, k, func(c *Config) { c.HWMPath = badCfg.HWMPath; pin(wrong)(c) })
+	if err := r.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if st := r.Status(); st.Mode != ModeActive || st.MLDSA65Verified == nil || *st.MLDSA65Verified {
+		t.Fatalf("restored status: %+v", st)
+	}
+	none, _, _ := newTestServer(t, k, nil)
+	if st := stageCommit(t, none, env); st.MLDSA65Verified == nil || *st.MLDSA65Verified || !strings.Contains(st.MLDSA65Error, "no ml-dsa-65 public key pinned") {
+		t.Fatalf("no pin: %+v", st)
 	}
 }
 

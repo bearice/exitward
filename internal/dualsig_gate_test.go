@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"slices"
 	"strings"
 	"testing"
@@ -129,6 +130,52 @@ func TestDualSignatureGate(t *testing.T) {
 			}
 			if _, err := legacy.VerifyAgentPolicyEnvelope(env.WithoutMLDSA65(), time.Now().UTC(), time.Minute); err != nil {
 				t.Fatalf("v0.14.0-style verifier rejects the new server's bundle: %v", err)
+			}
+		})
+	}
+}
+
+// TestSigningKeyRegistryGate checks the real stores refuse a silently
+// replaced signing key and accept a deliberate rotation.
+func TestSigningKeyRegistryGate(t *testing.T) {
+	for _, st := range openTestStores(t) {
+		t.Run(st.Driver(), func(t *testing.T) {
+			ctx := context.Background()
+			dir := t.TempDir()
+			now := time.Now().UTC().Truncate(time.Second)
+			s1, err := policy.LoadSigner(ctx, config.PolicyConfig{DataDir: dir}, "", st, nil, now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			keys, err := st.ListSigningKeys(ctx)
+			if err != nil || len(keys) != 2 {
+				t.Fatalf("registry: %+v %v", keys, err)
+			}
+			if err := os.Remove(dir + "/policy_signing_mldsa65.pem"); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := policy.LoadSigner(ctx, config.PolicyConfig{DataDir: dir}, "", st, nil, now); err == nil || !strings.Contains(err.Error(), s1.MLDSA65KeyID()) {
+				t.Fatalf("lost key not refused: %v", err)
+			}
+			s2, err := policy.LoadSigner(ctx, config.PolicyConfig{DataDir: dir, MLDSA65RotateFromKeyID: s1.MLDSA65KeyID()}, "", st, nil, now.Add(time.Minute))
+			if err != nil || s2.MLDSA65KeyID() == s1.MLDSA65KeyID() || s2.KeyID() != s1.KeyID() {
+				t.Fatalf("deliberate rotation: %v", err)
+			}
+			keys, _ = st.ListSigningKeys(ctx)
+			retired := 0
+			for _, k := range keys {
+				if k.RetiredAt != nil {
+					retired++
+					if k.KeyID != s1.MLDSA65KeyID() {
+						t.Fatalf("wrong key retired: %+v", k)
+					}
+				}
+			}
+			if len(keys) != 3 || retired != 1 {
+				t.Fatalf("registry after rotation: %+v", keys)
+			}
+			if _, err := policy.LoadSigner(ctx, config.PolicyConfig{DataDir: dir}, "", st, nil, now.Add(2*time.Minute)); err != nil {
+				t.Fatalf("restart after rotation: %v", err)
 			}
 		})
 	}

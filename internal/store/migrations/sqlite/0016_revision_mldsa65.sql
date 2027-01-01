@@ -8,3 +8,17 @@
 -- default and stay valid Ed25519-only revisions. payload_json is unchanged.
 ALTER TABLE policy_revisions ADD COLUMN signature_mldsa65 TEXT NOT NULL DEFAULT '';
 ALTER TABLE policy_revisions ADD COLUMN mldsa65_key_id TEXT NOT NULL DEFAULT '';
+
+-- policy_signing_keys records every policy signing key the server has used,
+-- per algorithm. On startup the server refuses to silently generate or load a
+-- different key than the active one recorded here (a lost key file would
+-- otherwise lock out gateways that pinned the old key); a deliberate rotation
+-- retires the old row. Additive: v0.14.0 ignores the table.
+CREATE TABLE IF NOT EXISTS policy_signing_keys (
+    algorithm TEXT NOT NULL,
+    key_id TEXT NOT NULL,
+    public_key_b64 TEXT NOT NULL,
+    first_used_at TEXT NOT NULL,
+    retired_at TEXT NULL,
+    PRIMARY KEY (algorithm, key_id)
+);

@@ -43,11 +43,48 @@ library (`crypto/ed25519`, `crypto/mldsa`). There is no third-party crypto.
 The ML-DSA-65 key is loaded exactly like the Ed25519 key:
 
 1. `policy.mldsa65_signing_key_env`: an env var holding the 32-byte seed as
-   base64 or hex.
-2. `policy.mldsa65_signing_key_path`: a PKCS#8 PEM file. If it is missing it
-   is generated with mode 0600 and `O_EXCL`.
-3. Otherwise `<policy.data_dir>/policy_signing_mldsa65.pem` is used, and
-   generated on first start.
+   base64 or hex. If the option is set but the variable is unset or empty,
+   startup fails (it never falls back to another key).
+2. `policy.mldsa65_signing_key_path`: a PKCS#8 PEM file.
+3. Otherwise `<policy.data_dir>/policy_signing_mldsa65.pem`.
+
+A missing key file is generated (mode 0600, `O_EXCL`) **only if no key of that
+algorithm has ever been used** (see the key registry below): on a fresh
+install, and for ML-DSA-65 on the first start after the upgrade. The server
+logs `generated a NEW policy signing key; back it up` when it does.
+
+For Ed25519 an empty `signing_key_env` still falls back to the key file with a
+warning, as in v0.14.0, because existing installs may rely on it. The registry
+check below still applies to whichever key that loads.
+
+### Key registry: no silent key replacement
+
+The server records every signing key it uses in the `policy_signing_keys`
+table (migration 0016): algorithm, key id, public key, first use and, once
+rotated away, retirement time. At startup, for each algorithm:
+
+- If a key is active in the registry and the configured key (env, file or
+  generated) has a different key id, or its file is missing, startup fails
+  with an error that names the active key id and says how to restore it or
+  rotate on purpose. No file is created. Gateways that pin the active key are
+  therefore never locked out by a lost file or an unset env var.
+- If the registry has no entry yet for that algorithm (the first start of
+  this version) but stored policy revisions were signed by some key id, a
+  missing key file is also an error rather than a new key. A present key file
+  that differs from the revision key id only logs a warning, because a
+  v0.14.0 install may have swapped the key by hand.
+- Otherwise the key is recorded as active.
+
+Restoring from backup is always the fix for an unplanned loss. To replace a
+key on purpose, see "Rotating a key" below; the server accepts a different key
+only when `policy.rotate_from_key_id` (Ed25519) or
+`policy.mldsa65_rotate_from_key_id` (ML-DSA-65) names the currently active key
+id, and then retires that key. A value that no longer names the active key
+(for example left over from an earlier rotation) allows nothing.
+
+**Back up both key files** (`policy_signing_ed25519.pem` and
+`policy_signing_mldsa65.pem` in `data_dir`) before any gateway requires them.
+The database records only public keys.
 
 An upgrade leaves `policy_signing_ed25519.pem` untouched. The Ed25519 key id
 and the protected-host confirmation-token key, which is still derived from the
@@ -126,6 +163,10 @@ already fully trusted by the operator. An attacker would still need to forge
 both signatures, each under some trusted key. Pairing would also make rotation
 harder: each algorithm's key could no longer be rotated on its own schedule.
 
+**Duplicate keys.** Pinning the same key twice (in either list, or once
+inline and once as a file) is a config error at startup, not silently merged.
+It usually means a rotation step was pasted twice or the wrong key was copied.
+
 **Health.** The agent's `policy_sync` adapter reports these counters:
 
 - `signature_requires_mldsa65`: 0 or 1
@@ -134,8 +175,29 @@ harder: each algorithm's key could no longer be rotated on its own schedule.
 - `trusted_ed25519_keys`: number of pinned Ed25519 keys
 - `trusted_mldsa65_keys`: number of pinned ML-DSA-65 keys
 
-The counters appear in the gateway `health_summary` (REST `GET /api/v1/gateways`, MCP `get_gateway_health`). The `nft_helper` adapter reports `signature_requires_mldsa65` from the helper’s
-own configured mode (`signature_mode` in the helper's `/v1/status`).
+The counters appear in the gateway `health_summary` (REST `GET /api/v1/gateways`,
+MCP `get_gateway_health`). The `nft_helper` adapter relays from the helper's
+`/v1/status`:
+
+- `signature_requires_mldsa65`: the helper's own configured mode
+- `signature_mldsa65_verified`: whether the helper's applied bundle verified
+  against the **helper's own** pinned ML-DSA-65 keys. The helper computes this
+  in both modes, so a wrong helper pin is visible while it still runs
+  `ed25519`.
+
+These counters are reported by the agent, which is not the trust anchor. For
+the privileged helper, confirm on the gateway itself through its socket:
+
+```sh
+curl -s --unix-socket /run/exitward-nft-helper/nft-helper.sock http://helper/v1/status | jq
+```
+
+The helper status has `signature_mode`, `mldsa65_verified`,
+`mldsa65_key_id`, `mldsa65_error` (why it did not verify, for example
+`ml-dsa-65 key_id "…" is not pinned`), `trusted_mldsa65_key_ids`, and
+`last_rejection` (the latest refused stage or commit with its reason and time;
+it stays set after later successes). `mldsa65_verified` is absent while the
+helper runs its bootstrap ruleset.
 
 ## Rollback protection across changes
 
@@ -143,23 +205,52 @@ The rollback high-water mark (HWM) is kept in signed envelopes: the agent's
 `<cache_path>.hwm` sidecar and cache, and the helper's `hwm_path`. When a
 stored envelope is loaded:
 
-- To restore the **rollback floor**, only a valid Ed25519 signature from a
-  pinned key is required. A sidecar written before the switch, or by an old
-  server, therefore keeps its floor when you move to `ed25519+mldsa65`. A
-  floor can only cause older policy to be refused. It never allows anything.
-- To **enforce** a stored envelope, it must pass the configured mode. A legacy
-  envelope in dual mode is not enforced. The agent asks the server for a fresh
-  bundle, and the helper loads its strict bootstrap ruleset until the agent
-  stages one. Nothing needs a manual reset.
+- In `ed25519` mode a valid Ed25519 signature from a pinned key is enough, as
+  before.
+- In `ed25519+mldsa65` mode a stored envelope counts as the rollback floor,
+  and may be enforced, only if it passes **both** signatures. A stored
+  envelope that verifies only under Ed25519 (a legacy mark written before the
+  switch, or an ML-DSA signature that no longer verifies) is **ignored**: no
+  floor, no manual reset. The agent fetches a fresh bundle and the helper
+  loads its strict bootstrap ruleset until the agent stages one; the next
+  dual-signed bundle becomes the floor. Both log why.
+- A stored envelope that fails Ed25519 too is corrupt or foreign: the agent
+  and helper fail closed with "manual reset required", as before.
+
+Why legacy marks are ignored: if the Ed25519 key was ever compromised, an
+attacker could have written a mark with a huge revision number before the
+switch. Trusting it afterwards would lock out real policy for good, which is
+exactly what requiring ML-DSA-65 is meant to prevent.
+
+The cost is a one-time replay window: if a gateway switches while its stored
+mark is still Ed25519-only, a dual-signed bundle older than the last one it
+applied, but still inside its validity window (`revision_validity_sec`, 24 h
+by default), could be accepted once before the next sync moves the floor
+forward. The normal rollout closes this: in step 1 every gateway already
+stores dual-signed bundles, so **check that both sidecars carry
+`signature_mldsa65` before you switch** (step 2). Then the floor carries over
+unchanged.
+
+Other notes:
+
 - A dual-signed copy of the same bundle has the same payload and the same
   SHA-256, so it passes the HWM check. A newer bundle passes as well. An older
   one is refused as a rollback.
 - Key rotation does not affect the HWM. It does not depend on the key. One
-  limit: the signed sidecar must still verify under a pinned Ed25519 key.
-  **Remove an old Ed25519 key only after both sidecars hold a bundle signed by
-  the new key** (see the check in step 3 below). If you remove it too early,
-  the agent and helper fail closed with "manual reset required" instead of
-  silently dropping the floor.
+  limit: the signed sidecar must still verify under pinned keys. **Remove an
+  old key only after both sidecars hold a bundle signed by the new key** (see
+  the check in the rotation steps). If you remove an old Ed25519 key too
+  early, the agent and helper fail closed with "manual reset required"; if you
+  remove an old ML-DSA-65 key too early, the stored mark is ignored as above.
+
+**If you suspect the Ed25519 key was compromised before the switch** (in
+`ed25519` mode a forged mark can block real policy with "rollback rejected"):
+rotate the Ed25519 key, then switch the gateway to `ed25519+mldsa65`; the
+forged mark is ignored and the next real dual-signed bundle is accepted. If
+you must stay in `ed25519` mode, stop the agent and helper, move the agent's
+`<cache_path>` and `<cache_path>.hwm` and the helper's `hwm_path` aside, and
+start them again; they start like a fresh install (helper in bootstrap until
+the agent stages a bundle).
 
 ## Compatibility with v0.14.0
 
@@ -170,60 +261,116 @@ stored envelope is loaded:
 | New agent + old helper (for example the agent restarts first during a switch) | The old helper rejects the ML-DSA fields as unknown (HTTP 400). The agent retries once with the v0.14.0 envelope: same payload, same Ed25519 signature. A new helper never triggers this retry, and in dual mode it rejects the legacy envelope under its own config. |
 | Old agent + new helper | Works in `ed25519` mode. In dual mode it is rejected, because the old agent drops the ML-DSA fields. |
 | Helper or agent state written by a new binary, then rolled back | The old binaries read it with lenient JSON decoding and verify the Ed25519 signature as before. |
+| New helper **config** on an old helper binary | Refused at startup: v0.14.0 rejects unknown config keys (`mldsa65_public_keys`, `mldsa65_public_key_files`, `additional_public_keys`, `additional_public_key_files`, `signature_mode`). A rollback of the helper binary must remove them in the same switch. |
+| Old server binary after this version ran | Works, but it ignores `policy_signing_keys` and would again generate a key if a file is missing. |
 | Database | Migration `0016_revision_mldsa65` adds two `TEXT NOT NULL DEFAULT ''` columns. The old binary names its INSERT columns explicitly and ignores migrations it does not know, so it keeps working after 0016. Revisions it writes have empty ML-DSA fields, which the new server relays as Ed25519-only revisions. |
 
 ## Staged rollout
+
+Commands below use the paths of the reference deployment (server on saber,
+gateway on lynx); adjust to yours. The server's API listens on the LAN over
+plain HTTP, so **read public keys on the server host itself**, never from
+another machine over the LAN, and cross-check the key id.
 
 ### Step 1: deploy and sign with both (server and gateway binaries)
 
 1. Deploy the new version to the server and the gateways. Leave the config
    unchanged.
-2. Check:
-   - The server log shows `policy ML-DSA-65 signer ready`, and
+2. Check on the server:
+   - The log shows `generated a NEW policy signing key; back it up
+     algorithm=ml-dsa-65` once, then `policy ML-DSA-65 signer ready`, and
      `<data_dir>/policy_signing_mldsa65.pem` exists with mode 0600.
-   - The Ed25519 `key_id` is unchanged.
+   - The Ed25519 `key_id` is unchanged, and there is no
+     "generated a NEW … ed25519" line.
    - `GET /api/v1/revisions/latest` lists two `signing_keys`.
+3. **Back up** `/var/lib/exitward/policy_signing_mldsa65.pem` (and
+   `policy_signing_ed25519.pem` if it is not backed up yet) the same way as
+   other secrets, before step 2. Losing it after gateways require it means a
+   planned rotation; the server refuses to start rather than silently
+   replacing it.
+4. Check on the gateway:
    - The agent `policy_sync` and `nft_helper` adapters are `ok`, and the
      applied revision is advancing.
-   - `jq 'has("signature_mldsa65")'` on the agent's `<cache_path>.hwm` and
-     on the helper's `hwm_path` prints `true` once a new bundle has been
-     fetched.
-3. Rollback: deploy the previous version. Keep
+   - `jq 'has("signature_mldsa65")'` on the agent's `<cache_path>.hwm` and on
+     the helper's `hwm_path` prints `true` once a new bundle has been fetched.
+5. Rollback: deploy the previous version. Keep
    `policy_signing_mldsa65.pem`, because it is reused when you roll forward.
    Migration 0016 can stay in place.
 
 ### Step 2: pin the ML-DSA-65 key and require both
 
-1. On the gateway, set `mldsa65_public_keys` (or `mldsa65_public_key_files`)
+1. Read the ML-DSA-65 public key **on the server host**:
+
+   ```sh
+   journalctl -u exitward-server -b | grep 'ML-DSA-65 signer ready'
+   # → mldsa65_key_id=<16 hex> mldsa65_public_key_b64=<base64>
+   ```
+
+   Cross-check the key id from the copied value before pinning it (key id =
+   first 8 bytes of SHA-256 over the raw 1952-byte key):
+
+   ```sh
+   echo '<base64>' | base64 -d | sha256sum | cut -c1-16
+   ```
+
+   The same fields are in `GET /api/v1/revisions/latest` (needs a token; run
+   it on the server host against its own listen address).
+2. On the gateway, set `mldsa65_public_keys` (or `mldsa65_public_key_files`)
    for both the agent `policy_sync` block and the nft-helper. Leave
    `signature_mode: ed25519` for one deploy.
-2. Check that the `policy_sync` counters show `trusted_mldsa65_keys=1` and
-   `signature_mldsa65_verified=1`. If verified is 0, the pin is wrong. Fix it
-   before continuing.
-3. Set `signature_mode: ed25519+mldsa65` in both configs and deploy.
-4. Check:
-   - `signature_requires_mldsa65=1` on both the `policy_sync` and `nft_helper`
-     adapters.
-   - Helper status `mode=active`, `signature_mode=ed25519+mldsa65`, and an
-     empty `last_error`.
+3. Check the pin while still in `ed25519` mode:
+   - Agent: `policy_sync` counters show `trusted_mldsa65_keys=1` and
+     `signature_mldsa65_verified=1`.
+   - Helper, through its socket on the gateway (not via agent health):
+
+     ```sh
+     curl -s --unix-socket /run/exitward-nft-helper/nft-helper.sock http://helper/v1/status \
+       | jq '{mode, signature_mode, mldsa65_verified, mldsa65_key_id, mldsa65_error, trusted_mldsa65_key_ids}'
+     ```
+
+     expect `mode=active`, `signature_mode=ed25519`, `mldsa65_verified=true`
+     and `mldsa65_key_id` equal to the server's key id. If it is false,
+     `mldsa65_error` says why; fix the pin before continuing.
+   - Both sidecars carry `signature_mldsa65` (step 1.4), so the rollback floor
+     carries over.
+4. Set `signature_mode: ed25519+mldsa65` in both configs and deploy.
+5. Check:
+   - Helper socket status: `mode=active`, `signature_mode=ed25519+mldsa65`,
+     `mldsa65_verified=true`, empty `last_error`, and no new
+     `last_rejection`.
+   - `signature_requires_mldsa65=1` on both the `policy_sync` and
+     `nft_helper` adapters.
    - Policy changes still reach the gateway.
-5. Rollback: set `signature_mode: ed25519` (or remove it) and deploy. The HWM
-   carries over unchanged in both directions.
+6. Rollback:
+   - Config only: set `signature_mode: ed25519` (or remove it) and deploy.
+     The dual-signed HWM carries over in both directions.
+   - Binaries back to v0.14.0: the v0.14.0 helper **refuses to start** with
+     the new config keys. Remove `signature_mode`, `mldsa65_public_keys`,
+     `mldsa65_public_key_files`, `additional_public_keys` and
+     `additional_public_key_files` from the helper (and agent) config **in the
+     same switch** as the binary downgrade. The sidecars stay readable.
 
 ### Rotating a key (either algorithm, no outage)
 
 1. Create the new key on the server with `exitward-cli policy-keygen` (see
-   above) and note its key id.
+   above), note its key id, and back it up.
 2. On the gateway, add the new public key to `additional_public_keys` or
    `mldsa65_public_keys`, in the agent and in the helper, and deploy. Both the
-   old and the new key are now trusted.
+   old and the new key are now trusted. Confirm with the helper socket status
+   (`trusted_mldsa65_key_ids` for ML-DSA).
 3. On the server, point `policy.signing_key_path` or
-   `policy.mldsa65_signing_key_path` at the new file and restart. Agents
+   `policy.mldsa65_signing_key_path` at the new file, **and** set
+   `policy.rotate_from_key_id` or `policy.mldsa65_rotate_from_key_id` to the
+   **old** (currently active) key id, then restart. Without it the server
+   refuses to start with the mismatch error. It logs `policy signing key
+   rotated deliberately` and retires the old key in the registry. Agents
    receive a bundle signed with the new key at their next sync (30 s by
-   default).
+   default). The `rotate_from_*` value can stay or be removed later; once the
+   new key is active it allows nothing further.
 4. Check that `jq -r '.payload_json.key_id' <cache_path>.hwm` and
    `jq -r '.payload_json.key_id' <hwm_path>` show the new Ed25519 key id. For
-   ML-DSA, use `jq -r .mldsa65_key_id`.
+   ML-DSA, use `jq -r .mldsa65_key_id`, or `mldsa65_key_id` in the helper
+   socket status.
 5. Remove the old public key from the gateway configs and deploy.
 6. Rotating the Ed25519 key invalidates protected-host confirmation tokens
    that are still outstanding (TTL 300 s by default), because their key is

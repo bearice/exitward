@@ -35,7 +35,10 @@ type NFTClient struct {
 	installed int64
 	// helperSigMode is the helper-reported signature_mode ("" from v0.14.0).
 	helperSigMode string
-	acked         int64
+	// helperMLDSA is the helper's own ML-DSA-65 verdict on the applied
+	// bundle (nil from v0.14.0 helpers or in bootstrap).
+	helperMLDSA *bool
+	acked       int64
 
 	evictor *FlowEvictor
 }
@@ -233,6 +236,7 @@ func (c *NFTClient) record(st *protocol.NFTHelperStatus, status string, err erro
 	if st != nil {
 		c.installed = st.AppliedRevision
 		c.helperSigMode = st.SignatureMode
+		c.helperMLDSA = st.MLDSA65Verified
 	}
 }
 
@@ -249,6 +253,14 @@ func (c *NFTClient) Adapter() protocol.Adapter {
 			v = 1
 		}
 		a.Counters = map[string]int64{"signature_requires_mldsa65": v}
+		if c.helperMLDSA != nil {
+			// Reported by the helper against its own pins, in both modes:
+			// 1 before the switch means the helper's ML-DSA pin is right.
+			a.Counters["signature_mldsa65_verified"] = 0
+			if *c.helperMLDSA {
+				a.Counters["signature_mldsa65_verified"] = 1
+			}
+		}
 	}
 	return a
 }

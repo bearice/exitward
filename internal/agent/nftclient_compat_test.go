@@ -161,3 +161,30 @@ func TestNFTClientOldAgentNewHelperDefaultMode(t *testing.T) {
 		t.Fatalf("adapter %+v", a)
 	}
 }
+
+// The helper's own ML-DSA-65 verdict is surfaced while it is still in
+// ed25519 mode, so a wrong pin shows up before the switch.
+func TestNFTClientSurfacesHelperMLDSAPinCheck(t *testing.T) {
+	ml, wrong := policytest.NewMLKey(t), policytest.NewMLKey(t)
+	for _, tc := range []struct {
+		name string
+		pin  policytest.MLKey
+		want int64
+	}{{"right pin", ml, 1}, {"wrong pin", wrong, 0}} {
+		t.Run(tc.name, func(t *testing.T) {
+			sock, pub, priv := serveHelper(t, func(c *nfthelper.Config) {
+				c.MLDSA65PublicKeys = []string{base64.StdEncoding.EncodeToString(tc.pin.Pub.Bytes())}
+			}, false)
+			c := NewNFTClient(config.EnforcementConfig{Enabled: true, HelperSocket: sock, TimeoutSec: 5})
+			src := &staticEnvelope{}
+			src.set(compatEnvelope(t, pub, priv, &ml))
+			if err := c.Reconcile(context.Background(), src); err != nil {
+				t.Fatal(err)
+			}
+			a := c.Adapter()
+			if v, ok := a.Counters["signature_mldsa65_verified"]; !ok || v != tc.want || a.Counters["signature_requires_mldsa65"] != 0 {
+				t.Fatalf("adapter %+v", a)
+			}
+		})
+	}
+}

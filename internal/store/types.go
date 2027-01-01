@@ -435,6 +435,15 @@ type PolicyRevisionRecord struct {
 	ValidUntil       time.Time `json:"valid_until"`
 }
 
+// SigningKeyRecord is one policy signing key the server has used.
+type SigningKeyRecord struct {
+	Algorithm    string     `json:"algorithm"`
+	KeyID        string     `json:"key_id"`
+	PublicKeyB64 string     `json:"public_key_b64"`
+	FirstUsedAt  time.Time  `json:"first_used_at"`
+	RetiredAt    *time.Time `json:"retired_at,omitempty"`
+}
+
 type PolicyOutboxRecord struct {
 	ID          string     `json:"id"`
 	NetworkID   string     `json:"network_id"`

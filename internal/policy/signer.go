@@ -5,6 +5,7 @@
 package policy
 
 import (
+	"context"
 	"crypto/ed25519"
 	"crypto/hmac"
 	"crypto/mldsa"
@@ -16,12 +17,16 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/bearice/exitward/internal/config"
 	"github.com/bearice/exitward/internal/protocol"
+	"github.com/bearice/exitward/internal/store"
 )
 
 const (
@@ -75,15 +80,47 @@ func GenerateSigner() (*Signer, error) {
 	return NewSigner(priv, ml), nil
 }
 
-// LoadOrCreateSigner resolves both signing keys. For each algorithm the order
-// is the same:
+// LoadOrCreateSigner resolves both signing keys without consulting the key
+// registry (tests and tools). The server uses LoadSigner.
+func LoadOrCreateSigner(cfg config.PolicyConfig, fallbackDir string) (*Signer, error) {
+	return LoadSigner(context.Background(), cfg, fallbackDir, nil, nil, time.Now().UTC())
+}
+
+// KeyRegistry is the persisted record of which signing keys the server has
+// used (store.Store implements it).
+type KeyRegistry interface {
+	LatestRevisionKeyIDs(ctx context.Context) (string, string, error)
+	ListSigningKeys(ctx context.Context) ([]store.SigningKeyRecord, error)
+	RecordSigningKey(ctx context.Context, rec store.SigningKeyRecord, retireKeyID string) error
+}
+
+// keySpec describes how one algorithm's key is configured.
+type keySpec struct {
+	alg, label, envOpt, envName, pathOpt, path, rotateOpt, rotateFrom string
+	active                                                            *store.SigningKeyRecord
+	revKeyID                                                          string
+}
+
+// LoadSigner resolves both signing keys. For each algorithm the order is:
 //  1. the env var (policy.signing_key_env / policy.mldsa65_signing_key_env):
 //     base64 or hex seed (Ed25519 also accepts the 64-byte private key)
 //  2. the PEM PKCS#8 path (policy.signing_key_path /
-//     policy.mldsa65_signing_key_path); generated with 0600 perms if missing
+//     policy.mldsa65_signing_key_path)
 //  3. <policy.data_dir or fallbackDir>/policy_signing_ed25519.pem or
-//     policy_signing_mldsa65.pem (generated if missing)
-func LoadOrCreateSigner(cfg config.PolicyConfig, fallbackDir string) (*Signer, error) {
+//     policy_signing_mldsa65.pem
+//
+// With a registry, a key file is generated only when no key of that
+// algorithm was ever used (fresh install, or the first start after the
+// upgrade that introduced ML-DSA-65). If the registry records an active key
+// and the configured key is missing or different, startup fails with
+// instructions, unless policy.rotate_from_key_id /
+// policy.mldsa65_rotate_from_key_id names that active key (a deliberate
+// rotation, which retires it). A lost key file can therefore never silently
+// turn into a new key that pinned gateways reject.
+func LoadSigner(ctx context.Context, cfg config.PolicyConfig, fallbackDir string, reg KeyRegistry, logger *slog.Logger, now time.Time) (*Signer, error) {
+	if logger == nil {
+		logger = slog.New(slog.NewTextHandler(io.Discard, nil))
+	}
 	dir := cfg.DataDir
 	if dir == "" {
 		dir = fallbackDir
@@ -91,43 +128,159 @@ func LoadOrCreateSigner(cfg config.PolicyConfig, fallbackDir string) (*Signer, e
 	if dir == "" {
 		dir = "."
 	}
-	var ed ed25519.PrivateKey
-	if raw := envValue(cfg.SigningKeyEnv); raw != "" {
-		priv, err := parseRawKey(raw)
-		if err != nil {
-			return nil, fmt.Errorf("policy.signing_key_env %s: %w", cfg.SigningKeyEnv, err)
-		}
-		ed = priv
-	} else {
-		path := cfg.SigningKeyPath
-		if path == "" {
-			path = filepath.Join(dir, signingKeyFile)
-		}
-		k, err := loadOrCreateKeyFile(path, AlgorithmEd25519)
-		if err != nil {
-			return nil, fmt.Errorf("policy signing key %s: %w", path, err)
-		}
-		ed = k.(ed25519.PrivateKey)
+	ed := keySpec{alg: AlgorithmEd25519, label: "Ed25519", envOpt: "policy.signing_key_env", envName: cfg.SigningKeyEnv,
+		pathOpt: "policy.signing_key_path", path: cfg.SigningKeyPath, rotateOpt: "policy.rotate_from_key_id", rotateFrom: strings.TrimSpace(cfg.RotateFromKeyID)}
+	ml := keySpec{alg: AlgorithmMLDSA65, label: "ML-DSA-65", envOpt: "policy.mldsa65_signing_key_env", envName: cfg.MLDSA65SigningKeyEnv,
+		pathOpt: "policy.mldsa65_signing_key_path", path: cfg.MLDSA65SigningKeyPath, rotateOpt: "policy.mldsa65_rotate_from_key_id", rotateFrom: strings.TrimSpace(cfg.MLDSA65RotateFromKeyID)}
+	if ed.path == "" {
+		ed.path = filepath.Join(dir, signingKeyFile)
 	}
-	var ml *mldsa.PrivateKey
-	if raw := envValue(cfg.MLDSA65SigningKeyEnv); raw != "" {
-		k, err := parseRawMLDSA65Seed(raw)
-		if err != nil {
-			return nil, fmt.Errorf("policy.mldsa65_signing_key_env %s: %w", cfg.MLDSA65SigningKeyEnv, err)
-		}
-		ml = k
-	} else {
-		path := cfg.MLDSA65SigningKeyPath
-		if path == "" {
-			path = filepath.Join(dir, mldsa65SigningKeyFile)
-		}
-		k, err := loadOrCreateKeyFile(path, AlgorithmMLDSA65)
-		if err != nil {
-			return nil, fmt.Errorf("policy ML-DSA-65 signing key %s: %w", path, err)
-		}
-		ml = k.(*mldsa.PrivateKey)
+	if ml.path == "" {
+		ml.path = filepath.Join(dir, mldsa65SigningKeyFile)
 	}
-	return NewSigner(ed, ml), nil
+	if reg != nil {
+		keys, err := reg.ListSigningKeys(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("read policy signing key registry: %w", err)
+		}
+		for i := range keys {
+			k := &keys[i]
+			if k.RetiredAt != nil {
+				continue
+			}
+			switch k.Algorithm {
+			case AlgorithmEd25519:
+				if ed.active == nil || k.FirstUsedAt.After(ed.active.FirstUsedAt) {
+					ed.active = k
+				}
+			case AlgorithmMLDSA65:
+				if ml.active == nil || k.FirstUsedAt.After(ml.active.FirstUsedAt) {
+					ml.active = k
+				}
+			}
+		}
+		if ed.revKeyID, ml.revKeyID, err = reg.LatestRevisionKeyIDs(ctx); err != nil {
+			return nil, fmt.Errorf("read latest revision key ids: %w", err)
+		}
+	}
+	edKey, edRetire, err := loadKey(&ed, reg != nil, logger)
+	if err != nil {
+		return nil, err
+	}
+	mlKey, mlRetire, err := loadKey(&ml, reg != nil, logger)
+	if err != nil {
+		return nil, err
+	}
+	sg := NewSigner(edKey.(ed25519.PrivateKey), mlKey.(*mldsa.PrivateKey))
+	if reg != nil {
+		for _, r := range []struct {
+			alg, id, pub, retire string
+		}{{AlgorithmEd25519, sg.KeyID(), sg.PublicKeyBase64(), edRetire}, {AlgorithmMLDSA65, sg.MLDSA65KeyID(), sg.MLDSA65PublicKeyBase64(), mlRetire}} {
+			if err := reg.RecordSigningKey(ctx, store.SigningKeyRecord{Algorithm: r.alg, KeyID: r.id, PublicKeyB64: r.pub, FirstUsedAt: now}, r.retire); err != nil {
+				return nil, fmt.Errorf("record policy signing key: %w", err)
+			}
+			if r.retire != "" {
+				logger.Warn("policy signing key rotated deliberately", "algorithm", r.alg, "retired_key_id", r.retire, "key_id", r.id)
+			}
+		}
+	}
+	return sg, nil
+}
+
+// loadKey loads (or, when allowed, generates) one algorithm's key and checks
+// it against the registry. It returns the key and the key id to retire.
+func loadKey(k *keySpec, checked bool, logger *slog.Logger) (any, string, error) {
+	var key any
+	if k.envName != "" {
+		raw := envValue(k.envName)
+		switch {
+		case raw != "" && k.alg == AlgorithmEd25519:
+			priv, err := parseRawKey(raw)
+			if err != nil {
+				return nil, "", fmt.Errorf("%s %s: %w", k.envOpt, k.envName, err)
+			}
+			key = priv
+		case raw != "":
+			priv, err := parseRawMLDSA65Seed(raw)
+			if err != nil {
+				return nil, "", fmt.Errorf("%s %s: %w", k.envOpt, k.envName, err)
+			}
+			key = priv
+		case k.alg == AlgorithmMLDSA65:
+			// New option: an unset variable (e.g. a missing secret) is an
+			// error, never a reason to fall back to another key.
+			return nil, "", fmt.Errorf("%s names %s, but it is unset or empty; provide the seed or remove the option", k.envOpt, k.envName)
+		default:
+			// v0.14.0 fell back to the key file here; keep that for existing
+			// installs (the registry check below still catches a different key).
+			logger.Warn("policy signing key env var is unset or empty; using the key file", "env", k.envName, "path", k.path)
+		}
+	}
+	if key == nil {
+		b, err := os.ReadFile(k.path)
+		switch {
+		case err == nil:
+			if key, err = parsePEMKey(b, k.alg); err != nil {
+				return nil, "", fmt.Errorf("policy %s signing key %s: %w", k.label, k.path, err)
+			}
+		case errors.Is(err, os.ErrNotExist):
+			if checked {
+				if err := k.mayGenerate(); err != nil {
+					return nil, "", err
+				}
+			}
+			if key, err = loadOrCreateKeyFile(k.path, k.alg); err != nil {
+				return nil, "", fmt.Errorf("policy %s signing key %s: %w", k.label, k.path, err)
+			}
+			logger.Warn("generated a NEW policy signing key; back it up", "algorithm", k.alg, "path", k.path, "key_id", keyIDOf(key))
+		default:
+			return nil, "", fmt.Errorf("read policy %s signing key %s: %w", k.label, k.path, err)
+		}
+	}
+	if !checked {
+		return key, "", nil
+	}
+	id := keyIDOf(key)
+	switch {
+	case k.active == nil:
+		if k.revKeyID != "" && k.revKeyID != id {
+			logger.Warn("policy signing key differs from the key of the latest stored revision (no registry entry yet)", "algorithm", k.alg, "key_id", id, "revision_key_id", k.revKeyID)
+		}
+		return key, "", nil
+	case k.active.KeyID == id:
+		return key, "", nil
+	case k.rotateFrom == k.active.KeyID:
+		return key, k.active.KeyID, nil
+	default:
+		return nil, "", fmt.Errorf("policy %s signing key mismatch: the configured key has key_id %s, but key_id %s has been in use since %s and gateways may pin it. "+
+			"Restore the original key (file %s or %s) from backup; or, to rotate on purpose, pin the new public key on every gateway first and set %s: %s",
+			k.label, id, k.active.KeyID, k.active.FirstUsedAt.Format(time.RFC3339), k.path, k.envOpt, k.rotateOpt, k.active.KeyID)
+	}
+}
+
+// mayGenerate refuses to create a key when one was already in use.
+func (k *keySpec) mayGenerate() error {
+	if k.active != nil && k.rotateFrom != k.active.KeyID {
+		return fmt.Errorf("policy %s signing key file %s is missing, but key_id %s has been in use since %s and gateways may pin it; refusing to generate a new key. "+
+			"Restore the file (or set %s) from backup; or, to rotate on purpose, pin the new public key on every gateway first and set %s: %s",
+			k.label, k.path, k.active.KeyID, k.active.FirstUsedAt.Format(time.RFC3339), k.envOpt, k.rotateOpt, k.active.KeyID)
+	}
+	if k.active == nil && k.revKeyID != "" {
+		return fmt.Errorf("policy %s signing key file %s is missing, but stored revisions were signed by key_id %s; refusing to generate a new key. "+
+			"Restore the file from backup; or, to replace the key on purpose, create one with exitward-cli policy-keygen and set %s",
+			k.label, k.path, k.revKeyID, k.pathOpt)
+	}
+	return nil
+}
+
+func keyIDOf(key any) string {
+	switch k := key.(type) {
+	case ed25519.PrivateKey:
+		return protocol.ExpectedKeyID(k.Public().(ed25519.PublicKey))
+	case *mldsa.PrivateKey:
+		return protocol.MLDSA65KeyID(k.PublicKey())
+	}
+	return ""
 }
 
 // Algorithm names accepted by GenerateKeyFile (exitward-cli policy-keygen).

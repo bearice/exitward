@@ -28,6 +28,7 @@ type staged struct {
 	env     protocol.AgentPolicyEnvelope
 	bundle  *protocol.AgentPolicyBundle
 	ruleset *Ruleset
+	check   protocol.SignatureCheck
 	created time.Time
 }
 
@@ -55,8 +56,12 @@ type Server struct {
 	blocked   bool
 	applied   applied
 	lastError string
-	stage     *staged
-	dns       dnsAllowState
+	// check is the signature check of the applied signed bundle (nil in
+	// bootstrap); lastRejection is the latest stage/commit rejection.
+	check         *protocol.SignatureCheck
+	lastRejection string
+	stage         *staged
+	dns           dnsAllowState
 }
 
 // NewServer builds a helper server from a validated config.
@@ -91,36 +96,45 @@ func (s *Server) statusLocked() protocol.NFTHelperStatus {
 	if s.cfg.DryRun {
 		mode = ModeDryRun
 	}
-	return protocol.NFTHelperStatus{AppliedRevision: s.applied.revision, AppliedStateVersion: s.applied.stateVersion,
+	st := protocol.NFTHelperStatus{AppliedRevision: s.applied.revision, AppliedStateVersion: s.applied.stateVersion,
 		RulesetSHA256: s.applied.rulesetSHA, BundleSHA256: s.applied.bundleSHA, Mode: mode, LastError: s.lastError,
-		DNSAllowActive: len(s.dns.live), SignatureMode: string(s.trust.Mode())}
+		DNSAllowActive: len(s.dns.live), SignatureMode: string(s.trust.Mode()),
+		TrustedMLDSA65KeyIDs: s.trust.MLDSA65KeyIDs(), LastRejection: s.lastRejection}
+	if s.check != nil {
+		ok := s.check.MLDSA65Verified()
+		st.MLDSA65Verified = &ok
+		st.MLDSA65KeyID = s.check.MLDSA65KeyID
+		st.MLDSA65Error = s.check.MLDSA65Error
+	}
+	return st
 }
 
 // verifyStored checks a persisted envelope's signature and canonical form at
-// its own issue time; freshness is decided separately by the caller. It uses
-// the Ed25519-only floor trust so a high-water mark written before ML-DSA was
-// required still protects against rollback; enforceable additionally reports
-// whether the envelope passes the full configured trust.
-func (s *Server) verifyStored(env protocol.AgentPolicyEnvelope) (b *protocol.AgentPolicyBundle, enforceable bool, err error) {
+// its own issue time; freshness is decided separately by the caller. err is
+// set when the envelope does not verify even under the Ed25519-only floor
+// trust (a corrupt or foreign mark). enforceable reports whether it passes the
+// full configured trust; in ed25519+mldsa65 mode a floor-only (Ed25519-only)
+// envelope is a legacy mark written before the switch.
+func (s *Server) verifyStored(env protocol.AgentPolicyEnvelope) (b *protocol.AgentPolicyBundle, chk protocol.SignatureCheck, enforceable bool, err error) {
 	var issued struct {
 		IssuedAt string `json:"issued_at"`
 	}
 	if err := json.Unmarshal(env.PayloadJSON, &issued); err != nil {
-		return nil, false, err
+		return nil, chk, false, err
 	}
 	at, err := time.Parse(time.RFC3339Nano, issued.IssuedAt)
 	if err != nil {
-		return nil, false, err
+		return nil, chk, false, err
 	}
 	b, err = s.trust.FloorOnly().VerifyAgentPolicyEnvelope(env, at, s.skew)
 	if err != nil {
-		return nil, false, err
+		return nil, chk, false, err
 	}
 	if b.NetworkID != s.cfg.NetworkID {
-		return nil, false, errors.New("stored policy network_id does not match helper network_id")
+		return nil, chk, false, errors.New("stored policy network_id does not match helper network_id")
 	}
-	_, fullErr := s.trust.VerifyAgentPolicyEnvelope(env, at, s.skew)
-	return b, fullErr == nil, nil
+	_, chk, fullErr := s.trust.VerifyAgentPolicyEnvelopeDetail(env, at, s.skew)
+	return b, chk, fullErr == nil, nil
 }
 
 // Start performs the cold-start sequence: restore a still-valid signed bundle
@@ -132,6 +146,7 @@ func (s *Server) Start(ctx context.Context) error {
 	now := s.now()
 	var cached *protocol.AgentPolicyBundle
 	var cachedEnv protocol.AgentPolicyEnvelope
+	var cachedChk protocol.SignatureCheck
 	raw, err := os.ReadFile(s.cfg.HWMPath)
 	switch {
 	case errors.Is(err, os.ErrNotExist):
@@ -144,10 +159,21 @@ func (s *Server) Start(ctx context.Context) error {
 			s.lastError = "helper high-water mark corrupt; manual reset required"
 			break
 		}
-		b, enforceable, verr := s.verifyStored(cachedEnv)
+		b, chk, enforceable, verr := s.verifyStored(cachedEnv)
 		if verr != nil {
 			s.blocked = true
 			s.lastError = "helper high-water mark invalid (" + verr.Error() + "); manual reset required"
+			break
+		}
+		if !enforceable {
+			// A mark that only an Ed25519 signature vouches for, under a
+			// mode that requires ML-DSA-65 as well. It is not trusted as the
+			// rollback floor: a mark forged with a compromised Ed25519 key
+			// before the switch would otherwise lock out real policy for
+			// good. The next dual-signed bundle the agent stages becomes the
+			// floor. See docs/POLICY_SIGNING.md for the residual replay window.
+			s.logger.Warn("ignoring Ed25519-only helper high-water mark under dual signature mode", "revision", b.PolicyRevision, "mldsa65_error", chk.MLDSA65Error)
+			s.lastError = "helper high-water mark (revision " + fmt.Sprint(b.PolicyRevision) + ") is not signed with ML-DSA-65 and signature_mode is " + string(s.trust.Mode()) + "; ignored it, strict bootstrap loaded until the agent stages a dual-signed bundle, which becomes the new rollback floor"
 			break
 		}
 		h := highWaterOf(b, cachedEnv.SHA256)
@@ -155,14 +181,13 @@ func (s *Server) Start(ctx context.Context) error {
 		issued, _ := time.Parse(time.RFC3339Nano, b.IssuedAt)
 		until, _ := time.Parse(time.RFC3339Nano, b.ValidUntil)
 		switch {
-		case !enforceable:
-			s.lastError = "cached policy lacks a signature required by signature_mode " + string(s.trust.Mode()) + "; strict bootstrap loaded until the agent stages a fresh bundle"
 		case issued.After(now.Add(s.skew)):
 			s.lastError = "cached policy issued in the future (clock rollback?); strict bootstrap loaded"
 		case !until.After(now):
 			s.lastError = "cached policy expired; strict bootstrap loaded"
 		default:
 			cached = b
+			cachedChk = chk
 		}
 	}
 	if cached != nil {
@@ -173,6 +198,7 @@ func (s *Server) Start(ctx context.Context) error {
 		if rerr == nil {
 			until, _ := time.Parse(time.RFC3339Nano, cached.ValidUntil)
 			s.applied = applied{revision: cached.PolicyRevision, stateVersion: cached.StateVersion, rulesetSHA: rs.SHA256, bundleSHA: cachedEnv.SHA256, mode: ModeActive, validUntil: until}
+			s.check = &cachedChk
 			s.lastError = ""
 			s.logger.Info("restored cached signed policy", "revision", cached.PolicyRevision, "ruleset_sha256", rs.SHA256)
 			return nil
@@ -184,6 +210,7 @@ func (s *Server) Start(ctx context.Context) error {
 
 func (s *Server) loadBootstrapLocked(ctx context.Context) error {
 	s.deactivateDNSLocked()
+	s.check = nil
 	rs := RenderBootstrap(s.rc)
 	if err := s.applyLocked(ctx, rs); err != nil {
 		s.lastError = "apply strict bootstrap failed: " + err.Error()
@@ -228,14 +255,15 @@ func reject(code int, err error) error { return &httpError{code: code, err: err}
 
 // Stage verifies an envelope independently, renders it, and (unless dry_run)
 // validates the script with `nft -c`. Nothing is applied.
-func (s *Server) Stage(ctx context.Context, env protocol.AgentPolicyEnvelope) (*protocol.NFTHelperStageResponse, error) {
+func (s *Server) Stage(ctx context.Context, env protocol.AgentPolicyEnvelope) (_ *protocol.NFTHelperStageResponse, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	defer func() { s.noteRejection("stage", err) }()
 	now := s.now()
 	if s.blocked {
 		return nil, reject(http.StatusConflict, errors.New("helper high-water mark unavailable; manual reset required"))
 	}
-	b, err := s.trust.VerifyAgentPolicyEnvelope(env, now, s.skew)
+	b, chk, err := s.trust.VerifyAgentPolicyEnvelopeDetail(env, now, s.skew)
 	if err != nil {
 		return nil, reject(http.StatusUnprocessableEntity, err)
 	}
@@ -259,16 +287,17 @@ func (s *Server) Stage(ctx context.Context, env protocol.AgentPolicyEnvelope) (*
 	if _, err := rand.Read(idb[:]); err != nil {
 		return nil, err
 	}
-	s.stage = &staged{id: hex.EncodeToString(idb[:]), env: env, bundle: b, ruleset: rs, created: now}
+	s.stage = &staged{id: hex.EncodeToString(idb[:]), env: env, bundle: b, ruleset: rs, check: chk, created: now}
 	return &protocol.NFTHelperStageResponse{StageID: s.stage.id, RulesetSHA256: rs.SHA256, BundleSHA256: env.SHA256,
 		PolicyRevision: b.PolicyRevision, StateVersion: b.StateVersion}, nil
 }
 
 // Commit applies exactly the staged ruleset identified by (stage_id,
 // ruleset_sha256) and advances the durable high-water mark.
-func (s *Server) Commit(ctx context.Context, req protocol.NFTHelperCommitRequest) (*protocol.NFTHelperStatus, error) {
+func (s *Server) Commit(ctx context.Context, req protocol.NFTHelperCommitRequest) (_ *protocol.NFTHelperStatus, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	defer func() { s.noteRejection("commit", err) }()
 	now := s.now()
 	st := s.stage
 	if st == nil || req.StageID == "" || req.StageID != st.id {
@@ -309,12 +338,24 @@ func (s *Server) Commit(ctx context.Context, req protocol.NFTHelperCommitRequest
 	until, _ := time.Parse(time.RFC3339Nano, st.bundle.ValidUntil)
 	s.applied = applied{revision: st.bundle.PolicyRevision, stateVersion: st.bundle.StateVersion, rulesetSHA: st.ruleset.SHA256,
 		bundleSHA: st.env.SHA256, mode: ModeActive, validUntil: until}
+	chk := st.check
+	s.check = &chk
 	s.lastError = ""
 	s.stage = nil
 	s.logger.Info("policy committed", "revision", st.bundle.PolicyRevision, "state_version", st.bundle.StateVersion,
 		"ruleset_sha256", st.ruleset.SHA256, "dry_run", s.cfg.DryRun)
 	st2 := s.statusLocked()
 	return &st2, nil
+}
+
+// noteRejection records a stage/commit rejection for status. Only verdicts
+// on the request (4xx) count; internal failures already set lastError.
+func (s *Server) noteRejection(op string, err error) {
+	var he *httpError
+	if err != nil && errors.As(err, &he) {
+		s.lastRejection = s.now().Format(time.RFC3339) + " " + op + ": " + err.Error()
+		s.logger.Warn("policy "+op+" rejected", "err", err)
+	}
 }
 
 // Handler serves the helper HTTP-over-unix API.

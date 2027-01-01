@@ -126,9 +126,11 @@ func (s *PolicySyncer) highWaterPath() string { return s.cfg.CachePath + ".hwm" 
 
 // storedPolicy is a persisted envelope that verified under the Ed25519-only
 // floor trust. enforceable reports whether it also passes the configured
-// trust; only then may it become the current policy. A floor-only copy (for
-// example written before signature_mode required ML-DSA-65) still raises the
-// rollback high-water mark, so a setting change never lowers or loses it.
+// trust; only then may it become the current policy or the rollback
+// high-water mark. A floor-only copy under ed25519+mldsa65 mode is a legacy
+// mark written before the switch: it is ignored rather than trusted, because
+// a mark forged with a compromised Ed25519 key would otherwise lock out real
+// policy for good (docs/POLICY_SIGNING.md describes the residual window).
 type storedPolicy struct {
 	bundle      *protocol.AgentPolicyBundle
 	hwm         policyHighWater
@@ -194,10 +196,14 @@ func (s *PolicySyncer) LoadCache() error {
 	}
 	var sideEnv protocol.AgentPolicyEnvelope
 	var sideH policyHighWater
-	sideValid := false
+	sideValid, legacy := false, false
 	if sideErr == nil && json.Unmarshal(sideRaw, &sideEnv) == nil {
 		if sp, err := s.verifyStored(sideEnv); err == nil {
-			sideH, sideValid = sp.hwm, true
+			if sp.enforceable {
+				sideH, sideValid = sp.hwm, true
+			} else {
+				legacy = true
+			}
 		}
 	}
 	var saved policyCacheFile
@@ -207,8 +213,23 @@ func (s *PolicySyncer) LoadCache() error {
 	if cacheErr == nil && json.Unmarshal(cacheRaw, &saved) == nil {
 		sp, err := s.verifyStored(saved.Envelope)
 		if err == nil && sameHighWater(saved.HighWater, sp.hwm) {
-			cached, cacheH, cacheValid = sp, sp.hwm, true
+			if sp.enforceable {
+				cached, cacheH, cacheValid = sp, sp.hwm, true
+			} else {
+				legacy = true
+			}
 		}
+	}
+	if !sideValid && !cacheValid && legacy {
+		// Only Ed25519-only copies under a mode that also requires
+		// ML-DSA-65: start without a floor; the next dual-signed bundle
+		// fetched becomes it.
+		err := errors.New("stored policy and high-water mark are not signed with ML-DSA-65 and signature_mode is " + string(s.trust.Mode()) + "; ignored them, the next dual-signed bundle becomes the rollback floor")
+		s.mu.Lock()
+		s.status = "degraded"
+		s.lastError = err.Error()
+		s.mu.Unlock()
+		return err
 	}
 	if !sideValid && !cacheValid {
 		err := errors.New("policy cache and signed high-water mark unavailable or invalid; manual reset required")
@@ -246,17 +267,6 @@ func (s *PolicySyncer) LoadCache() error {
 		s.requireFresher = true
 		s.mu.Unlock()
 		s.setError(err)
-		return err
-	}
-	if !cached.enforceable {
-		// Signed by a pinned Ed25519 key but not acceptable under the
-		// configured signature_mode (e.g. no ML-DSA-65 signature yet). Keep
-		// the floor, enforce nothing from it, and fetch a fresh bundle.
-		err := errors.New("cached policy lacks a signature required by signature_mode " + string(s.trust.Mode()) + "; fresh bundle required")
-		s.mu.Lock()
-		s.status = "degraded"
-		s.lastError = err.Error()
-		s.mu.Unlock()
 		return err
 	}
 	if cached.expired {

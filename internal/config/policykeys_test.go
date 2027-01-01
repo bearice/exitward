@@ -71,6 +71,12 @@ func TestPolicySyncTrustRotationAndMLDSAFormats(t *testing.T) {
 		"missing ml file":     func(c *PolicySyncConfig) { c.MLDSA65PublicKeyFiles = []string{filepath.Join(dir, "nope")} },
 		"bad extra ed key":    func(c *PolicySyncConfig) { c.AdditionalPublicKeys = []string{"zz"} },
 		"ml file as ed extra": func(c *PolicySyncConfig) { c.AdditionalPublicKeyFiles = []string{mlPEM} },
+		"duplicate ed key": func(c *PolicySyncConfig) {
+			c.AdditionalPublicKeys = append(c.AdditionalPublicKeys, base64.StdEncoding.EncodeToString(pub))
+		},
+		"duplicate ml key (inline and file)": func(c *PolicySyncConfig) {
+			c.MLDSA65PublicKeys = append(c.MLDSA65PublicKeys, base64.StdEncoding.EncodeToString(k2.PublicKey().Bytes()))
+		},
 	}
 	for name, mut := range bad {
 		c := cfg.PolicySync
