@@ -51,7 +51,7 @@ func TestAgentPolicyEnvelopeSignatureAndRoundTrip(t *testing.T) {
 	if !bytes.Equal(decoded.PayloadJSON, env.PayloadJSON) {
 		t.Fatal("payload bytes changed across JSON round trip")
 	}
-	if _, err = VerifyAgentPolicyEnvelope(pub, decoded, now, 0); err != nil {
+	if _, err = mustEd25519Trust(t, pub).VerifyAgentPolicyEnvelope(decoded, now, 0); err != nil {
 		t.Fatal(err)
 	}
 	cases := map[string]AgentPolicyEnvelope{}
@@ -63,7 +63,7 @@ func TestAgentPolicyEnvelopeSignatureAndRoundTrip(t *testing.T) {
 	mutate.SignatureEd25519 = base64.StdEncoding.EncodeToString(make([]byte, ed25519.SignatureSize))
 	cases["signature"] = mutate
 	for label, v := range cases {
-		if _, err := VerifyAgentPolicyEnvelope(pub, v, now, 0); err == nil {
+		if _, err := mustEd25519Trust(t, pub).VerifyAgentPolicyEnvelope(v, now, 0); err == nil {
 			t.Fatalf("accepted %s tampering", label)
 		}
 	}
@@ -79,7 +79,7 @@ func TestAgentPolicyEnvelopeSignatureAndRoundTrip(t *testing.T) {
 		raw, _ := json.Marshal(copyB)
 		sum := sha256.Sum256(raw)
 		bad := AgentPolicyEnvelope{PayloadJSON: raw, SHA256: hex.EncodeToString(sum[:]), SignatureEd25519: base64.StdEncoding.EncodeToString(ed25519.Sign(priv, raw))}
-		if _, err := VerifyAgentPolicyEnvelope(pub, bad, now, 0); err == nil {
+		if _, err := mustEd25519Trust(t, pub).VerifyAgentPolicyEnvelope(bad, now, 0); err == nil {
 			t.Fatalf("accepted %s", label)
 		}
 	}
@@ -103,4 +103,13 @@ func TestAgentHealthPolicyFieldsAreOptional(t *testing.T) {
 	if decoded.PolicyStatus != "" || decoded.PolicyRevision != 0 {
 		t.Fatalf("old health decoded incorrectly: %+v", decoded)
 	}
+}
+
+func mustEd25519Trust(t testing.TB, pub ed25519.PublicKey) *PolicyTrust {
+	t.Helper()
+	tr, err := Ed25519Trust(pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tr
 }

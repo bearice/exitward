@@ -6,7 +6,6 @@ package nfthelper
 
 import (
 	"bytes"
-	"crypto/ed25519"
 	"errors"
 	"fmt"
 	"net/netip"
@@ -22,6 +21,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/bearice/exitward/internal/config"
+	"github.com/bearice/exitward/internal/protocol"
 )
 
 const (
@@ -44,10 +44,14 @@ type Config struct {
 	AllowedUID *int   `yaml:"allowed_uid"`
 	AllowedGID *int   `yaml:"allowed_gid"`
 
-	PublicKey       string `yaml:"public_key"`
-	PublicKeyFile   string `yaml:"public_key_file"`
-	MaxClockSkewSec int    `yaml:"max_clock_skew_sec"`
-	maxClockSkewSet bool
+	PublicKey     string `yaml:"public_key"`
+	PublicKeyFile string `yaml:"public_key_file"`
+	// PolicyKeys (additional_public_keys, mldsa65_public_keys,
+	// signature_mode, ...) is decided by this privileged helper's own config,
+	// never by anything the agent sends.
+	config.PolicyKeys `yaml:",inline"`
+	MaxClockSkewSec   int `yaml:"max_clock_skew_sec"`
+	maxClockSkewSet   bool
 
 	HWMPath       string `yaml:"hwm_path"`
 	NFTPath       string `yaml:"nft_path"`
@@ -156,12 +160,21 @@ func checkKnownKeys(node *yaml.Node, t reflect.Type) error {
 		return nil
 	}
 	fields := map[string]reflect.Type{}
-	for i := 0; i < t.NumField(); i++ {
-		f := t.Field(i)
-		if tag := strings.Split(f.Tag.Get("yaml"), ",")[0]; tag != "" && tag != "-" {
-			fields[tag] = f.Type
+	var collect func(t reflect.Type)
+	collect = func(t reflect.Type) {
+		for i := 0; i < t.NumField(); i++ {
+			f := t.Field(i)
+			parts := strings.Split(f.Tag.Get("yaml"), ",")
+			if len(parts) > 1 && parts[1] == "inline" && f.Type.Kind() == reflect.Struct {
+				collect(f.Type)
+				continue
+			}
+			if tag := parts[0]; tag != "" && tag != "-" {
+				fields[tag] = f.Type
+			}
 		}
 	}
+	collect(t)
 	for i := 0; i+1 < len(node.Content); i += 2 {
 		key := node.Content[i].Value
 		ft, ok := fields[key]
@@ -254,9 +267,10 @@ func (c Config) ParseSocketMode() (os.FileMode, error) {
 	return os.FileMode(m), nil
 }
 
-// ParsePublicKey accepts the same pinned key formats as agent policy_sync.
-func (c Config) ParsePublicKey() (ed25519.PublicKey, error) {
-	return config.PolicySyncConfig{PublicKey: c.PublicKey, PublicKeyFile: c.PublicKeyFile}.ParsePublicKey()
+// ParseTrust accepts the same pinned key formats and settings as agent
+// policy_sync.
+func (c Config) ParseTrust() (*protocol.PolicyTrust, error) {
+	return config.PolicySyncConfig{PublicKey: c.PublicKey, PublicKeyFile: c.PublicKeyFile, PolicyKeys: c.PolicyKeys}.ParseTrust()
 }
 
 // ValidateFwmark enforces strict masked mark ownership: the mask must own at
@@ -294,7 +308,7 @@ func (c *Config) Validate() error {
 	if (c.AllowedUID != nil && *c.AllowedUID < 0) || (c.AllowedGID != nil && *c.AllowedGID < 0) {
 		return errors.New("allowed_uid and allowed_gid must be >= 0")
 	}
-	if _, err := c.ParsePublicKey(); err != nil {
+	if _, err := c.ParseTrust(); err != nil {
 		return err
 	}
 	if c.MaxClockSkewSec < 0 {

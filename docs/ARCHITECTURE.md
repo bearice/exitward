@@ -444,6 +444,7 @@ Status of the Phase 2 slice. Every approval/grant produces **desired policy only
 - [x] Ed25519-signed `policy_revisions` (`exitward.policy.v1`, `enforcement: desired_only`) written only when effective content changes, plus `policy_outbox`; the relay re-verifies digest + signature before marking an entry published.
 - [x] Expiry reaper: marks elapsed temporary rules expired and publishes a revision only when effective content changed; idle ticks emit nothing.
 - [x] Signing key from `policy.signing_key_env`, `policy.signing_key_path`, or auto-generated `policy_signing_ed25519.pem` (`0600`) in the data directory.
+- [x] Dual signatures: every revision and agent bundle is also signed with ML-DSA-65 (`policy_signing_mldsa65.pem`, same loading rules); verifiers pin several keys per algorithm and choose `signature_mode: ed25519 | ed25519+mldsa65`. See [POLICY_SIGNING.md](POLICY_SIGNING.md).
 
 **Enrichment, detection, triage, export**
 - [x] SSRF-hardened RDAP enricher (`enrichment.enabled: false` by default): https only, dial-time address guard (loopback/private/link-local/CGNAT/ULA/documentation/NAT64), no ambient proxy, ≤3 https redirects, byte cap, timeouts, bounded worker pool + queue, single-flight, negative cache, forced-refresh cooldown. Domain age below `nrd_days` raises `newly_registered_domain`.

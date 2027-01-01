@@ -239,7 +239,7 @@ triage:
   #     reason: "P2P peer range"
 
 # Phase 2 policy control plane. Writes are transactional, idempotent, audited,
-# and produce Ed25519-signed revisions only on effective change. Revisions are
+# and produce Ed25519 + ML-DSA-65 signed revisions only on effective change. Revisions are
 # desired policy only: enforcement activates in Phase 3.
 policy:
   # Key resolution: signing_key_env (base64/hex 32-byte seed) > signing_key_path
@@ -247,6 +247,11 @@ policy:
   # When data_dir is empty, the directory of the SQLite database is used.
   signing_key_path: ""
   signing_key_env: ""
+  # ML-DSA-65 key, same resolution: mldsa65_signing_key_env (base64/hex 32-byte
+  # seed) > mldsa65_signing_key_path (PKCS#8 PEM) > auto-generated
+  # <data_dir>/policy_signing_mldsa65.pem (0600). See docs/POLICY_SIGNING.md.
+  mldsa65_signing_key_path: ""
+  mldsa65_signing_key_env: ""
   data_dir: ""
   max_temp_ttl_sec: 86400        # per-grant TTL ceiling
   max_renewal_window_sec: 259200 # aggregate renewal lifetime per (host, domain, proto, port)

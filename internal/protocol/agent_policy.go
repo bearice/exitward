@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"crypto/sha256"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -20,6 +19,25 @@ type AgentPolicyEnvelope struct {
 	PayloadJSON      json.RawMessage `json:"payload_json"`
 	SHA256           string          `json:"sha256"`
 	SignatureEd25519 string          `json:"signature_ed25519"`
+	// SignatureMLDSA65 is a base64 ML-DSA-65 signature (context
+	// MLDSA65ContextAgentPolicy) over the same payload_json bytes, and
+	// MLDSA65KeyID names the signing key. Both live outside payload_json so
+	// v0.14.0 verifiers, which require canonical payload bytes, keep
+	// accepting the bundle; omitempty keeps legacy envelopes byte-identical
+	// for v0.14.0 nft-helpers, which reject unknown fields.
+	SignatureMLDSA65 string `json:"signature_mldsa65,omitempty"`
+	MLDSA65KeyID     string `json:"mldsa65_key_id,omitempty"`
+}
+
+// WithoutMLDSA65 returns the envelope as a v0.14.0 peer understands it.
+func (e AgentPolicyEnvelope) WithoutMLDSA65() AgentPolicyEnvelope {
+	e.SignatureMLDSA65, e.MLDSA65KeyID = "", ""
+	return e
+}
+
+// HasMLDSA65 reports whether the envelope carries ML-DSA-65 fields.
+func (e AgentPolicyEnvelope) HasMLDSA65() bool {
+	return e.SignatureMLDSA65 != "" || e.MLDSA65KeyID != ""
 }
 
 type AgentPolicyBundle struct {
@@ -97,27 +115,46 @@ func ExpectedKeyID(pub ed25519.PublicKey) string {
 	return hex.EncodeToString(sum[:8])
 }
 
-func VerifyAgentPolicyEnvelope(pub ed25519.PublicKey, env AgentPolicyEnvelope, now time.Time, maxClockSkew time.Duration) (*AgentPolicyBundle, error) {
-	if len(pub) != ed25519.PublicKeySize {
-		return nil, errors.New("invalid ed25519 public key size")
+// VerifyAgentPolicyEnvelope is the one verification path for agent policy
+// bundles. It checks the payload digest, the signatures required by the trust
+// (each over the exact payload bytes), canonical form, content digests, the
+// mandatory-deny projection and the validity window.
+func (t *PolicyTrust) VerifyAgentPolicyEnvelope(env AgentPolicyEnvelope, now time.Time, maxClockSkew time.Duration) (*AgentPolicyBundle, error) {
+	b, _, err := t.VerifyAgentPolicyEnvelopeDetail(env, now, maxClockSkew)
+	return b, err
+}
+
+// VerifyAgentPolicyEnvelopeDetail also reports which pinned keys verified.
+func (t *PolicyTrust) VerifyAgentPolicyEnvelopeDetail(env AgentPolicyEnvelope, now time.Time, maxClockSkew time.Duration) (*AgentPolicyBundle, SignatureCheck, error) {
+	var chk SignatureCheck
+	if t == nil {
+		return nil, chk, errors.New("no policy trust configured")
 	}
 	sum := sha256.Sum256(env.PayloadJSON)
 	if hex.EncodeToString(sum[:]) != env.SHA256 {
-		return nil, errors.New("agent policy payload sha256 mismatch")
+		return nil, chk, errors.New("agent policy payload sha256 mismatch")
 	}
-	sig, err := base64.StdEncoding.DecodeString(env.SignatureEd25519)
+	var kid struct {
+		KeyID string `json:"key_id"`
+	}
+	if err := json.Unmarshal(env.PayloadJSON, &kid); err != nil {
+		return nil, chk, fmt.Errorf("decode bundle: %w", err)
+	}
+	chk, err := t.VerifySignatures(env.PayloadJSON, kid.KeyID, env.SignatureEd25519, env.MLDSA65KeyID, env.SignatureMLDSA65, MLDSA65ContextAgentPolicy)
 	if err != nil {
-		return nil, fmt.Errorf("decode signature: %w", err)
+		return nil, chk, fmt.Errorf("agent policy signature verification failed: %w", err)
 	}
-	if !ed25519.Verify(pub, env.PayloadJSON, sig) {
-		return nil, errors.New("agent policy signature verification failed")
-	}
+	b, err := checkAgentPolicyPayload(env.PayloadJSON, chk.Ed25519KeyID, now, maxClockSkew)
+	return b, chk, err
+}
+
+func checkAgentPolicyPayload(payload []byte, keyID string, now time.Time, maxClockSkew time.Duration) (*AgentPolicyBundle, error) {
 	var b AgentPolicyBundle
-	if err := json.Unmarshal(env.PayloadJSON, &b); err != nil {
+	if err := json.Unmarshal(payload, &b); err != nil {
 		return nil, fmt.Errorf("decode bundle: %w", err)
 	}
 	canonical, err := json.Marshal(b)
-	if err != nil || !bytes.Equal(canonical, env.PayloadJSON) {
+	if err != nil || !bytes.Equal(canonical, payload) {
 		return nil, errors.New("agent policy payload is not canonical JSON")
 	}
 	if b.AgentID == "" || b.NetworkID == "" {
@@ -126,7 +163,7 @@ func VerifyAgentPolicyEnvelope(pub ed25519.PublicKey, env AgentPolicyEnvelope, n
 	if b.Content.Hosts == nil || b.Content.AddressBindings == nil || b.Content.CIDRBindings == nil || b.Content.Rules == nil || b.Content.MandatoryDenies == nil {
 		return nil, errors.New("agent policy content arrays must be present")
 	}
-	if b.KeyID != ExpectedKeyID(pub) {
+	if b.KeyID != keyID {
 		return nil, errors.New("agent policy key_id mismatch")
 	}
 	if b.SchemaVersion != AgentPolicySchemaV1 {

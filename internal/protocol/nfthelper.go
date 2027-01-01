@@ -28,6 +28,9 @@ type NFTHelperStatus struct {
 	LastError           string `json:"last_error,omitempty"`
 	// DNSAllowActive counts live dynamic dns_allow set elements (Phase 4).
 	DNSAllowActive int `json:"dns_allow_active,omitempty"`
+	// SignatureMode is the helper's own configured policy signature mode
+	// ("ed25519" or "ed25519+mldsa65"). Empty from v0.14.0 helpers.
+	SignatureMode string `json:"signature_mode,omitempty"`
 }
 
 type NFTHelperStageResponse struct {

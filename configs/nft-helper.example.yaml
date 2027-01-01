@@ -12,6 +12,12 @@ allowed_gid: 990             # gid shared with exitward-agent
 # Pinned Ed25519 policy key: same formats as the agent's policy_sync block.
 public_key: "<base64 or hex Ed25519 public key>"
 # public_key_file: "/etc/exitward/policy-public.pem"
+# Dual signatures and rotation: same keys as the agent policy_sync block, but
+# decided by this file only (docs/POLICY_SIGNING.md). Omitted = Ed25519 only.
+# additional_public_keys: ["<Ed25519 key>"]
+# mldsa65_public_keys: ["<base64 raw ML-DSA-65 key>"]
+# mldsa65_public_key_files: ["/etc/exitward/policy-mldsa65.pem"]
+# signature_mode: ed25519            # or ed25519+mldsa65
 max_clock_skew_sec: 300
 
 # Signed high-water envelope sidecar (0600, atomic + fsynced). If it is

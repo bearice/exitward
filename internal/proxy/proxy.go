@@ -103,7 +103,10 @@ const (
 type Options struct {
 	// Protocol selects the TLS-SNI proxy (default) or the opt-in HTTP/1.x
 	// origin-form proxy. Both share the same pre-dial authorization.
-	Protocol         string
+	Protocol string
+	// Trust is the pinned policy trust (keys + signature mode). PublicKey is
+	// the legacy shorthand for an Ed25519-only trust with one key.
+	Trust            *protocol.PolicyTrust
 	PublicKey        ed25519.PublicKey
 	MaxClockSkew     time.Duration
 	DNSMode          string
@@ -243,9 +246,11 @@ func (s *Server) EvictDisallowed(now time.Time) int {
 
 // NewServer validates options and returns an idle server.
 func NewServer(opts Options) (*Server, error) {
-	if len(opts.PublicKey) != ed25519.PublicKeySize {
-		return nil, errors.New("proxy: pinned ed25519 public key required")
+	trust, err := protocol.ResolveTrust(opts.Trust, opts.PublicKey)
+	if err != nil {
+		return nil, fmt.Errorf("proxy: %w", err)
 	}
+	opts.Trust = trust
 	if opts.Resolver == nil {
 		return nil, errors.New("proxy: resolver required")
 	}
@@ -313,7 +318,7 @@ func cleanDialer(timeout time.Duration) DialFunc {
 // equivocation are refused. It returns the active bundle digest.
 func (s *Server) ActivateEnvelope(env protocol.AgentPolicyEnvelope) (string, error) {
 	now := s.opts.Now()
-	b, err := protocol.VerifyAgentPolicyEnvelope(s.opts.PublicKey, env, now, s.opts.MaxClockSkew)
+	b, err := s.opts.Trust.VerifyAgentPolicyEnvelope(env, now, s.opts.MaxClockSkew)
 	if err != nil {
 		return s.ActiveBundleSHA256(), err
 	}

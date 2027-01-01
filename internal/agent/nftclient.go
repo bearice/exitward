@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -32,7 +33,9 @@ type NFTClient struct {
 	status    string
 	lastError string
 	installed int64
-	acked     int64
+	// helperSigMode is the helper-reported signature_mode ("" from v0.14.0).
+	helperSigMode string
+	acked         int64
 
 	evictor *FlowEvictor
 }
@@ -113,15 +116,35 @@ func (c *NFTClient) HelperStatus(ctx context.Context) (*protocol.NFTHelperStatus
 
 // Stage sends env to the helper's /v1/stage and checks the helper staged
 // exactly this bundle. Nothing is applied until Commit.
+//
+// A v0.14.0 helper decodes stage requests strictly and rejects the ML-DSA-65
+// envelope fields as unknown. That happens during a NixOS switch that restarts
+// the agent before the helper; the agent then retries once with the legacy
+// envelope (same payload, same Ed25519 signature). This cannot downgrade a new
+// helper: a new helper never reports these fields as unknown, and in
+// ed25519+mldsa65 mode it rejects an envelope without them on its own config.
 func (c *NFTClient) Stage(ctx context.Context, env protocol.AgentPolicyEnvelope) (*protocol.NFTHelperStageResponse, error) {
 	var stage protocol.NFTHelperStageResponse
-	if err := c.do(ctx, http.MethodPost, protocol.NFTHelperStagePath, env, &stage); err != nil {
+	err := c.do(ctx, http.MethodPost, protocol.NFTHelperStagePath, env, &stage)
+	if err != nil && env.HasMLDSA65() && legacyHelperRejectedMLDSA(err) {
+		stage = protocol.NFTHelperStageResponse{}
+		err = c.do(ctx, http.MethodPost, protocol.NFTHelperStagePath, env.WithoutMLDSA65(), &stage)
+	}
+	if err != nil {
 		return nil, err
 	}
 	if stage.BundleSHA256 != env.SHA256 || stage.StageID == "" || stage.RulesetSHA256 == "" {
 		return nil, errors.New("nft helper stage response does not match pushed bundle")
 	}
 	return &stage, nil
+}
+
+// legacyHelperRejectedMLDSA matches the strict-decoder error a v0.14.0 helper
+// returns for the ML-DSA-65 envelope fields (HTTP 400, `unknown field`).
+func legacyHelperRejectedMLDSA(err error) bool {
+	msg := err.Error()
+	return strings.Contains(msg, "HTTP 400") && strings.Contains(msg, "unknown field") &&
+		(strings.Contains(msg, `"signature_mldsa65"`) || strings.Contains(msg, `"mldsa65_key_id"`))
 }
 
 // Commit applies a previously staged ruleset, verifying the helper
@@ -209,6 +232,7 @@ func (c *NFTClient) record(st *protocol.NFTHelperStatus, status string, err erro
 	}
 	if st != nil {
 		c.installed = st.AppliedRevision
+		c.helperSigMode = st.SignatureMode
 	}
 }
 
@@ -216,7 +240,17 @@ func (c *NFTClient) record(st *protocol.NFTHelperStatus, status string, err erro
 func (c *NFTClient) Adapter() protocol.Adapter {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	return protocol.Adapter{Name: "nft_helper", Status: c.status, LastError: c.lastError}
+	a := protocol.Adapter{Name: "nft_helper", Status: c.status, LastError: c.lastError}
+	if c.helperSigMode != "" {
+		// The helper decides from its own config; surface it so operators
+		// can confirm the privileged verifier's mode, not just the agent's.
+		v := int64(0)
+		if c.helperSigMode == string(protocol.SignatureModeDual) {
+			v = 1
+		}
+		a.Counters = map[string]int64{"signature_requires_mldsa65": v}
+	}
+	return a
 }
 
 // Revisions returns (installed, acked) policy revisions.

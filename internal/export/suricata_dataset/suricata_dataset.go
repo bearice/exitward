@@ -93,7 +93,10 @@ type Canary interface {
 
 // Options configures an Exporter.
 type Options struct {
-	Dir          string
+	Dir string
+	// Trust is the pinned policy trust; PublicKey is the legacy
+	// Ed25519-only shorthand.
+	Trust        *protocol.PolicyTrust
 	PublicKey    ed25519.PublicKey
 	MaxClockSkew time.Duration
 	Reloader     Reloader // nil: no reload (Suricata picks files up on its own restart)
@@ -125,9 +128,11 @@ func New(opts Options) (*Exporter, error) {
 	if !filepath.IsAbs(opts.Dir) {
 		return nil, errors.New("suricata_dataset: dir must be absolute")
 	}
-	if len(opts.PublicKey) != ed25519.PublicKeySize {
-		return nil, errors.New("suricata_dataset: pinned ed25519 public key required")
+	trust, err := protocol.ResolveTrust(opts.Trust, opts.PublicKey)
+	if err != nil {
+		return nil, fmt.Errorf("suricata_dataset: %w", err)
 	}
+	opts.Trust = trust
 	if opts.Canary == nil {
 		opts.Canary = FileCanary{}
 	}
@@ -259,7 +264,7 @@ func (x *Exporter) Export(ctx context.Context, env protocol.AgentPolicyEnvelope)
 
 func (x *Exporter) export(ctx context.Context, env protocol.AgentPolicyEnvelope) error {
 	now := x.opts.Now()
-	b, err := globaldeny.VerifyEnvelope(x.opts.PublicKey, env, now, x.opts.MaxClockSkew)
+	b, err := globaldeny.VerifyEnvelope(x.opts.Trust, env, now, x.opts.MaxClockSkew)
 	if err != nil {
 		return fmt.Errorf("suricata_dataset: %w", err)
 	}

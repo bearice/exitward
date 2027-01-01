@@ -254,12 +254,7 @@ func main() {
 	// the generation, bounded and off the reconcile path.
 	var evictor *agent.FlowEvictor
 	if cfg.Enforcement.EvictOnPolicyChange && nftClient != nil {
-		pub, err := cfg.PolicySync.ParsePublicKey()
-		if err != nil {
-			logger.Error("init flow evictor failed", "err", err)
-			os.Exit(1)
-		}
-		eo := agent.EvictorOptions{PublicKey: pub, MaxClockSkew: time.Duration(cfg.PolicySync.MaxClockSkewSec) * time.Second,
+		eo := agent.EvictorOptions{Trust: policySyncer.Trust(), MaxClockSkew: time.Duration(cfg.PolicySync.MaxClockSkewSec) * time.Second,
 			MaxPerRun: cfg.Enforcement.EvictMaxPerRun, Logger: logger}
 		if flowTable != nil {
 			eo.Deleter, eo.Table = conntrack.NewDeleter(), flowTable
@@ -283,14 +278,10 @@ func main() {
 	var datasetExporter *suricatadataset.Exporter
 	var rpzExporter *dnsrpz.Exporter
 	if policySyncer != nil && (cfg.Export.SuricataDataset.Enabled || cfg.Export.DNSRPZ.Enabled) {
-		pub, err := cfg.PolicySync.ParsePublicKey()
-		if err != nil {
-			logger.Error("init exporters failed", "err", err)
-			os.Exit(1)
-		}
+		trust := policySyncer.Trust()
 		skew := time.Duration(cfg.PolicySync.MaxClockSkewSec) * time.Second
 		if c := cfg.Export.SuricataDataset; c.Enabled {
-			o := suricatadataset.Options{Dir: c.Dir, PublicKey: pub, MaxClockSkew: skew, Logger: logger}
+			o := suricatadataset.Options{Dir: c.Dir, Trust: trust, MaxClockSkew: skew, Logger: logger}
 			if c.ReloadSocket != "" {
 				o.Reloader = suricatadataset.SocketReloader{Path: c.ReloadSocket, Timeout: time.Duration(c.ReloadTimeoutSec) * time.Second}
 			}
@@ -306,7 +297,7 @@ func main() {
 		}
 		if c := cfg.Export.DNSRPZ; c.Enabled {
 			if rpzExporter, err = dnsrpz.New(dnsrpz.Options{Path: c.Path, StatePath: c.StatePath, Zone: c.Zone, TTL: c.TTL,
-				PublicKey: pub, MaxClockSkew: skew, Logger: logger}); err != nil {
+				Trust: trust, MaxClockSkew: skew, Logger: logger}); err != nil {
 				logger.Error("init dns rpz exporter failed", "err", err)
 				os.Exit(1)
 			}

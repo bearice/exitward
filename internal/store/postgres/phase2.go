@@ -327,11 +327,11 @@ func (p *policyTx) InsertAudit(ctx context.Context, a store.PolicyAuditRecord) e
 	return err
 }
 
-const pgRevisionCols = "network_id, revision, state_version, content_sha256, sha256, signature_ed25519, key_id, payload_json, issued_at, valid_until"
+const pgRevisionCols = "network_id, revision, state_version, content_sha256, sha256, signature_ed25519, key_id, payload_json, issued_at, valid_until, signature_mldsa65, mldsa65_key_id"
 
 func scanPGRevision(sc interface{ Scan(...any) error }) (*store.PolicyRevisionRecord, error) {
 	var r store.PolicyRevisionRecord
-	if err := sc.Scan(&r.NetworkID, &r.Revision, &r.StateVersion, &r.ContentSHA256, &r.SHA256, &r.SignatureEd25519, &r.KeyID, &r.PayloadJSON, &r.IssuedAt, &r.ValidUntil); err != nil {
+	if err := sc.Scan(&r.NetworkID, &r.Revision, &r.StateVersion, &r.ContentSHA256, &r.SHA256, &r.SignatureEd25519, &r.KeyID, &r.PayloadJSON, &r.IssuedAt, &r.ValidUntil, &r.SignatureMLDSA65, &r.MLDSA65KeyID); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, store.ErrNotFound
 		}
@@ -348,9 +348,9 @@ func (p *policyTx) LatestRevision(ctx context.Context, networkID string) (*store
 
 func (p *policyTx) InsertRevision(ctx context.Context, r store.PolicyRevisionRecord) error {
 	_, err := p.tx.Exec(ctx, `
-		INSERT INTO policy_revisions (`+pgRevisionCols+`) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+		INSERT INTO policy_revisions (`+pgRevisionCols+`) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
 		r.NetworkID, r.Revision, r.StateVersion, r.ContentSHA256, r.SHA256, r.SignatureEd25519, r.KeyID, r.PayloadJSON,
-		r.IssuedAt.UTC(), r.ValidUntil.UTC())
+		r.IssuedAt.UTC(), r.ValidUntil.UTC(), r.SignatureMLDSA65, r.MLDSA65KeyID)
 	return err
 }
 

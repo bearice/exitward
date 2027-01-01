@@ -2,7 +2,6 @@ package nfthelper
 
 import (
 	"context"
-	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -47,7 +46,7 @@ type Server struct {
 	mu        sync.Mutex
 	cfg       *Config
 	rc        RenderConfig
-	pub       ed25519.PublicKey
+	trust     *protocol.PolicyTrust
 	skew      time.Duration
 	runner    Runner
 	now       func() time.Time
@@ -66,14 +65,14 @@ func NewServer(cfg *Config, runner Runner, logger *slog.Logger) (*Server, error)
 	if err != nil {
 		return nil, err
 	}
-	pub, err := cfg.ParsePublicKey()
+	trust, err := cfg.ParseTrust()
 	if err != nil {
 		return nil, err
 	}
 	if logger == nil {
 		logger = slog.Default()
 	}
-	return &Server{cfg: cfg, rc: rc, pub: pub, skew: time.Duration(cfg.MaxClockSkewSec) * time.Second,
+	return &Server{cfg: cfg, rc: rc, trust: trust, skew: time.Duration(cfg.MaxClockSkewSec) * time.Second,
 		runner: runner, now: func() time.Time { return time.Now().UTC() }, logger: logger, dns: newDNSAllowState()}, nil
 }
 
@@ -94,30 +93,34 @@ func (s *Server) statusLocked() protocol.NFTHelperStatus {
 	}
 	return protocol.NFTHelperStatus{AppliedRevision: s.applied.revision, AppliedStateVersion: s.applied.stateVersion,
 		RulesetSHA256: s.applied.rulesetSHA, BundleSHA256: s.applied.bundleSHA, Mode: mode, LastError: s.lastError,
-		DNSAllowActive: len(s.dns.live)}
+		DNSAllowActive: len(s.dns.live), SignatureMode: string(s.trust.Mode())}
 }
 
 // verifyStored checks a persisted envelope's signature and canonical form at
-// its own issue time; freshness is decided separately by the caller.
-func (s *Server) verifyStored(env protocol.AgentPolicyEnvelope) (*protocol.AgentPolicyBundle, error) {
+// its own issue time; freshness is decided separately by the caller. It uses
+// the Ed25519-only floor trust so a high-water mark written before ML-DSA was
+// required still protects against rollback; enforceable additionally reports
+// whether the envelope passes the full configured trust.
+func (s *Server) verifyStored(env protocol.AgentPolicyEnvelope) (b *protocol.AgentPolicyBundle, enforceable bool, err error) {
 	var issued struct {
 		IssuedAt string `json:"issued_at"`
 	}
 	if err := json.Unmarshal(env.PayloadJSON, &issued); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	at, err := time.Parse(time.RFC3339Nano, issued.IssuedAt)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	b, err := protocol.VerifyAgentPolicyEnvelope(s.pub, env, at, s.skew)
+	b, err = s.trust.FloorOnly().VerifyAgentPolicyEnvelope(env, at, s.skew)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if b.NetworkID != s.cfg.NetworkID {
-		return nil, errors.New("stored policy network_id does not match helper network_id")
+		return nil, false, errors.New("stored policy network_id does not match helper network_id")
 	}
-	return b, nil
+	_, fullErr := s.trust.VerifyAgentPolicyEnvelope(env, at, s.skew)
+	return b, fullErr == nil, nil
 }
 
 // Start performs the cold-start sequence: restore a still-valid signed bundle
@@ -141,7 +144,7 @@ func (s *Server) Start(ctx context.Context) error {
 			s.lastError = "helper high-water mark corrupt; manual reset required"
 			break
 		}
-		b, verr := s.verifyStored(cachedEnv)
+		b, enforceable, verr := s.verifyStored(cachedEnv)
 		if verr != nil {
 			s.blocked = true
 			s.lastError = "helper high-water mark invalid (" + verr.Error() + "); manual reset required"
@@ -152,6 +155,8 @@ func (s *Server) Start(ctx context.Context) error {
 		issued, _ := time.Parse(time.RFC3339Nano, b.IssuedAt)
 		until, _ := time.Parse(time.RFC3339Nano, b.ValidUntil)
 		switch {
+		case !enforceable:
+			s.lastError = "cached policy lacks a signature required by signature_mode " + string(s.trust.Mode()) + "; strict bootstrap loaded until the agent stages a fresh bundle"
 		case issued.After(now.Add(s.skew)):
 			s.lastError = "cached policy issued in the future (clock rollback?); strict bootstrap loaded"
 		case !until.After(now):
@@ -230,7 +235,7 @@ func (s *Server) Stage(ctx context.Context, env protocol.AgentPolicyEnvelope) (*
 	if s.blocked {
 		return nil, reject(http.StatusConflict, errors.New("helper high-water mark unavailable; manual reset required"))
 	}
-	b, err := protocol.VerifyAgentPolicyEnvelope(s.pub, env, now, s.skew)
+	b, err := s.trust.VerifyAgentPolicyEnvelope(env, now, s.skew)
 	if err != nil {
 		return nil, reject(http.StatusUnprocessableEntity, err)
 	}
@@ -280,7 +285,7 @@ func (s *Server) Commit(ctx context.Context, req protocol.NFTHelperCommitRequest
 		return nil, reject(http.StatusConflict, errors.New("helper high-water mark unavailable; manual reset required"))
 	}
 	// Re-verify: the bundle may have expired between stage and commit.
-	if _, err := protocol.VerifyAgentPolicyEnvelope(s.pub, st.env, now, s.skew); err != nil {
+	if _, err := s.trust.VerifyAgentPolicyEnvelope(st.env, now, s.skew); err != nil {
 		s.stage = nil
 		return nil, reject(http.StatusUnprocessableEntity, err)
 	}

@@ -241,7 +241,7 @@ type TLSProxy struct {
 // NewTLSProxy builds the proxy from config. The proxy pins the same
 // policy public key as policy_sync and verifies every envelope itself.
 func NewTLSProxy(cfg config.ProxyConfig, ps config.PolicySyncConfig, localCIDRs []string, tel *TLSProxyTelemetry, opts ...func(*proxy.Options)) (*TLSProxy, error) {
-	pub, err := ps.ParsePublicKey()
+	trust, err := ps.ParseTrust()
 	if err != nil {
 		return nil, err
 	}
@@ -254,7 +254,7 @@ func NewTLSProxy(cfg config.ProxyConfig, ps config.PolicySyncConfig, localCIDRs 
 		return nil, err
 	}
 	o := proxy.Options{
-		PublicKey:        pub,
+		Trust:            trust,
 		MaxClockSkew:     time.Duration(ps.MaxClockSkewSec) * time.Second,
 		DNSMode:          cfg.DNSValidationMode,
 		ECHPolicy:        cfg.ECHPolicy,

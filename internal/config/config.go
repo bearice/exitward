@@ -75,17 +75,22 @@ func (c CrowdSecLAPIConfig) WithDefaults() CrowdSecLAPIConfig {
 	return c
 }
 
-// PolicyConfig controls transactional policy writes, Ed25519 revision signing,
+// PolicyConfig controls transactional policy writes, Ed25519 + ML-DSA-65 revision signing,
 // temporary-grant bounds, protected-host confirmations, and the expiry reaper.
 type PolicyConfig struct {
-	SigningKeyPath      string `yaml:"signing_key_path"`       // PEM PKCS#8 Ed25519 key; generated (0600) if missing
-	SigningKeyEnv       string `yaml:"signing_key_env"`        // env var holding base64/hex 32-byte seed (takes precedence)
-	DataDir             string `yaml:"data_dir"`               // fallback location for an auto-generated signing key
-	MaxTempTTLSec       int    `yaml:"max_temp_ttl_sec"`       // per-grant TTL ceiling (default 24h)
-	MaxRenewalWindowSec int    `yaml:"max_renewal_window_sec"` // aggregate renewal lifetime cap per grant key (default 72h)
-	ConfirmationTTLSec  int    `yaml:"confirmation_ttl_sec"`   // protected-host confirmation token lifetime (default 300s)
-	RevisionValiditySec int    `yaml:"revision_validity_sec"`  // signed revision valid_until horizon (default 24h)
-	ReaperIntervalSec   int    `yaml:"reaper_interval_sec"`    // expiry reaper tick (default 30s)
+	SigningKeyPath string `yaml:"signing_key_path"` // PEM PKCS#8 Ed25519 key; generated (0600) if missing
+	SigningKeyEnv  string `yaml:"signing_key_env"`  // env var holding base64/hex 32-byte seed (takes precedence)
+	// ML-DSA-65 key, loaded exactly like the Ed25519 key: env var (base64/hex
+	// 32-byte seed) first, then PEM PKCS#8 path, else
+	// <data_dir>/policy_signing_mldsa65.pem generated (0600) if missing.
+	MLDSA65SigningKeyPath string `yaml:"mldsa65_signing_key_path"`
+	MLDSA65SigningKeyEnv  string `yaml:"mldsa65_signing_key_env"`
+	DataDir               string `yaml:"data_dir"`               // fallback location for an auto-generated signing key
+	MaxTempTTLSec         int    `yaml:"max_temp_ttl_sec"`       // per-grant TTL ceiling (default 24h)
+	MaxRenewalWindowSec   int    `yaml:"max_renewal_window_sec"` // aggregate renewal lifetime cap per grant key (default 72h)
+	ConfirmationTTLSec    int    `yaml:"confirmation_ttl_sec"`   // protected-host confirmation token lifetime (default 300s)
+	RevisionValiditySec   int    `yaml:"revision_validity_sec"`  // signed revision valid_until horizon (default 24h)
+	ReaperIntervalSec     int    `yaml:"reaper_interval_sec"`    // expiry reaper tick (default 30s)
 }
 
 // EnrichmentConfig controls the SSRF-hardened RDAP enricher.

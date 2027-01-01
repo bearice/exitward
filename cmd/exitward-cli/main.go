@@ -26,6 +26,8 @@ func main() {
 		runMCPStdio(os.Args[2:])
 	case "hash-token":
 		runHashToken(os.Args[2:])
+	case "policy-keygen":
+		os.Exit(runPolicyKeygen(os.Args[2:], os.Stdout, os.Stderr))
 	default:
 		usage()
 		os.Exit(2)
@@ -33,7 +35,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "Usage: exitward-cli <mcp-stdio|hash-token> [flags]")
+	fmt.Fprintln(os.Stderr, "Usage: exitward-cli <mcp-stdio|hash-token|policy-keygen> [flags]")
 }
 
 func runMCPStdio(args []string) {

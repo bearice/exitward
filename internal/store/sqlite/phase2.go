@@ -328,12 +328,12 @@ func (p *policyTx) InsertAudit(ctx context.Context, a store.PolicyAuditRecord) e
 	return err
 }
 
-const sqliteRevisionCols = "network_id, revision, state_version, content_sha256, sha256, signature_ed25519, key_id, payload_json, issued_at, valid_until"
+const sqliteRevisionCols = "network_id, revision, state_version, content_sha256, sha256, signature_ed25519, key_id, payload_json, issued_at, valid_until, signature_mldsa65, mldsa65_key_id"
 
 func scanSQLiteRevision(sc interface{ Scan(...any) error }) (*store.PolicyRevisionRecord, error) {
 	var r store.PolicyRevisionRecord
 	var iAt, vAt string
-	if err := sc.Scan(&r.NetworkID, &r.Revision, &r.StateVersion, &r.ContentSHA256, &r.SHA256, &r.SignatureEd25519, &r.KeyID, &r.PayloadJSON, &iAt, &vAt); err != nil {
+	if err := sc.Scan(&r.NetworkID, &r.Revision, &r.StateVersion, &r.ContentSHA256, &r.SHA256, &r.SignatureEd25519, &r.KeyID, &r.PayloadJSON, &iAt, &vAt, &r.SignatureMLDSA65, &r.MLDSA65KeyID); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, store.ErrNotFound
 		}
@@ -350,9 +350,9 @@ func (p *policyTx) LatestRevision(ctx context.Context, networkID string) (*store
 
 func (p *policyTx) InsertRevision(ctx context.Context, r store.PolicyRevisionRecord) error {
 	_, err := p.tx.ExecContext(ctx, `
-		INSERT INTO policy_revisions (`+sqliteRevisionCols+`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		INSERT INTO policy_revisions (`+sqliteRevisionCols+`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		r.NetworkID, r.Revision, r.StateVersion, r.ContentSHA256, r.SHA256, r.SignatureEd25519, r.KeyID, r.PayloadJSON,
-		store.FormatTime(r.IssuedAt), store.FormatTime(r.ValidUntil))
+		store.FormatTime(r.IssuedAt), store.FormatTime(r.ValidUntil), r.SignatureMLDSA65, r.MLDSA65KeyID)
 	return err
 }
 

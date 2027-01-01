@@ -592,7 +592,7 @@ func runInventoryMerge(t *testing.T, st store.Store) {
 	// Signed revision no longer lists the source host.
 	rev2, err := st.GetLatestRevision(ctx, invNet)
 	must(err)
-	snap, err := protocol.VerifyPolicySnapshot(e.svc.Signer().PublicKey(), []byte(rev2.PayloadJSON), rev2.SHA256, rev2.SignatureEd25519)
+	snap, err := e.svc.Signer().Trust().VerifyPolicySnapshot([]byte(rev2.PayloadJSON), rev2.SHA256, rev2.SignatureEd25519, rev2.MLDSA65KeyID, rev2.SignatureMLDSA65)
 	must(err)
 	for _, h := range snap.Content.Hosts {
 		if h.ID == src {

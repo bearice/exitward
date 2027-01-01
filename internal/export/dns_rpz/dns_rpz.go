@@ -51,10 +51,13 @@ type Reloader interface {
 
 // Options configures an Exporter.
 type Options struct {
-	Path         string
-	StatePath    string
-	Zone         string // absolute origin, e.g. "rpz.exitward."
-	TTL          int
+	Path      string
+	StatePath string
+	Zone      string // absolute origin, e.g. "rpz.exitward."
+	TTL       int
+	// Trust is the pinned policy trust; PublicKey is the legacy
+	// Ed25519-only shorthand.
+	Trust        *protocol.PolicyTrust
 	PublicKey    ed25519.PublicKey
 	MaxClockSkew time.Duration
 	Reloader     Reloader
@@ -86,9 +89,11 @@ func New(opts Options) (*Exporter, error) {
 	if !filepath.IsAbs(opts.Path) || !filepath.IsAbs(opts.StatePath) || opts.Path == opts.StatePath {
 		return nil, errors.New("dns_rpz: path and state_path must be distinct absolute paths")
 	}
-	if len(opts.PublicKey) != ed25519.PublicKeySize {
-		return nil, errors.New("dns_rpz: pinned ed25519 public key required")
+	trust, err := protocol.ResolveTrust(opts.Trust, opts.PublicKey)
+	if err != nil {
+		return nil, fmt.Errorf("dns_rpz: %w", err)
 	}
+	opts.Trust = trust
 	if opts.Zone == "" {
 		opts.Zone = "rpz.exitward."
 	}
@@ -199,7 +204,7 @@ func (x *Exporter) Export(ctx context.Context, env protocol.AgentPolicyEnvelope)
 
 func (x *Exporter) export(ctx context.Context, env protocol.AgentPolicyEnvelope) error {
 	now := x.opts.Now()
-	b, err := globaldeny.VerifyEnvelope(x.opts.PublicKey, env, now, x.opts.MaxClockSkew)
+	b, err := globaldeny.VerifyEnvelope(x.opts.Trust, env, now, x.opts.MaxClockSkew)
 	if err != nil {
 		return fmt.Errorf("dns_rpz: %w", err)
 	}
