@@ -90,7 +90,9 @@ func TestSummarizeLostAndStaleAdapters(t *testing.T) {
 	// Lost (declared by the monitor, no heartbeat since).
 	before := now.Add(-20 * time.Minute)
 	declared := now.Add(-15 * time.Minute)
-	lostRec := store.AgentRecord{LastHeartbeatAt: before, HealthJSON: h, LostAt: &declared, LostLastHeartbeatAt: &before}
+	seq := int64(7)
+	lostRec := store.AgentRecord{LastHeartbeatAt: before, HealthJSON: h, LostAt: &declared, LostLastHeartbeatAt: &before,
+		HeartbeatSeq: seq, LostHeartbeatSeq: &seq}
 	lost := Summarize(lostRec, now)
 	if !lost.Lost || lost.Status != "error" || lost.LostSince == nil || !lost.LostSince.Equal(before) ||
 		lost.LostDeclaredAt == nil || !strings.HasPrefix(lost.Reasons[0], "gateway lost: no heartbeat received since") {
@@ -104,9 +106,11 @@ func TestSummarizeLostAndStaleAdapters(t *testing.T) {
 	if !IsLost(lostRec) {
 		t.Fatal("IsLost")
 	}
-	// A heartbeat after the outage start means not lost, even before the
-	// monitor clears lost_at.
-	lostRec.LastHeartbeatAt = now
+	// Any heartbeat after the outage was declared means not lost, even
+	// before the monitor clears lost_at, and even when the server clock
+	// stepped back so its receive time is earlier than the old one.
+	lostRec.HeartbeatSeq++
+	lostRec.LastHeartbeatAt = before.Add(-time.Hour)
 	if IsLost(lostRec) || Summarize(lostRec, now).Lost {
 		t.Fatal("recovered gateway still lost")
 	}

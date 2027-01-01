@@ -47,6 +47,10 @@ type AgentRecord struct {
 	// cleared by the monitor after the first heartbeat that follows.
 	LostAt              *time.Time `json:"lost_at,omitempty"`
 	LostLastHeartbeatAt *time.Time `json:"lost_last_heartbeat_at,omitempty"`
+	// HeartbeatSeq counts received heartbeats; LostHeartbeatSeq is its value
+	// when the gateway was declared lost (internal, migration 0015).
+	HeartbeatSeq     int64  `json:"-"`
+	LostHeartbeatSeq *int64 `json:"-"`
 }
 
 type HostRecord struct {

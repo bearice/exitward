@@ -302,40 +302,155 @@ func runAgentLivenessGate(t *testing.T, st store.Store) {
 	}
 
 	// 13. Delivery through the existing outbox to a local fake webhook
-	// (never a real endpoint).
+	// (never a real endpoint). The fake fails while "down" is set.
 	var mu sync.Mutex
-	var delivered []map[string]any
+	var delivered []string
+	down := false
 	fake := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var p map[string]any
 		_ = json.NewDecoder(r.Body).Decode(&p)
 		mu.Lock()
-		delivered = append(delivered, p)
-		mu.Unlock()
+		defer mu.Unlock()
+		if down {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		if s, _ := p["title"].(string); strings.Contains(s, "gateway lynx") {
+			delivered = append(delivered, s+"|"+p["severity"].(string))
+		}
 		w.WriteHeader(http.StatusNoContent)
 	}))
 	defer fake.Close()
+	d := notify.NewDispatcher(st, config.NotificationsConfig{MinSeverity: "medium",
+		Webhooks: []config.WebhookConfig{{Name: "fake", Enabled: true, URL: fake.URL}}})
+	dispatch := func() []string {
+		t.Helper()
+		for i := 0; i < 3; i++ {
+			if _, err := d.RunOnce(ctx); err != nil {
+				t.Fatal(err)
+			}
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		out := delivered
+		delivered = nil
+		return out
+	}
 	t4 := time.Now().UTC()
 	send("agent-a-secret", t4)
 	check(m, t4.Add(gatewayhealth.LostAfter+time.Second), 1, 0)
+	if got := dispatch(); len(got) != 1 || !strings.Contains(got[0], "lost") || !strings.HasSuffix(got[0], "|high") {
+		t.Fatalf("lost delivery: %q", got)
+	}
 	send("agent-a-secret", time.Now().UTC())
 	check(m, time.Now().UTC(), 0, 1)
-	d := notify.NewDispatcher(st, config.NotificationsConfig{MinSeverity: "medium",
-		Webhooks: []config.WebhookConfig{{Name: "fake", Enabled: true, URL: fake.URL}}})
-	for i := 0; i < 5; i++ { // drain anything else pending too
-		if _, err := d.RunOnce(ctx); err != nil {
+	if got := dispatch(); len(got) != 1 || !strings.Contains(got[0], "RESOLVED") || !strings.HasSuffix(got[0], "|info") {
+		t.Fatalf("recovery delivery: %q", got)
+	}
+
+	// 14. The internet is down: the lost alert fails and waits to retry
+	// when the gateway recovers. The lost alert is superseded in the
+	// recovery transaction and never arrives after (or at all); only the
+	// recovery notice is delivered.
+	claimAt := func(at time.Time) []store.AlertOutboxRecord {
+		t.Helper()
+		all, err := st.ClaimPendingAlerts(ctx, 100, at, time.Hour)
+		if err != nil {
 			t.Fatal(err)
 		}
+		return all
+	}
+	t5 := time.Now().UTC()
+	send("agent-a-secret", t5)
+	check(m, t5.Add(gatewayhealth.LostAfter+time.Second), 1, 0)
+	mu.Lock()
+	down = true
+	mu.Unlock()
+	if got := dispatch(); len(got) != 0 {
+		t.Fatalf("delivered while down: %q", got)
+	}
+	send("agent-a-secret", time.Now().UTC())
+	check(m, time.Now().UTC(), 0, 1)
+	// Due within the claim lease at most, and only the recovery.
+	got = claimAt(time.Now().UTC().Add(notify.ClaimLease + time.Second))
+	if len(got) != 1 || !strings.HasPrefix(got[0].DedupKey, "agent_recovered:") || !strings.Contains(got[0].Body, "Silent for about") {
+		t.Fatalf("after superseding the failed lost alert: %+v", got)
+	}
+	// Long after any retry time, the lost alert never comes back.
+	if got := claimAt(time.Now().UTC().Add(time.Hour)); len(got) != 0 {
+		t.Fatalf("superseded lost alert still deliverable: %+v", got)
+	}
+
+	// 15. The lost alert is being sent (claimed, lease held) at the moment
+	// the gateway recovers: the recovery waits for the lease so it cannot
+	// overtake it; the in-flight result is still accepted.
+	t6 := time.Now().UTC()
+	send("agent-a-secret", t6)
+	check(m, t6.Add(gatewayhealth.LostAfter+time.Second), 1, 0)
+	inflight, err := st.ClaimPendingAlerts(ctx, 100, time.Now().UTC(), notify.ClaimLease)
+	if err != nil || len(inflight) != 1 || !strings.HasPrefix(inflight[0].DedupKey, "agent_lost:") {
+		t.Fatalf("claim lost: %v %+v", err, inflight)
+	}
+	send("agent-a-secret", time.Now().UTC())
+	check(m, time.Now().UTC(), 0, 1)
+	if got := claimAt(time.Now().UTC().Add(notify.ClaimLease - 10*time.Second)); len(got) != 0 {
+		t.Fatalf("recovery claimable while the lost alert may be in flight: %+v", got)
+	}
+	if err := st.MarkAlertResult(ctx, inflight[0].ID, true, "", nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := claimAt(time.Now().UTC().Add(notify.ClaimLease + time.Second)); len(got) != 1 || !strings.HasPrefix(got[0].DedupKey, "agent_recovered:") {
+		t.Fatalf("recovery after the lease: %+v", got)
 	}
 	mu.Lock()
-	defer mu.Unlock()
-	var titles []string
-	for _, p := range delivered {
-		if s, _ := p["title"].(string); strings.Contains(s, "gateway lynx") {
-			titles = append(titles, s+"|"+p["severity"].(string))
+	down = false
+	mu.Unlock()
+	_ = claimAt(time.Now().UTC().Add(24 * time.Hour))
+
+	// 16. Server wall clock steps forward by 10 minutes while the agent is
+	// healthy: the step restarts the grace instead of raising a false
+	// lost alert; a gateway that really stays silent is still alerted once
+	// the restarted grace is over. Uptime is monotonic.
+	t7 := time.Now().UTC()
+	send("agent-a-secret", t7)
+	cm := monitor(t7.Add(-time.Hour))
+	checkAt := func(wall time.Time, uptime time.Duration, wantLost, wantRecovered int) {
+		t.Helper()
+		lost, rec, err := cm.CheckAt(ctx, wall, uptime)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if lost != wantLost || rec != wantRecovered {
+			t.Fatalf("checkAt %s / %s: lost=%d recovered=%d, want %d/%d", wall, uptime, lost, rec, wantLost, wantRecovered)
 		}
 	}
-	if len(titles) != 2 || !strings.Contains(titles[0], "lost") || !strings.HasSuffix(titles[0], "|high") ||
-		!strings.Contains(titles[1], "RESOLVED") || !strings.HasSuffix(titles[1], "|info") {
-		t.Fatalf("webhook deliveries: %q", titles)
+	up := time.Hour
+	checkAt(t7.Add(30*time.Second), up+30*time.Second, 0, 0)
+	checkAt(t7.Add(11*time.Minute), up+time.Minute, 0, 0) // +10m step
+	checkAt(t7.Add(15*time.Minute), up+5*time.Minute, 0, 0)
+	checkAt(t7.Add(16*time.Minute), up+6*time.Minute, 1, 0) // grace restarted at up+1m
+	if got := livenessAlerts(t, st); len(got) != 1 {
+		t.Fatalf("lost after forward step: %+v", got)
+	}
+	// The startup grace is on uptime, not wall time: a fresh process whose
+	// wall clock is far ahead of StartedAt does not alert either.
+	fresh := monitor(t7)
+	if lost, _, err := fresh.CheckAt(ctx, t7.Add(time.Hour), time.Minute); err != nil || lost != 0 {
+		t.Fatalf("fresh process after step: lost=%d err=%v", lost, err)
+	}
+
+	// 17. Server wall clock steps backward while the gateway is lost: the
+	// next heartbeat is stamped earlier than the one before the outage, but
+	// it still ends the outage (heartbeat count, not time).
+	if err := st.UpsertAgentHeartbeat(ctx, store.AgentRecord{ID: "gw-a", NetworkID: "net-a", Name: "lynx", Role: "enforcer",
+		LastHeartbeatAt: t7.Add(-2 * time.Hour), HealthJSON: "{}"}); err != nil {
+		t.Fatal(err)
+	}
+	if g := gateway("gw-a"); g.HealthSummary.Lost {
+		t.Fatalf("still lost after a heartbeat stamped before the outage: %+v", g.HealthSummary)
+	}
+	checkAt(t7.Add(-2*time.Hour+time.Minute), up+7*time.Minute, 0, 1)
+	if got := livenessAlerts(t, st); len(got) != 1 || !strings.HasPrefix(got[0].DedupKey, "agent_recovered:") {
+		t.Fatalf("recovery after backward step: %+v", got)
 	}
 }

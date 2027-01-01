@@ -26,9 +26,10 @@ type Store interface {
 	// whether this call made the transition (a compare-and-set, so one
 	// outage is marked once even across restarts or several servers).
 	MarkAgentLost(ctx context.Context, agentID string, silentBefore, lostAt time.Time) (bool, error)
-	// ClearAgentLost clears the lost state when a heartbeat was received
-	// after the one recorded as the outage start (or unconditionally when
-	// force is set). It reports whether this call cleared it.
+	// ClearAgentLost clears the lost state when any heartbeat was received
+	// after the gateway was declared lost (heartbeat_seq moved; wall-clock
+	// independent), or unconditionally when force is set. It reports whether
+	// this call cleared it.
 	ClearAgentLost(ctx context.Context, agentID string, force bool) (bool, error)
 
 	UpsertHost(ctx context.Context, h HostRecord) error
@@ -170,6 +171,14 @@ type Store interface {
 	EnqueueAlert(ctx context.Context, a AlertOutboxRecord) (enqueued bool, err error)
 	ClaimPendingAlerts(ctx context.Context, limit int, now time.Time, lease time.Duration) ([]AlertOutboxRecord, error)
 	MarkAlertResult(ctx context.Context, id string, sent bool, errMsg string, nextRetry *time.Time) error
+	// SupersedeAlert stops a still-undelivered alert (status pending) with
+	// the given dedup key: it becomes failed with last_error
+	// "superseded: <reason>" so it is never sent again. It returns whether a
+	// row was stopped and that row's next_attempt, which is in the future
+	// while a dispatcher holds its claim lease (it may be mid-send) or it is
+	// waiting for a retry. A superseded alert that an in-flight send then
+	// delivers is still recorded as sent.
+	SupersedeAlert(ctx context.Context, dedupKey, reason string) (bool, time.Time, error)
 
 	PruneRetention(ctx context.Context, cfg config.RetentionConfig, alertDedupWindow time.Duration, now time.Time) (RetentionStats, error)
 

@@ -192,8 +192,8 @@ func (s *Store) UpsertAgentHeartbeat(ctx context.Context, a store.AgentRecord) e
 		a.Role = "ingest_only"
 	}
 	_, err := s.db(ctx).Exec(ctx, `
-		INSERT INTO agents (id, network_id, name, role, desired_revision, installed_revision, acked_revision, last_heartbeat_at, health_json)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb)
+		INSERT INTO agents (id, network_id, name, role, desired_revision, installed_revision, acked_revision, last_heartbeat_at, health_json, heartbeat_seq)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, 1)
 		ON CONFLICT (id) DO UPDATE SET
 			network_id = EXCLUDED.network_id,
 			name = EXCLUDED.name,
@@ -202,7 +202,8 @@ func (s *Store) UpsertAgentHeartbeat(ctx context.Context, a store.AgentRecord) e
 			installed_revision = GREATEST(agents.installed_revision, EXCLUDED.installed_revision),
 			acked_revision = GREATEST(agents.acked_revision, EXCLUDED.acked_revision),
 			last_heartbeat_at = EXCLUDED.last_heartbeat_at,
-			health_json = EXCLUDED.health_json
+			health_json = EXCLUDED.health_json,
+			heartbeat_seq = agents.heartbeat_seq + 1
 	`, a.ID, a.NetworkID, a.Name, a.Role, a.DesiredRevision, a.InstalledRevision, a.AckedRevision, a.LastHeartbeatAt.UTC(), a.HealthJSON)
 	return err
 }
@@ -213,7 +214,7 @@ func (s *Store) ListAgents(ctx context.Context, networkIDs []string) ([]store.Ag
 	}
 	rows, err := s.db(ctx).Query(ctx, `
 		SELECT id, network_id, name, role, desired_revision, installed_revision, acked_revision, last_heartbeat_at, health_json::text,
-			lost_at, lost_last_heartbeat_at
+			lost_at, lost_last_heartbeat_at, heartbeat_seq, lost_heartbeat_seq
 		FROM agents WHERE network_id = ANY($1) ORDER BY id ASC`, networkIDs)
 	if err != nil {
 		return nil, err
@@ -222,7 +223,7 @@ func (s *Store) ListAgents(ctx context.Context, networkIDs []string) ([]store.Ag
 	out := make([]store.AgentRecord, 0)
 	for rows.Next() {
 		var r store.AgentRecord
-		if err := rows.Scan(&r.ID, &r.NetworkID, &r.Name, &r.Role, &r.DesiredRevision, &r.InstalledRevision, &r.AckedRevision, &r.LastHeartbeatAt, &r.HealthJSON, &r.LostAt, &r.LostLastHeartbeatAt); err != nil {
+		if err := rows.Scan(&r.ID, &r.NetworkID, &r.Name, &r.Role, &r.DesiredRevision, &r.InstalledRevision, &r.AckedRevision, &r.LastHeartbeatAt, &r.HealthJSON, &r.LostAt, &r.LostLastHeartbeatAt, &r.HeartbeatSeq, &r.LostHeartbeatSeq); err != nil {
 			return nil, err
 		}
 		if r.LostAt != nil {
@@ -240,7 +241,7 @@ func (s *Store) ListAgents(ctx context.Context, networkIDs []string) ([]store.Ag
 
 func (s *Store) MarkAgentLost(ctx context.Context, agentID string, silentBefore, lostAt time.Time) (bool, error) {
 	tag, err := s.db(ctx).Exec(ctx, `
-		UPDATE agents SET lost_at = $1, lost_last_heartbeat_at = last_heartbeat_at
+		UPDATE agents SET lost_at = $1, lost_last_heartbeat_at = last_heartbeat_at, lost_heartbeat_seq = heartbeat_seq
 		WHERE id = $2 AND lost_at IS NULL AND last_heartbeat_at < $3`,
 		lostAt.UTC(), agentID, silentBefore.UTC())
 	if err != nil {
@@ -251,9 +252,9 @@ func (s *Store) MarkAgentLost(ctx context.Context, agentID string, silentBefore,
 
 func (s *Store) ClearAgentLost(ctx context.Context, agentID string, force bool) (bool, error) {
 	tag, err := s.db(ctx).Exec(ctx, `
-		UPDATE agents SET lost_at = NULL, lost_last_heartbeat_at = NULL
+		UPDATE agents SET lost_at = NULL, lost_last_heartbeat_at = NULL, lost_heartbeat_seq = NULL
 		WHERE id = $1 AND lost_at IS NOT NULL
-		  AND ($2 OR lost_last_heartbeat_at IS NULL OR last_heartbeat_at > lost_last_heartbeat_at)`,
+		  AND ($2 OR lost_heartbeat_seq IS NULL OR heartbeat_seq <> lost_heartbeat_seq)`,
 		agentID, force)
 	if err != nil {
 		return false, err
@@ -1669,12 +1670,30 @@ func (s *Store) ClaimPendingAlerts(ctx context.Context, limit int, now time.Time
 	return out, tx.Commit(ctx)
 }
 
+func (s *Store) SupersedeAlert(ctx context.Context, dedupKey, reason string) (bool, time.Time, error) {
+	// Row-locks against a concurrent claim (FOR UPDATE SKIP LOCKED): the
+	// returned next_attempt is the post-claim lease expiry when a dispatcher
+	// claimed it first.
+	var next time.Time
+	err := s.db(ctx).QueryRow(ctx, `
+		UPDATE alert_outbox SET status = 'failed', last_error = $1
+		WHERE dedup_key = $2 AND status = 'pending'
+		RETURNING next_attempt`, "superseded: "+reason, dedupKey).Scan(&next)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, time.Time{}, nil
+	}
+	if err != nil {
+		return false, time.Time{}, err
+	}
+	return true, next.UTC(), nil
+}
+
 func (s *Store) MarkAlertResult(ctx context.Context, id string, sent bool, errMsg string, nextRetry *time.Time) error {
 	now := time.Now().UTC()
 	if sent {
 		_, err := s.db(ctx).Exec(ctx, `
 			UPDATE alert_outbox SET status = 'sent', attempts = attempts + 1, last_error = '', sent_at = $1
-			WHERE id = $2 AND status = 'pending'`, now, id)
+			WHERE id = $2 AND (status = 'pending' OR (status = 'failed' AND last_error LIKE 'superseded:%'))`, now, id)
 		return err
 	}
 	if nextRetry != nil {

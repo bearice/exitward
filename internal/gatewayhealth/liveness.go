@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bearice/exitward/internal/notify"
 	"github.com/bearice/exitward/internal/protocol"
 	"github.com/bearice/exitward/internal/store"
 )
@@ -30,15 +31,24 @@ import (
 //   - One alert per outage: the transition is a compare-and-set on
 //     agents.lost_at (store.MarkAgentLost) committed together with the
 //     outbox row, and the dedup key carries lost_at.
-//   - Recovery: the first heartbeat received after the outage clears the
-//     lost state on the next check and sends one resolution notice
+//   - Recovery: the first heartbeat received after the outage (counted by
+//     agents.heartbeat_seq, so a server clock step cannot hide it) clears
+//     the lost state on the next check and sends one resolution notice
 //     (severity "info"; sent only when the lost alert itself passed
-//     notifications.min_severity).
+//     notifications.min_severity). In the same transaction a lost alert
+//     that is still undelivered (e.g. waiting to retry while the internet
+//     was down) is superseded so it can never arrive after the recovery;
+//     the recovery notice carries the outage start and length instead. If
+//     that lost alert may be mid-send, the recovery waits for the claim
+//     lease so it cannot overtake it on any channel.
 //   - Server restarts: nothing is declared lost until the server itself
-//     has been up for LostAfter, so time the server was down is never
-//     counted as agent silence. Persisted lost_at prevents a duplicate
-//     alert for an outage already reported, and a recovery that happened
-//     while the server was down is still announced.
+//     has been up for LostAfter (monotonic clock), so time the server was
+//     down is never counted as agent silence. Persisted lost_at prevents a
+//     duplicate alert for an outage already reported, and a recovery that
+//     happened while the server was down is still announced.
+//   - Server clock steps: when the wall clock moves against the monotonic
+//     clock by more than ClockJumpTolerance between checks, the grace
+//     restarts, so a forward step does not turn into a false lost alert.
 //   - Only gateways that have sent at least one heartbeat (an agents row)
 //     and whose credential is currently enrolled and not revoked are
 //     checked. A lost gateway that is later unenrolled is cleared silently.
@@ -49,6 +59,9 @@ const (
 	LostSeverity = "high"
 	// RecoveredSeverity is the outbox severity of a recovery notice.
 	RecoveredSeverity = "info"
+	// ClockJumpTolerance is how far wall-clock and monotonic elapsed time
+	// may disagree between two checks before it counts as a clock step.
+	ClockJumpTolerance = 30 * time.Second
 )
 
 // EnrolledAgents lists agent ID -> network ID for currently usable agent
@@ -65,14 +78,25 @@ type LivenessMonitor struct {
 	MinSeverity string
 	// LostAfter defaults to the package LostAfter.
 	LostAfter time.Duration
-	// StartedAt is when this server process started (startup grace).
+	// StartedAt is the wall time this server process started; Check
+	// derives uptime from it (tests). Run uses the monotonic clock.
 	StartedAt time.Time
 	Logger    *slog.Logger
+
+	// start carries the monotonic reading of process start (Run only).
+	start time.Time
+	// Clock-step detection and startup grace, on monotonic uptime.
+	haveLast  bool
+	lastWall  time.Time
+	lastMono  time.Duration
+	graceFrom time.Duration
 }
 
 // NewLivenessMonitor returns a monitor whose startup grace starts now.
 func NewLivenessMonitor(st store.Store, agents EnrolledAgents, minSeverity string, logger *slog.Logger) *LivenessMonitor {
-	return &LivenessMonitor{Store: st, Agents: agents, MinSeverity: minSeverity, LostAfter: LostAfter, StartedAt: time.Now().UTC(), Logger: logger}
+	start := time.Now() // keeps the monotonic reading
+	return &LivenessMonitor{Store: st, Agents: agents, MinSeverity: minSeverity, LostAfter: LostAfter,
+		StartedAt: start.UTC(), start: start, Logger: logger}
 }
 
 // Run checks every CheckInterval until ctx is done.
@@ -84,7 +108,12 @@ func (m *LivenessMonitor) Run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case now := <-t.C:
-			if _, _, err := m.Check(ctx, now.UTC()); err != nil && ctx.Err() == nil {
+			start := m.start
+			if start.IsZero() {
+				start = m.StartedAt
+			}
+			// now.Sub(start) uses the monotonic clock; now.UTC() is wall.
+			if _, _, err := m.CheckAt(ctx, now.UTC(), now.Sub(start)); err != nil && ctx.Err() == nil {
 				m.logger().Warn("gateway liveness check failed", "err", err)
 			}
 		}
@@ -125,9 +154,29 @@ func (m *LivenessMonitor) notifies() bool {
 	return severityRank(LostSeverity) >= severityRank(m.MinSeverity)
 }
 
-// Check runs one liveness pass at now and returns how many gateways were
-// newly declared lost and how many recovered.
+// Check runs one liveness pass at wall time now, taking uptime as
+// now - StartedAt (no clock steps). It returns how many gateways were newly
+// declared lost and how many recovered.
 func (m *LivenessMonitor) Check(ctx context.Context, now time.Time) (lost, recovered int, err error) {
+	return m.CheckAt(ctx, now, now.Sub(m.StartedAt))
+}
+
+// CheckAt runs one liveness pass at wall time now with the server's
+// monotonic uptime. Not safe for concurrent use.
+func (m *LivenessMonitor) CheckAt(ctx context.Context, now time.Time, uptime time.Duration) (lost, recovered int, err error) {
+	if !m.haveLast && !m.StartedAt.IsZero() {
+		m.haveLast, m.lastWall, m.lastMono = true, m.StartedAt, 0
+	}
+	if m.haveLast {
+		if drift := now.Sub(m.lastWall) - (uptime - m.lastMono); drift > ClockJumpTolerance || drift < -ClockJumpTolerance {
+			// The wall clock stepped: heartbeat ages measured across the
+			// step are meaningless, so restart the grace.
+			m.logger().Warn("server wall clock stepped; restarting gateway liveness grace", "drift", drift.Round(time.Second))
+			m.graceFrom = uptime
+		}
+	}
+	m.haveLast, m.lastWall, m.lastMono = true, now, uptime
+
 	enrolled := m.Agents.EnrolledAgents()
 	netSet := map[string]bool{}
 	for _, n := range enrolled {
@@ -143,7 +192,7 @@ func (m *LivenessMonitor) Check(ctx context.Context, now time.Time) (lost, recov
 		return 0, 0, err
 	}
 	threshold := m.lostAfter()
-	graceOver := now.Sub(m.StartedAt) >= threshold
+	graceOver := uptime-m.graceFrom >= threshold
 	for _, rec := range recs {
 		if net, ok := enrolled[rec.ID]; !ok || net != rec.NetworkID {
 			// Never alert for gateways that are not (or no longer)
@@ -190,6 +239,9 @@ func displayName(rec store.AgentRecord) string {
 }
 
 func (m *LivenessMonitor) declareLost(ctx context.Context, rec store.AgentRecord, now time.Time, threshold time.Duration) (bool, error) {
+	// Microsecond precision, as stored, so the recovery can find the
+	// alert by its dedup key.
+	now = now.UTC().Truncate(time.Microsecond)
 	var marked bool
 	err := m.Store.WithBatchTx(ctx, func(txCtx context.Context) error {
 		var err error
@@ -216,7 +268,20 @@ func (m *LivenessMonitor) recover(ctx context.Context, rec store.AgentRecord) (b
 		if err != nil || !cleared || !m.notifies() {
 			return err
 		}
-		_, err = m.Store.EnqueueAlert(txCtx, recoveredAlert(rec))
+		notice := recoveredAlert(rec)
+		if rec.LostAt != nil {
+			// Never let a retried lost alert arrive after the recovery.
+			stopped, next, err := m.Store.SupersedeAlert(txCtx, lostDedupKey(rec.NetworkID, rec.ID, *rec.LostAt), "gateway recovered before delivery; see "+notice.DedupKey)
+			if err != nil {
+				return err
+			}
+			if now := time.Now().UTC(); stopped && next.After(now) {
+				// A dispatcher may be sending it right now: wait out the
+				// claim lease (at most) so the recovery cannot overtake it.
+				notice.NextAttempt = minTime(next, now.Add(notify.ClaimLease))
+			}
+		}
+		_, err = m.Store.EnqueueAlert(txCtx, notice)
 		return err
 	})
 	if err != nil || !cleared {
@@ -225,6 +290,17 @@ func (m *LivenessMonitor) recover(ctx context.Context, rec store.AgentRecord) (b
 	m.logger().Info("gateway recovered: heartbeat received again", "agent_id", rec.ID, "network_id", rec.NetworkID,
 		"last_heartbeat_at", rec.LastHeartbeatAt, "lost_at", rec.LostAt)
 	return true, nil
+}
+
+func lostDedupKey(networkID, agentID string, lostAt time.Time) string {
+	return fmt.Sprintf("agent_lost:%s:%s:%d", networkID, agentID, lostAt.UTC().UnixMicro())
+}
+
+func minTime(a, b time.Time) time.Time {
+	if a.Before(b) {
+		return a
+	}
+	return b
 }
 
 func lostAlert(rec store.AgentRecord, now time.Time, threshold time.Duration) store.AlertOutboxRecord {
@@ -249,7 +325,7 @@ func lostAlert(rec store.AgentRecord, now time.Time, threshold time.Duration) st
 	b.WriteString("\nIf this gateway is also the network's internet router, this notice may only be delivered after it recovers.\n")
 	return store.AlertOutboxRecord{
 		NetworkID:   rec.NetworkID,
-		DedupKey:    fmt.Sprintf("agent_lost:%s:%s:%d", rec.NetworkID, rec.ID, now.UTC().UnixMicro()),
+		DedupKey:    lostDedupKey(rec.NetworkID, rec.ID, now),
 		Severity:    LostSeverity,
 		Title:       fmt.Sprintf("[Exitward][%s] gateway %s lost: no heartbeat for %s", strings.ToUpper(LostSeverity), name, silent),
 		Body:        b.String(),

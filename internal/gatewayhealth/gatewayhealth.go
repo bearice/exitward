@@ -166,13 +166,13 @@ func Summarize(rec store.AgentRecord, now time.Time) Summary {
 }
 
 // IsLost reports whether rec is currently lost: the liveness monitor
-// declared it lost and no heartbeat has been received since the one that
-// preceded the outage.
+// declared it lost and no heartbeat has been received since (compared by
+// heartbeat count, not wall-clock time).
 func IsLost(rec store.AgentRecord) bool {
 	if rec.LostAt == nil {
 		return false
 	}
-	return rec.LostLastHeartbeatAt == nil || !rec.LastHeartbeatAt.After(*rec.LostLastHeartbeatAt)
+	return rec.LostHeartbeatSeq == nil || rec.HeartbeatSeq == *rec.LostHeartbeatSeq
 }
 
 // List wraps records with their summaries.
