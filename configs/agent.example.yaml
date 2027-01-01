@@ -1,4 +1,11 @@
 server_url: "http://127.0.0.1:8440"
+# Native TLS (optional, see docs/TLS.md): use an https:// server_url. The
+# certificate is always verified (system roots, or only ca_file when set); an
+# https URL never falls back to http and redirects are never followed.
+# server_url: "https://exitward.example.net:8443"
+# server_tls:
+#   ca_file: "/etc/exitward/server-ca.pem" # private CA bundle; re-read on change
+#   server_name: "exitward.example.net"    # verify this name when server_url is an IP
 token_env: "EXITWARD_AGENT_TOKEN"
 sensor_instance_id: "suricata-gw-01"
 capture_point: "lan-pre-nat"

@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -20,6 +21,7 @@ import (
 
 type ServerConfig struct {
 	ListenAddr     string              `yaml:"listen_addr"`
+	TLS            ServerTLSConfig     `yaml:"tls"`
 	TrustedOrigins []string            `yaml:"trusted_origins"`
 	Database       DatabaseConfig      `yaml:"database"`
 	Limits         LimitsConfig        `yaml:"limits"`
@@ -352,10 +354,49 @@ type APITokenConfig struct {
 }
 
 type NotificationsConfig struct {
-	DedupWindowSec int             `yaml:"dedup_window_sec"`
-	MinSeverity    string          `yaml:"min_severity"`
-	SMTP           SMTPConfig      `yaml:"smtp"`
-	Webhooks       []WebhookConfig `yaml:"webhooks"`
+	DedupWindowSec int    `yaml:"dedup_window_sec"`
+	MinSeverity    string `yaml:"min_severity"`
+	// Categories limits which kinds of alert are delivered, on every
+	// channel: AlertCategoryGatewayHealth (gateway lost / recovered and
+	// adapter health) and AlertCategoryReview (review alerts). Empty means
+	// every category. min_severity still applies. An excluded alert is
+	// recorded as undelivered and never sent later.
+	Categories []string        `yaml:"categories"`
+	SMTP       SMTPConfig      `yaml:"smtp"`
+	Webhooks   []WebhookConfig `yaml:"webhooks"`
+}
+
+// Alert categories for notifications.categories.
+const (
+	AlertCategoryGatewayHealth = "gateway_health"
+	AlertCategoryReview        = "review"
+)
+
+// AlertCategories lists every valid notifications.categories value.
+var AlertCategories = []string{AlertCategoryGatewayHealth, AlertCategoryReview}
+
+// AnyChannelEnabled reports whether at least one notification channel is
+// usable: SMTP enabled with a host and a recipient, or an enabled webhook
+// with a URL.
+func (n NotificationsConfig) AnyChannelEnabled() bool {
+	if n.SMTP.Enabled && n.SMTP.Host != "" && len(n.SMTP.To) > 0 {
+		return true
+	}
+	for _, wh := range n.Webhooks {
+		if wh.Enabled && wh.URL != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// DeliversCategory reports whether notifications.categories lets alerts of
+// category through.
+func (n NotificationsConfig) DeliversCategory(category string) bool {
+	if len(n.Categories) == 0 {
+		return true
+	}
+	return slices.Contains(n.Categories, category)
 }
 
 type SMTPConfig struct {
@@ -402,6 +443,7 @@ type LLMConfig struct {
 
 type AgentConfig struct {
 	ServerURL        string             `yaml:"server_url"`
+	ServerTLS        AgentTLSConfig     `yaml:"server_tls"`
 	Token            string             `yaml:"token"`
 	TokenEnv         string             `yaml:"token_env"`
 	SensorInstanceID string             `yaml:"sensor_instance_id"`
@@ -692,6 +734,7 @@ func (c *ServerConfig) ApplyDefaults() {
 	if c.ListenAddr == "" {
 		c.ListenAddr = "127.0.0.1:8440"
 	}
+	c.TLS = c.TLS.WithDefaults()
 	if c.Database.Driver == "" {
 		c.Database.Driver = "sqlite"
 	}
@@ -836,6 +879,9 @@ func (e EnrichmentConfig) WithDefaults() EnrichmentConfig {
 }
 
 func (c *ServerConfig) Validate() error {
+	if err := c.TLS.Validate(); err != nil {
+		return err
+	}
 	switch c.Database.Driver {
 	case "sqlite", "postgres":
 	default:
@@ -968,6 +1014,11 @@ func (c *ServerConfig) Validate() error {
 			return errors.New("enrichment.ti_feeds entries must be non-empty file paths")
 		}
 	}
+	for _, cat := range c.Notifications.Categories {
+		if !slices.Contains(AlertCategories, cat) {
+			return fmt.Errorf("notifications.categories: unknown category %q (want %s)", cat, strings.Join(AlertCategories, ", "))
+		}
+	}
 	return nil
 }
 
@@ -1052,8 +1103,8 @@ func (c *AgentConfig) ApplyDefaults() {
 }
 
 func (c *AgentConfig) Validate() error {
-	if strings.TrimSpace(c.ServerURL) == "" {
-		return errors.New("server_url is required")
+	if err := c.validateServerURL(); err != nil {
+		return err
 	}
 	for _, cidr := range c.LocalCIDRs {
 		if _, err := netip.ParsePrefix(cidr); err != nil {

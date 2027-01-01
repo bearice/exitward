@@ -34,6 +34,7 @@ import (
 	"github.com/bearice/exitward/internal/protocol"
 	"github.com/bearice/exitward/internal/proxy"
 	"github.com/bearice/exitward/internal/spool"
+	"github.com/bearice/exitward/internal/tlsutil"
 	"github.com/bearice/exitward/internal/version"
 )
 
@@ -202,12 +203,14 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	httpClient := &http.Client{
-		Timeout: 15 * time.Second,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
+	// One client for every agent-to-server call (ingest, policy sync,
+	// alert-control sync): https verification, no redirects, origin-pinned.
+	serverClient, err := tlsutil.NewServerClient(cfg.ServerURL, cfg.ServerTLS, 15*time.Second, logger)
+	if err != nil {
+		logger.Error("init server client failed", "err", err)
+		os.Exit(1)
 	}
+	httpClient := serverClient.HTTP
 	endpoint := strings.TrimRight(cfg.ServerURL, "/") + "/api/v1/ingest"
 
 	var wg sync.WaitGroup
@@ -474,6 +477,9 @@ func main() {
 						health.PolicyValidUntil = &until
 					}
 				}
+			}
+			if a, ok := serverClient.Adapter(now); ok {
+				health.AdapterStatuses = append(health.AdapterStatuses, a)
 			}
 			if nftClient != nil {
 				health.AdapterStatuses = append(health.AdapterStatuses, nftClient.Adapter())

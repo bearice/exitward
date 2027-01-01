@@ -1,4 +1,12 @@
 listen_addr: "127.0.0.1:8440"
+# Optional native HTTPS listener, served next to the plain listen_addr above
+# (see docs/TLS.md). Off unless tls.listen_addr is set. Certificate and key are
+# re-read when an external ACME client renews them; no restart or hook needed.
+# tls:
+#   listen_addr: "192.0.2.10:8443"
+#   cert_file: "/var/lib/acme/exitward.example.net/fullchain.pem"
+#   key_file: "/var/lib/acme/exitward.example.net/key.pem" # readable by exitward only (0640, group exitward)
+#   reload_check_sec: 10
 trusted_origins:
   - "http://127.0.0.1:8440"
   - "https://exitward.example.invalid"
@@ -166,6 +174,9 @@ api_tokens:
 notifications:
   dedup_window_sec: 3600
   min_severity: "medium" # "info" | "medium" | "high" | "critical"
+  # Optional: deliver only these kinds of alert ("gateway_health" = gateway
+  # lost/recovered and adapter health, "review" = review alerts). Empty = all.
+  # categories: ["gateway_health"]
   smtp:
     enabled: false
     host: "192.0.2.25"
