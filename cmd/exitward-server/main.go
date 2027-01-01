@@ -167,6 +167,11 @@ func main() {
 	} else if len(cfg.Notifications.Categories) > 0 {
 		logger.Info("notifications limited to categories", "categories", cfg.Notifications.Categories)
 	}
+	if d := cfg.Notifications.Digest; d.Enabled {
+		h, m, _ := d.ClockTime()
+		logger.Info("daily alert digest enabled: review alerts below immediate_min_severity are held for one summary mail a day",
+			"immediate_min_severity", d.ImmediateSeverity(), "hour", h, "minute", m, "timezone", d.Location().String())
+	}
 	mcpSrv := mcp.NewServer(st, authorizer, cfg.TrustedOrigins).WithPolicy(policySvc)
 	apiSrv := api.NewServer(cfg, st, authorizer, cor, mcpSrv).WithPolicy(policySvc)
 	if enricher != nil {
@@ -220,6 +225,11 @@ func main() {
 					logger.Warn("alert dispatcher error", "err", err)
 				} else if sent > 0 {
 					logger.Info("dispatched alerts", "count", sent)
+				}
+				if sent, err := dispatcher.RunDigest(ctx, time.Now()); err != nil {
+					logger.Warn("alert digest error", "err", err)
+				} else if sent {
+					logger.Info("sent alert digest")
 				}
 			}
 		}

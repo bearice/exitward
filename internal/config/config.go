@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	_ "time/tzdata" // notifications.digest.timezone must resolve without host zoneinfo
 
 	"gopkg.in/yaml.v3"
 
@@ -178,11 +179,73 @@ type TriageConfig struct {
 	// DefaultRawIPDemoteMaxBytesOut.
 	RawIPDemoteMaxBytesOut int64 `yaml:"raw_ip_demote_max_bytes_out"`
 	// RawIPDemotePorts limits demotion per role to ordinary destination
-	// ports ("tcp/443", "udp/*"). A raw-IP flow to any other port (a reverse
+	// ports ("tcp/443", "udp/*"; a wildcard never covers port 53 or 853).
+	// A raw-IP flow to any other port (a reverse
 	// shell on tcp/4444, C2 on 8443) stays high. Roles not listed use
 	// DefaultRawIPDemotePorts["workstation"]; a role listed with an empty
 	// list is never demoted. nil uses DefaultRawIPDemotePorts.
 	RawIPDemotePorts map[string][]string `yaml:"raw_ip_demote_ports"`
+
+	// IDSNonCriticalCategories lists IDS signal categories (Suricata
+	// classtype text, exact, case-insensitive) whose critical signals score
+	// high instead. Policy-style rulesets mark ordinary traffic critical
+	// under "Potential Corporate Privacy Violation" (SSLv2 probes, apt over
+	// HTTP, remote-access tools). Protected hosts keep the signal's
+	// severity. Empty (default) keeps every IDS severity as reported.
+	IDSNonCriticalCategories []string `yaml:"ids_noncritical_categories"`
+	// RawIPCriticalRoles lists the host roles whose raw_ip findings score
+	// critical (protected hosts always do). nil defaults to
+	// DefaultRawIPCriticalRoles; a role left out scores high, so its
+	// raw_ip findings go to the daily digest when it is enabled.
+	RawIPCriticalRoles *[]string `yaml:"raw_ip_critical_roles"`
+	// LargeUploadBytes raises a critical large_upload finding when one
+	// connection sends at least this many bytes to a destination the host
+	// had no baseline for before that connection started, on any host. 0
+	// defaults to DefaultLargeUploadBytes; negative disables.
+	LargeUploadBytes int64 `yaml:"large_upload_bytes"`
+}
+
+// DefaultRawIPCriticalRoles are the roles whose raw_ip is critical.
+var DefaultRawIPCriticalRoles = []string{"server", "infra", "iot"}
+
+// validHostRoles are the host roles (hosts.role CHECK).
+var validHostRoles = []string{"server", "workstation", "mobile", "infra", "iot", "container", "vpn_client", "unknown"}
+
+// DefaultLargeUploadBytes is the large_upload threshold (50 MiB).
+const DefaultLargeUploadBytes = 50 << 20
+
+// IDSCategoryNonCritical reports whether category is capped at high.
+func (t TriageConfig) IDSCategoryNonCritical(category string) bool {
+	category = strings.TrimSpace(category)
+	if category == "" {
+		return false
+	}
+	for _, c := range t.IDSNonCriticalCategories {
+		if strings.EqualFold(strings.TrimSpace(c), category) {
+			return true
+		}
+	}
+	return false
+}
+
+// RawIPCritical reports whether raw_ip findings of role score critical.
+func (t TriageConfig) RawIPCritical(role string) bool {
+	roles := DefaultRawIPCriticalRoles
+	if t.RawIPCriticalRoles != nil {
+		roles = *t.RawIPCriticalRoles
+	}
+	return slices.Contains(roles, role)
+}
+
+// LargeUpload returns the large_upload threshold in bytes (0 = off).
+func (t TriageConfig) LargeUpload() int64 {
+	switch {
+	case t.LargeUploadBytes < 0:
+		return 0
+	case t.LargeUploadBytes == 0:
+		return DefaultLargeUploadBytes
+	}
+	return t.LargeUploadBytes
 }
 
 // DefaultRawIPDemotePorts are the ports demotion applies to per role.
@@ -191,7 +254,8 @@ type TriageConfig struct {
 // Mobiles additionally: Apple push (tcp/5223) and Google FCM (tcp/5228),
 // which phones reach by cached address, and every UDP port, because voice,
 // video and game traffic (WeChat, FaceTime relays, STUN/RTP) uses random
-// high UDP ports to raw IPs all day. Uncommon TCP ports on phones (8080,
+// high UDP ports to raw IPs all day; the wildcard leaves out udp/53 and
+// udp/853 (a DNS tunnel). Uncommon TCP ports on phones (8080,
 // 5222, 8883, 53) stay high: about 2 alerts a day on home-lan.
 var DefaultRawIPDemotePorts = map[string][]string{
 	"workstation": {"tcp/80", "tcp/443", "udp/443", "tcp/993"},
@@ -215,7 +279,13 @@ func (t TriageConfig) RawIPDemotesPort(role, proto string, port int) bool {
 		if p != proto {
 			continue
 		}
-		if portStr == "*" || portStr == strconv.Itoa(port) {
+		if portStr == strconv.Itoa(port) {
+			return true
+		}
+		// A wildcard never covers DNS (53) or DNS over TLS/QUIC (853): raw
+		// DNS to an outside IP is how a DNS tunnel looks. List them
+		// explicitly to demote them anyway.
+		if portStr == "*" && port != 53 && port != 853 {
 			return true
 		}
 	}
@@ -493,6 +563,100 @@ type NotificationsConfig struct {
 	Categories []string        `yaml:"categories"`
 	SMTP       SMTPConfig      `yaml:"smtp"`
 	Webhooks   []WebhookConfig `yaml:"webhooks"`
+	// Digest batches review alerts below Digest.ImmediateMinSeverity into
+	// one daily summary instead of one mail each. Off by default (every
+	// review alert that passes min_severity is sent at once, as before).
+	Digest DigestConfig `yaml:"digest"`
+}
+
+// DigestConfig is notifications.digest.
+type DigestConfig struct {
+	// Enabled turns the daily digest on. Gateway health notices are never
+	// held for it.
+	Enabled bool `yaml:"enabled"`
+	// ImmediateMinSeverity is the lowest review alert severity still sent
+	// at once (default critical). Review alerts below it that pass
+	// min_severity are held for the digest.
+	ImmediateMinSeverity string `yaml:"immediate_min_severity"`
+	// Time is the local send time, "HH:MM" 24-hour (default 09:00).
+	Time string `yaml:"time"`
+	// Timezone is an IANA zone name for Time (default UTC).
+	Timezone string `yaml:"timezone"`
+	// MaxItems caps the itemised host/target lines (default 15); the rest
+	// are summarised as "and N more".
+	MaxItems int `yaml:"max_items"`
+	// ConsoleURL, when set, is linked at the end of the digest.
+	ConsoleURL string `yaml:"console_url"`
+}
+
+// Digest defaults.
+const (
+	DefaultDigestTime     = "09:00"
+	DefaultDigestMaxItems = 15
+)
+
+// Location returns the digest time zone (UTC when unset or invalid;
+// Validate rejects an invalid one).
+func (d DigestConfig) Location() *time.Location {
+	if d.Timezone == "" {
+		return time.UTC
+	}
+	loc, err := time.LoadLocation(d.Timezone)
+	if err != nil {
+		return time.UTC
+	}
+	return loc
+}
+
+// ClockTime returns the digest send time as hour and minute.
+func (d DigestConfig) ClockTime() (hour, minute int, err error) {
+	t := d.Time
+	if t == "" {
+		t = DefaultDigestTime
+	}
+	pt, err := time.Parse("15:04", t)
+	if err != nil {
+		return 0, 0, fmt.Errorf("notifications.digest.time %q: want HH:MM (24-hour)", d.Time)
+	}
+	return pt.Hour(), pt.Minute(), nil
+}
+
+// ImmediateSeverity returns the resolved immediate_min_severity.
+func (d DigestConfig) ImmediateSeverity() string {
+	if d.ImmediateMinSeverity == "" {
+		return "critical"
+	}
+	return d.ImmediateMinSeverity
+}
+
+// Items returns the resolved max_items.
+func (d DigestConfig) Items() int {
+	if d.MaxItems <= 0 {
+		return DefaultDigestMaxItems
+	}
+	return d.MaxItems
+}
+
+// SeverityRank orders alert severities (info < medium < high < critical);
+// unknown values rank below info.
+func SeverityRank(s string) int {
+	switch strings.ToLower(s) {
+	case "critical":
+		return 4
+	case "high":
+		return 3
+	case "medium":
+		return 2
+	case "info":
+		return 1
+	}
+	return 0
+}
+
+// HoldsForDigest reports whether a review alert of severity is held for
+// the daily digest rather than sent at once.
+func (n NotificationsConfig) HoldsForDigest(severity string) bool {
+	return n.Digest.Enabled && SeverityRank(severity) < SeverityRank(n.Digest.ImmediateSeverity())
 }
 
 // DefaultReviewRealertSec is the review re-alert window when unset.
@@ -1037,6 +1201,13 @@ func (c *ServerConfig) Validate() error {
 			}
 		}
 	}
+	if c.Triage.RawIPCriticalRoles != nil {
+		for _, r := range *c.Triage.RawIPCriticalRoles {
+			if !slices.Contains(validHostRoles, r) {
+				return fmt.Errorf("triage.raw_ip_critical_roles: unknown role %q", r)
+			}
+		}
+	}
 	for role, list := range c.Triage.RawIPDemotePorts {
 		if !slices.Contains(rawIPDemotableRoles, role) {
 			return fmt.Errorf("triage.raw_ip_demote_ports: unsupported role %q (want one of %s)", role, strings.Join(rawIPDemotableRoles, ", "))
@@ -1174,6 +1345,33 @@ func (c *ServerConfig) Validate() error {
 	for _, cat := range c.Notifications.Categories {
 		if !slices.Contains(AlertCategories, cat) {
 			return fmt.Errorf("notifications.categories: unknown category %q (want %s)", cat, strings.Join(AlertCategories, ", "))
+		}
+	}
+	if err := c.Notifications.Digest.validate(); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (d DigestConfig) validate() error {
+	if _, _, err := d.ClockTime(); err != nil {
+		return err
+	}
+	if d.Timezone != "" {
+		if _, err := time.LoadLocation(d.Timezone); err != nil {
+			return fmt.Errorf("notifications.digest.timezone %q: %v", d.Timezone, err)
+		}
+	}
+	if d.ImmediateMinSeverity != "" && SeverityRank(d.ImmediateMinSeverity) == 0 {
+		return fmt.Errorf("notifications.digest.immediate_min_severity %q: want info, medium, high or critical", d.ImmediateMinSeverity)
+	}
+	if d.MaxItems < 0 {
+		return errors.New("notifications.digest.max_items must not be negative")
+	}
+	if d.ConsoleURL != "" {
+		u, err := url.Parse(d.ConsoleURL)
+		if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
+			return fmt.Errorf("notifications.digest.console_url %q: want an absolute http(s) URL", d.ConsoleURL)
 		}
 	}
 	return nil

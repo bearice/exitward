@@ -978,6 +978,21 @@ func (s *Store) BaselineExists(ctx context.Context, networkID, hostID, targetTyp
 	return err == nil, err
 }
 
+func (s *Store) BaselineFirstSeen(ctx context.Context, networkID, hostID, targetType, target, l4Proto string, dstPort int) (time.Time, bool, error) {
+	var fs time.Time
+	err := s.db(ctx).QueryRow(ctx, `
+		SELECT first_seen FROM egress_baselines
+		WHERE network_id = $1 AND host_id = $2 AND target_type = $3 AND target = $4 AND l4_proto = $5 AND dst_port = $6`,
+		networkID, hostID, targetType, target, l4Proto, dstPort).Scan(&fs)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return time.Time{}, false, nil
+	}
+	if err != nil {
+		return time.Time{}, false, err
+	}
+	return fs.UTC(), true, nil
+}
+
 // UpsertBaseline uses atomic INSERT ... ON CONFLICT DO UPDATE (race-free under concurrency).
 func (s *Store) UpsertBaseline(ctx context.Context, b store.BaselineRecord) (bool, error) {
 	if b.ID == "" {
@@ -2004,7 +2019,18 @@ func (s *Store) PruneRetention(ctx context.Context, cfg config.RetentionConfig, 
 	if err != nil {
 		return stats, err
 	}
-	stats.AlertsDeleted = sentDeleted + failedDeleted + undeliveredDeleted
+	// Alerts included in a sent digest age out like sent ones. Held alerts
+	// are kept until a digest takes them.
+	digestedDeleted, err := delChunked("alert_outbox", `status = 'digested' AND sent_at IS NOT NULL AND sent_at < $1`, alertCutoff)
+	if err != nil {
+		return stats, err
+	}
+	// Finished digest periods age out too, except the latest one, which
+	// anchors the next period's start.
+	if _, err := delChunked("alert_digests", `status <> 'pending' AND created_at < $1 AND period_end < (SELECT MAX(period_end) FROM alert_digests)`, alertCutoff); err != nil {
+		return stats, err
+	}
+	stats.AlertsDeleted = sentDeleted + failedDeleted + undeliveredDeleted + digestedDeleted
 	if stats.NoncesDeleted, err = delChunked("confirmation_nonces", `expires_at < $1`, nowUTC.Add(-24*time.Hour)); err != nil {
 		return stats, err
 	}
@@ -2016,4 +2042,211 @@ func (s *Store) PruneRetention(ctx context.Context, cfg config.RetentionConfig, 
 	// Note: idempotency_ledger is intentionally NOT pruned so policy write
 	// replay and digest-mismatch guarantees remain durable across time.
 	return stats, nil
+}
+
+// ---- Daily alert digest ----
+
+func (s *Store) HoldAlert(ctx context.Context, id string) error {
+	_, err := s.db(ctx).Exec(ctx, `UPDATE alert_outbox SET status = 'held', last_error = '' WHERE id = $1 AND status = 'pending'`, id)
+	return err
+}
+
+const pgDigestCols = `id, period_key, period_start, period_end, status, item_count, attempts, last_error, next_attempt, lease_until, merged_into, created_at, sent_at`
+
+func pgScanDigest(row pgx.Row) (*store.AlertDigestRecord, error) {
+	var d store.AlertDigestRecord
+	if err := row.Scan(&d.ID, &d.PeriodKey, &d.PeriodStart, &d.PeriodEnd, &d.Status, &d.ItemCount, &d.Attempts, &d.LastError,
+		&d.NextAttempt, &d.LeaseUntil, &d.MergedInto, &d.CreatedAt, &d.SentAt); err != nil {
+		return nil, err
+	}
+	d.PeriodStart, d.PeriodEnd = d.PeriodStart.UTC(), d.PeriodEnd.UTC()
+	d.NextAttempt, d.LeaseUntil, d.CreatedAt = d.NextAttempt.UTC(), d.LeaseUntil.UTC(), d.CreatedAt.UTC()
+	if d.SentAt != nil {
+		t := d.SentAt.UTC()
+		d.SentAt = &t
+	}
+	return &d, nil
+}
+
+func (s *Store) OpenAlertDigest(ctx context.Context, p store.DigestPeriod) (*store.AlertDigestRecord, error) {
+	tx, err := s.db(ctx).Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	// Serialise digest creation across servers sharing the database; held
+	// alerts written concurrently wait for the next period.
+	if _, err := tx.Exec(ctx, `LOCK TABLE alert_digests IN SHARE ROW EXCLUSIVE MODE`); err != nil {
+		return nil, err
+	}
+	now, end := p.Now.UTC(), p.End.UTC()
+	var n int
+	if err := tx.QueryRow(ctx, `SELECT COUNT(*) FROM alert_digests WHERE period_key = $1`, p.Key).Scan(&n); err != nil {
+		return nil, err
+	}
+	if n > 0 {
+		return nil, nil
+	}
+	var total int
+	var lastEnd *time.Time
+	if err := tx.QueryRow(ctx, `SELECT COUNT(*), MAX(period_end) FROM alert_digests`).Scan(&total, &lastEnd); err != nil {
+		return nil, err
+	}
+	rec := store.AlertDigestRecord{
+		ID: store.NewID(), PeriodKey: p.Key, PeriodEnd: end, NextAttempt: now,
+		LeaseUntil: time.Unix(0, 0).UTC(), CreatedAt: now,
+	}
+	if total == 0 {
+		rec.Status, rec.PeriodStart, rec.LastError = "skipped", end, "anchor: digest enabled; held alerts go into the next digest"
+	} else {
+		if lastEnd != nil && !lastEnd.Before(end) {
+			return nil, nil
+		}
+		var leased int
+		if err := tx.QueryRow(ctx, `SELECT COUNT(*) FROM alert_digests WHERE status = 'pending' AND lease_until > $1`, now).Scan(&leased); err != nil {
+			return nil, err
+		}
+		if leased > 0 {
+			return nil, nil
+		}
+		if lastEnd != nil {
+			rec.PeriodStart = lastEnd.UTC()
+		}
+		var minStart *time.Time
+		if err := tx.QueryRow(ctx, `SELECT MIN(period_start) FROM alert_digests WHERE status = 'pending'`).Scan(&minStart); err != nil {
+			return nil, err
+		}
+		if minStart != nil {
+			rec.PeriodStart = minStart.UTC()
+		}
+		rec.Status = "pending"
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO alert_digests (`+pgDigestCols+`) VALUES ($1, $2, $3, $4, $5, 0, 0, $6, $7, $8, '', $9, NULL)`,
+		rec.ID, rec.PeriodKey, rec.PeriodStart, end, rec.Status, rec.LastError, now, rec.LeaseUntil, now); err != nil {
+		return nil, err
+	}
+	if rec.Status == "pending" {
+		if _, err := tx.Exec(ctx, `UPDATE alert_digests SET status = 'merged', merged_into = $1, lease_until = $2 WHERE status = 'pending' AND id <> $1`,
+			rec.ID, rec.LeaseUntil); err != nil {
+			return nil, err
+		}
+		tag, err := tx.Exec(ctx, `UPDATE alert_outbox SET digest_id = $1 WHERE status = 'held' AND created_at < $2`, rec.ID, end)
+		if err != nil {
+			return nil, err
+		}
+		rec.ItemCount = int(tag.RowsAffected())
+		if rec.ItemCount == 0 {
+			rec.Status, rec.LastError = "skipped", "nothing to report"
+		}
+		if _, err := tx.Exec(ctx, `UPDATE alert_digests SET item_count = $1, status = $2, last_error = $3 WHERE id = $4`,
+			rec.ItemCount, rec.Status, rec.LastError, rec.ID); err != nil {
+			return nil, err
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return &rec, nil
+}
+
+func (s *Store) ClaimAlertDigest(ctx context.Context, now time.Time, lease time.Duration) (*store.AlertDigestRecord, error) {
+	d, err := pgScanDigest(s.db(ctx).QueryRow(ctx, `
+		WITH c AS (
+			SELECT id FROM alert_digests
+			WHERE status = 'pending' AND next_attempt <= $1 AND lease_until <= $1
+			ORDER BY period_end ASC LIMIT 1
+			FOR UPDATE SKIP LOCKED
+		)
+		UPDATE alert_digests d SET lease_until = $2 FROM c WHERE d.id = c.id
+		RETURNING d.id, d.period_key, d.period_start, d.period_end, d.status, d.item_count, d.attempts, d.last_error,
+			d.next_attempt, d.lease_until, d.merged_into, d.created_at, d.sent_at`,
+		now.UTC(), now.UTC().Add(lease)))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	return d, err
+}
+
+func (s *Store) ListAlertDigestItems(ctx context.Context, digestID string) ([]store.DigestItem, error) {
+	rows, err := s.db(ctx).Query(ctx, `
+		SELECT a.id, a.network_id, a.review_item_id, a.severity, a.title, a.created_at,
+			COALESCE(r.host_id, ''), COALESCE(h.display_name, ''), COALESCE(h.role, ''), COALESCE(h.protected, FALSE),
+			COALESCE(r.target_type, ''), COALESCE(r.target, ''), COALESCE(r.l4_proto, ''), COALESCE(r.dst_port, 0),
+			COALESCE(r.trigger_reasons_json::text, '[]'), COALESCE(r.evidence_json::text, '{}'), COALESCE(r.risk_score, 0),
+			COALESCE(r.status, ''), COALESCE(r.occurrence_count, 0), COALESCE(r.created_at, a.created_at)
+		FROM alert_outbox a
+		LEFT JOIN review_items r ON r.id = a.review_item_id
+		LEFT JOIN hosts h ON h.network_id = r.network_id AND h.id = r.host_id
+		WHERE a.digest_id = $1
+		ORDER BY a.created_at ASC, a.id ASC`, digestID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []store.DigestItem
+	for rows.Next() {
+		var it store.DigestItem
+		if err := rows.Scan(&it.AlertID, &it.NetworkID, &it.ReviewItemID, &it.Severity, &it.Title, &it.CreatedAt,
+			&it.HostID, &it.HostName, &it.HostRole, &it.HostProtected, &it.TargetType, &it.Target, &it.Proto, &it.Port,
+			&it.ReasonsJSON, &it.EvidenceJSON, &it.Risk, &it.ReviewStatus, &it.Occurrences, &it.ReviewCreatedAt); err != nil {
+			return nil, err
+		}
+		it.CreatedAt, it.ReviewCreatedAt = it.CreatedAt.UTC(), it.ReviewCreatedAt.UTC()
+		out = append(out, it)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) AlertDigestStats(ctx context.Context, start, end time.Time, severities []string) (store.DigestStats, error) {
+	var st store.DigestStats
+	if err := s.db(ctx).QueryRow(ctx, `SELECT COUNT(*) FROM review_items WHERE status = ANY($1::text[])`, store.ActiveReviewStatuses).Scan(&st.OpenReviews); err != nil {
+		return st, err
+	}
+	if len(severities) == 0 {
+		return st, nil
+	}
+	rows, err := s.db(ctx).Query(ctx, `
+		SELECT id, network_id, review_item_id, dedup_key, severity, title, status, created_at, sent_at
+		FROM alert_outbox
+		WHERE status = 'sent' AND review_item_id <> '' AND sent_at >= $1 AND sent_at < $2 AND severity = ANY($3::text[])
+		ORDER BY sent_at ASC, id ASC`, start.UTC(), end.UTC(), severities)
+	if err != nil {
+		return st, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var a store.AlertOutboxRecord
+		if err := rows.Scan(&a.ID, &a.NetworkID, &a.ReviewItemID, &a.DedupKey, &a.Severity, &a.Title, &a.Status, &a.CreatedAt, &a.SentAt); err != nil {
+			return st, err
+		}
+		a.CreatedAt = a.CreatedAt.UTC()
+		if a.SentAt != nil {
+			t := a.SentAt.UTC()
+			a.SentAt = &t
+		}
+		st.Immediate = append(st.Immediate, a)
+	}
+	return st, rows.Err()
+}
+
+func (s *Store) MarkAlertDigestResult(ctx context.Context, id string, sent bool, errMsg string, next time.Time) error {
+	now := time.Now().UTC()
+	epoch := time.Unix(0, 0).UTC()
+	if !sent {
+		_, err := s.db(ctx).Exec(ctx, `UPDATE alert_digests SET attempts = attempts + 1, last_error = $1, next_attempt = $2, lease_until = $3 WHERE id = $4 AND status = 'pending'`,
+			errMsg, next.UTC(), epoch, id)
+		return err
+	}
+	tx, err := s.db(ctx).Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, `UPDATE alert_digests SET status = 'sent', attempts = attempts + 1, last_error = $4, sent_at = $1, lease_until = $2 WHERE id = $3`, now, epoch, id, errMsg); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE alert_outbox SET status = 'digested', sent_at = $1 WHERE digest_id = $2 AND status = 'held'`, now, id); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }

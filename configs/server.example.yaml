@@ -182,6 +182,17 @@ notifications:
   # Optional: deliver only these kinds of alert ("gateway_health" = gateway
   # lost/recovered and adapter health, "review" = review alerts). Empty = all.
   # categories: ["gateway_health"]
+  # Daily digest: review alerts below immediate_min_severity that pass
+  # min_severity are not mailed one by one but summarised once a day at
+  # time (24-hour, in timezone). Gateway health notices are never held.
+  # Off by default (every review alert is mailed at once).
+  digest:
+    enabled: false
+    immediate_min_severity: "critical" # lower review alerts go to the digest
+    time: "09:00"
+    timezone: "UTC"                    # IANA name, e.g. "Asia/Tokyo"
+    max_items: 15                      # host/target lines, then "and N more"
+    # console_url: "https://exitward.example/"
   smtp:
     enabled: false
     host: "192.0.2.25"
@@ -251,6 +262,17 @@ triage:
   raw_ip_demote_roles: ["mobile", "workstation"]
   # Ordinary ports per role ("tcp/443", "udp/*"); unlisted roles use the
   # workstation list, a role with [] is never demoted. (defaults shown)
+  # IDS categories (exact Suricata classtype text) whose critical signals
+  # score high; protected hosts keep the reported severity. Example for
+  # policy-style rulesets: ["Potential Corporate Privacy Violation"].
+  ids_noncritical_categories: []
+  # Roles whose raw_ip findings are critical (protected hosts always are).
+  # A role left out scores high (daily digest when it is enabled).
+  raw_ip_critical_roles: ["server", "infra", "iot"]
+  # One connection sending at least this many bytes to a destination the
+  # host had no baseline for is a critical large_upload finding, on any
+  # host. -1 disables. (default 52428800 = 50 MiB)
+  large_upload_bytes: 52428800
   raw_ip_demote_ports: {workstation: ["tcp/80", "tcp/443", "udp/443", "tcp/993"], mobile: ["tcp/80", "tcp/443", "udp/443", "tcp/993", "tcp/5223", "tcp/5228", "udp/*"]}
   raw_ip_demote_max_bytes_out: 10485760 # 10 MiB
   beacon:

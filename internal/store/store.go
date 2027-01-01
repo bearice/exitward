@@ -149,6 +149,8 @@ type Store interface {
 
 	UpsertBaseline(ctx context.Context, b BaselineRecord) (isNew bool, err error)
 	BaselineExists(ctx context.Context, networkID, hostID, targetType, target, l4Proto string, dstPort int) (bool, error)
+	// BaselineFirstSeen returns the first_seen of a baseline key (ok false if absent).
+	BaselineFirstSeen(ctx context.Context, networkID, hostID, targetType, target, l4Proto string, dstPort int) (time.Time, bool, error)
 	CountNewBaselinesSince(ctx context.Context, networkID, hostID string, since time.Time) (int, error)
 	ListBaselines(ctx context.Context, q BaselineQuery) ([]BaselineRecord, error)
 
@@ -189,6 +191,33 @@ type Store interface {
 	// DeferAlert puts a claimed, still pending alert back until next
 	// without counting an attempt or touching last_error.
 	DeferAlert(ctx context.Context, id string, next time.Time) error
+
+	// HoldAlert turns a claimed pending alert into a held one, kept for the
+	// daily digest (status held; never sent on its own).
+	HoldAlert(ctx context.Context, id string) error
+	// OpenAlertDigest creates the digest for p if no row has p.Key yet, in
+	// one transaction. The first digest row ever is an anchor recorded as
+	// skipped (held alerts wait for the next period, so enabling the digest
+	// sends no burst). Otherwise the new row covers the time since the
+	// previous period's end, takes every held alert created before p.End
+	// and merges every unsent earlier digest (status merged, its alerts
+	// move over), so at most one digest is ever outstanding. It does
+	// nothing while an earlier digest is being sent (claim lease) or when
+	// p.End is not after the latest period's end. A period with no held
+	// alert is recorded as skipped. It returns the row created, or nil.
+	OpenAlertDigest(ctx context.Context, p DigestPeriod) (*AlertDigestRecord, error)
+	// ClaimAlertDigest leases the oldest pending digest whose retry is due.
+	ClaimAlertDigest(ctx context.Context, now time.Time, lease time.Duration) (*AlertDigestRecord, error)
+	// ListAlertDigestItems returns the held alerts of a digest.
+	ListAlertDigestItems(ctx context.Context, digestID string) ([]DigestItem, error)
+	// AlertDigestStats returns the open review count and the review alerts
+	// at severities sent in [start, end).
+	AlertDigestStats(ctx context.Context, start, end time.Time, severities []string) (DigestStats, error)
+	// MarkAlertDigestResult records a send: sent marks the digest sent
+	// (last_error = errMsg, e.g. a partial delivery note) and its held
+	// alerts digested (sent_at = now); otherwise the digest stays pending
+	// with last_error and is retried at next.
+	MarkAlertDigestResult(ctx context.Context, id string, sent bool, errMsg string, next time.Time) error
 
 	PruneRetention(ctx context.Context, cfg config.RetentionConfig, alertDedupWindow time.Duration, now time.Time) (RetentionStats, error)
 
