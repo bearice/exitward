@@ -320,3 +320,83 @@ func TestHelperConfigPolicyKeys(t *testing.T) {
 		t.Fatalf("typo key must be rejected, got %v", err)
 	}
 }
+
+// Re-review B1, the reviewer's sequence: in ed25519 mode with the ML-DSA key
+// pinned the mark is dual-signed at revision 6; a compromised agent re-stages
+// a stripped copy of the current bundle, then after the switch replays the
+// genuine dual-signed revision 4. The ratchet refuses both.
+func TestHelperStrippedRestageCannotReopenReplayWindow(t *testing.T) {
+	k := newTestKey(t)
+	ml := policytest.NewMLKey(t)
+	pinned := func(c *Config) { c.MLDSA65PublicKeys = []string{base64.StdEncoding.EncodeToString(ml.Pub.Bytes())} }
+	at := func(rev int64) bundleOpts {
+		o := renderFixture(k)
+		o.rev, o.state, o.revSHA, o.issued = rev, rev, "rev-"+string(rune('a'+rev)), testNow.Add(time.Duration(rev)*time.Second)
+		return o
+	}
+	s, _, cfg := newTestServer(t, k, pinned)
+	rev4 := dualEnvelope(t, k, ml, at(4))
+	stageCommit(t, s, rev4)
+	rev6 := dualEnvelope(t, k, ml, at(6))
+	if st := stageCommit(t, s, rev6); st.MLDSA65FloorRevision != 6 {
+		t.Fatalf("dual floor not recorded: %+v", st)
+	}
+	if _, err := s.Stage(context.Background(), rev6.WithoutMLDSA65()); httpCode(err) != http.StatusConflict {
+		t.Fatalf("stripped re-stage of the current bundle must be refused, got %v", err)
+	}
+	// The ratchet survives a restart in ed25519 mode.
+	s, _, _ = newTestServer(t, k, func(c *Config) { c.HWMPath = cfg.HWMPath; pinned(c) })
+	if err := s.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Stage(context.Background(), rev6.WithoutMLDSA65()); httpCode(err) != http.StatusConflict {
+		t.Fatalf("stripped re-stage after restart must be refused, got %v", err)
+	}
+	var saved protocol.AgentPolicyEnvelope
+	raw, _ := os.ReadFile(cfg.HWMPath)
+	if json.Unmarshal(raw, &saved) != nil || !saved.HasMLDSA65() {
+		t.Fatal("helper mark lost its ML-DSA-65 signature")
+	}
+	d, _, _ := newTestServer(t, k, func(c *Config) { c.HWMPath = cfg.HWMPath; dualMode(ml)(c) })
+	if err := d.Start(context.Background()); err != nil || d.Status().Mode != ModeActive {
+		t.Fatalf("switch: %v %+v", err, d.Status())
+	}
+	if _, err := d.Stage(context.Background(), rev4); httpCode(err) != http.StatusConflict {
+		t.Fatalf("replay of genuine revision 4 after the switch must be refused, got %v", err)
+	}
+}
+
+// A newer genuine bundle that carries only Ed25519 (server rolled back, say)
+// is accepted in ed25519 mode, so policy does not get stuck; the dual-signed
+// floor stays, and after the switch it still refuses older bundles while the
+// next dual-signed bundle is accepted.
+func TestHelperNewerEd25519OnlyBundleKeepsDualFloor(t *testing.T) {
+	k := newTestKey(t)
+	ml := policytest.NewMLKey(t)
+	pinned := func(c *Config) { c.MLDSA65PublicKeys = []string{base64.StdEncoding.EncodeToString(ml.Pub.Bytes())} }
+	at := func(rev int64) bundleOpts {
+		o := renderFixture(k)
+		o.rev, o.state, o.revSHA, o.issued = rev, rev, "rev-"+string(rune('a'+rev)), testNow.Add(time.Duration(rev)*time.Second)
+		return o
+	}
+	s, _, cfg := newTestServer(t, k, pinned)
+	rev4 := dualEnvelope(t, k, ml, at(4))
+	stageCommit(t, s, rev4)
+	stageCommit(t, s, dualEnvelope(t, k, ml, at(6)))
+	if st := stageCommit(t, s, makeEnvelope(k, at(7))); st.AppliedRevision != 7 || st.MLDSA65FloorRevision != 6 || st.MLDSA65Verified == nil || *st.MLDSA65Verified {
+		t.Fatalf("newer Ed25519-only bundle: %+v", st)
+	}
+	d, _, _ := newTestServer(t, k, func(c *Config) { c.HWMPath = cfg.HWMPath; dualMode(ml)(c) })
+	if err := d.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if st := d.Status(); st.Mode != ModeBootstrap || !strings.Contains(st.LastError, "revision 6") {
+		t.Fatalf("Ed25519-only mark must be ignored, dual floor kept: %+v", st)
+	}
+	if _, err := d.Stage(context.Background(), rev4); httpCode(err) != http.StatusConflict {
+		t.Fatalf("replay below the dual floor must be refused, got %v", err)
+	}
+	if st := stageCommit(t, d, dualEnvelope(t, k, ml, at(8))); st.Mode != ModeActive || st.MLDSA65FloorRevision != 8 {
+		t.Fatalf("next dual-signed bundle: %+v", st)
+	}
+}

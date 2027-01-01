@@ -44,15 +44,21 @@ type applied struct {
 // Server holds helper state. All mutating operations, including nft
 // execution, are serialized by mu.
 type Server struct {
-	mu        sync.Mutex
-	cfg       *Config
-	rc        RenderConfig
-	trust     *protocol.PolicyTrust
-	skew      time.Duration
-	runner    Runner
-	now       func() time.Time
-	logger    *slog.Logger
-	hwm       *highWater
+	mu     sync.Mutex
+	cfg    *Config
+	rc     RenderConfig
+	trust  *protocol.PolicyTrust
+	skew   time.Duration
+	runner Runner
+	now    func() time.Time
+	logger *slog.Logger
+	hwm    *highWater
+	// dualFloor is the newest committed bundle whose ML-DSA-65 signature
+	// verified against a pinned key (persisted at dualFloorPath). It is a
+	// ratchet: a bundle lacking a valid ML-DSA-65 signature may replace it
+	// only if strictly newer, so an agent cannot strip the signature from
+	// the current bundle to turn the mark Ed25519-only before the switch.
+	dualFloor *highWater
 	blocked   bool
 	applied   applied
 	lastError string
@@ -100,6 +106,9 @@ func (s *Server) statusLocked() protocol.NFTHelperStatus {
 		RulesetSHA256: s.applied.rulesetSHA, BundleSHA256: s.applied.bundleSHA, Mode: mode, LastError: s.lastError,
 		DNSAllowActive: len(s.dns.live), SignatureMode: string(s.trust.Mode()),
 		TrustedMLDSA65KeyIDs: s.trust.MLDSA65KeyIDs(), LastRejection: s.lastRejection}
+	if s.dualFloor != nil {
+		st.MLDSA65FloorRevision = s.dualFloor.PolicyRevision
+	}
 	if s.check != nil {
 		ok := s.check.MLDSA65Verified()
 		st.MLDSA65Verified = &ok
@@ -144,6 +153,7 @@ func (s *Server) Start(ctx context.Context) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := s.now()
+	s.loadDualFloorLocked()
 	var cached *protocol.AgentPolicyBundle
 	var cachedEnv protocol.AgentPolicyEnvelope
 	var cachedChk protocol.SignatureCheck
@@ -165,18 +175,26 @@ func (s *Server) Start(ctx context.Context) error {
 			s.lastError = "helper high-water mark invalid (" + verr.Error() + "); manual reset required"
 			break
 		}
+		h := highWaterOf(b, cachedEnv.SHA256)
+		if chk.MLDSA65Verified() && (s.dualFloor == nil || checkHighWater(s.dualFloor, h) == nil) {
+			// Seeds the ratchet on upgrade and repairs a lost floor file.
+			s.saveDualFloorLocked(cachedEnv, h)
+		}
 		if !enforceable {
 			// A mark that only an Ed25519 signature vouches for, under a
 			// mode that requires ML-DSA-65 as well. It is not trusted as the
 			// rollback floor: a mark forged with a compromised Ed25519 key
 			// before the switch would otherwise lock out real policy for
-			// good. The next dual-signed bundle the agent stages becomes the
-			// floor. See docs/POLICY_SIGNING.md for the residual replay window.
-			s.logger.Warn("ignoring Ed25519-only helper high-water mark under dual signature mode", "revision", b.PolicyRevision, "mldsa65_error", chk.MLDSA65Error)
-			s.lastError = "helper high-water mark (revision " + fmt.Sprint(b.PolicyRevision) + ") is not signed with ML-DSA-65 and signature_mode is " + string(s.trust.Mode()) + "; ignored it, strict bootstrap loaded until the agent stages a dual-signed bundle, which becomes the new rollback floor"
+			// good. The dual-signed floor, if any, still applies.
+			s.hwm = s.dualFloor
+			floor := "none"
+			if s.dualFloor != nil {
+				floor = "revision " + fmt.Sprint(s.dualFloor.PolicyRevision)
+			}
+			s.logger.Warn("ignoring Ed25519-only helper high-water mark under dual signature mode", "revision", b.PolicyRevision, "mldsa65_error", chk.MLDSA65Error, "dual_signed_floor", floor)
+			s.lastError = "helper high-water mark (revision " + fmt.Sprint(b.PolicyRevision) + ") is not signed with ML-DSA-65 and signature_mode is " + string(s.trust.Mode()) + "; ignored it (dual-signed rollback floor: " + floor + "), strict bootstrap loaded until the agent stages a dual-signed bundle"
 			break
 		}
-		h := highWaterOf(b, cachedEnv.SHA256)
 		s.hwm = &h
 		issued, _ := time.Parse(time.RFC3339Nano, b.IssuedAt)
 		until, _ := time.Parse(time.RFC3339Nano, b.ValidUntil)
@@ -270,7 +288,7 @@ func (s *Server) Stage(ctx context.Context, env protocol.AgentPolicyEnvelope) (_
 	if b.NetworkID != s.cfg.NetworkID {
 		return nil, reject(http.StatusConflict, errors.New("agent policy network_id does not match helper network_id"))
 	}
-	if err := checkHighWater(s.hwm, highWaterOf(b, env.SHA256)); err != nil {
+	if err := s.checkFloorsLocked(highWaterOf(b, env.SHA256), chk); err != nil {
 		return nil, reject(http.StatusConflict, err)
 	}
 	rs, err := Render(s.rc, b, now)
@@ -319,13 +337,23 @@ func (s *Server) Commit(ctx context.Context, req protocol.NFTHelperCommitRequest
 		return nil, reject(http.StatusUnprocessableEntity, err)
 	}
 	next := highWaterOf(st.bundle, st.env.SHA256)
-	if err := checkHighWater(s.hwm, next); err != nil {
+	if err := s.checkFloorsLocked(next, st.check); err != nil {
 		s.stage = nil
 		return nil, reject(http.StatusConflict, err)
 	}
 	// The durable high-water mark advances before the kernel load, as in the
 	// agent: a failed apply can be retried with the same bundle, but a crash
 	// can never re-open a rollback window.
+	if st.check.MLDSA65Verified() {
+		// The ratchet is written first: a crash between the two writes
+		// leaves the floor at least as new as the mark.
+		if err := saveAtomicJSON(s.dualFloorPath(), st.env); err != nil {
+			s.lastError = "persist dual-signed high-water mark: " + err.Error()
+			return nil, err
+		}
+		df := next
+		s.dualFloor = &df
+	}
 	if err := saveAtomicJSON(s.cfg.HWMPath, st.env); err != nil {
 		s.lastError = "persist high-water mark: " + err.Error()
 		return nil, err
@@ -346,6 +374,74 @@ func (s *Server) Commit(ctx context.Context, req protocol.NFTHelperCommitRequest
 		"ruleset_sha256", st.ruleset.SHA256, "dry_run", s.cfg.DryRun)
 	st2 := s.statusLocked()
 	return &st2, nil
+}
+
+// errStripsDualFloor rejects an envelope that would replace the dual-signed
+// mark with a copy of the same bundle lacking a valid ML-DSA-65 signature.
+var errStripsDualFloor = errors.New("agent policy would replace a dual-signed high-water mark with a copy lacking a valid ML-DSA-65 signature")
+
+// checkFloorsLocked applies the rollback checks against the normal mark and
+// the dual-signed floor. A bundle without a valid ML-DSA-65 signature must be
+// strictly newer than the dual-signed floor; a newer Ed25519-only bundle
+// (e.g. from a rolled-back server) is still accepted in ed25519 mode, and the
+// floor stays where it was.
+func (s *Server) checkFloorsLocked(next highWater, chk protocol.SignatureCheck) error {
+	if err := checkHighWater(s.hwm, next); err != nil {
+		return err
+	}
+	if s.dualFloor == nil {
+		return nil
+	}
+	if err := checkHighWater(s.dualFloor, next); err != nil {
+		return err
+	}
+	if !chk.MLDSA65Verified() && next.BundleSHA256 == s.dualFloor.BundleSHA256 {
+		return errStripsDualFloor
+	}
+	return nil
+}
+
+func (s *Server) dualFloorPath() string { return s.cfg.HWMPath + ".mldsa65" }
+
+// loadDualFloorLocked restores the dual-signed floor. A file that fails even
+// the Ed25519 check is corrupt or foreign and blocks, like the normal mark.
+// One whose ML-DSA-65 signature no longer verifies (its key was unpinned) is
+// ignored with a warning.
+func (s *Server) loadDualFloorLocked() {
+	raw, err := os.ReadFile(s.dualFloorPath())
+	if errors.Is(err, os.ErrNotExist) {
+		return
+	}
+	var env protocol.AgentPolicyEnvelope
+	if err == nil {
+		err = json.Unmarshal(raw, &env)
+	}
+	var b *protocol.AgentPolicyBundle
+	var chk protocol.SignatureCheck
+	if err == nil {
+		b, chk, _, err = s.verifyStored(env)
+	}
+	if err != nil {
+		s.blocked = true
+		s.lastError = "helper dual-signed high-water mark invalid (" + err.Error() + "); manual reset required"
+		return
+	}
+	if !chk.MLDSA65Verified() {
+		s.logger.Warn("ignoring dual-signed high-water mark whose ML-DSA-65 signature no longer verifies", "revision", b.PolicyRevision, "mldsa65_error", chk.MLDSA65Error)
+		return
+	}
+	h := highWaterOf(b, env.SHA256)
+	s.dualFloor = &h
+}
+
+func (s *Server) saveDualFloorLocked(env protocol.AgentPolicyEnvelope, h highWater) {
+	if s.dualFloor != nil && *s.dualFloor == h {
+		return
+	}
+	if err := saveAtomicJSON(s.dualFloorPath(), env); err != nil {
+		s.logger.Warn("persist dual-signed high-water mark failed", "err", err)
+	}
+	s.dualFloor = &h
 }
 
 // noteRejection records a stage/commit rejection for status. Only verdicts

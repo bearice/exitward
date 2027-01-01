@@ -213,3 +213,46 @@ func TestKeyRegistryEd25519DeliberateRotation(t *testing.T) {
 		t.Fatalf("Ed25519 rotation: %v %+v", err, reg.keys)
 	}
 }
+
+// Re-review B2: rotate_from set with a missing (e.g. mistyped) new key path
+// must not generate a random key and retire the active one.
+func TestKeyRegistryRotationNeverGenerates(t *testing.T) {
+	for _, alg := range []string{AlgorithmMLDSA65, AlgorithmEd25519} {
+		t.Run(alg, func(t *testing.T) {
+			dir := t.TempDir()
+			reg := &fakeRegistry{}
+			s, err := load(t, config.PolicyConfig{}, dir, reg, t0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := GenerateKeyFile(filepath.Join(dir, "next.pem"), alg); err != nil {
+				t.Fatal(err)
+			}
+			typo := filepath.Join(dir, "nxet.pem")
+			cfg := config.PolicyConfig{MLDSA65SigningKeyPath: typo, MLDSA65RotateFromKeyID: s.MLDSA65KeyID()}
+			activeBefore := reg.active(AlgorithmMLDSA65)
+			if alg == AlgorithmEd25519 {
+				cfg = config.PolicyConfig{SigningKeyPath: typo, RotateFromKeyID: s.KeyID()}
+				activeBefore = reg.active(AlgorithmEd25519)
+			}
+			recorded := reg.recordedCalled
+			_, err = load(t, cfg, dir, reg, t0.Add(time.Hour))
+			if err == nil || !strings.Contains(err.Error(), "a rotation never generates a key") {
+				t.Fatalf("rotation with a missing key file must fail: %v", err)
+			}
+			if _, serr := os.Stat(typo); !os.IsNotExist(serr) {
+				t.Fatal("a key file was created during a rotation")
+			}
+			if reg.recordedCalled != recorded || reg.active(alg) != activeBefore {
+				t.Fatalf("registry changed: %+v", reg.keys)
+			}
+			// An unreadable new key is an error too, and changes nothing.
+			if err := os.WriteFile(typo, []byte("garbage"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := load(t, cfg, dir, reg, t0.Add(time.Hour)); err == nil || reg.recordedCalled != recorded {
+				t.Fatalf("unreadable rotation key: %v", err)
+			}
+		})
+	}
+}

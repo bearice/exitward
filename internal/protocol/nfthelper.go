@@ -47,6 +47,11 @@ type NFTHelperStatus struct {
 	// example a missing ML-DSA-65 signature); it is not cleared by a later
 	// success, so a transient rejection stays visible.
 	LastRejection string `json:"last_rejection,omitempty"`
+	// MLDSA65FloorRevision is the revision of the helper's dual-signed
+	// rollback floor: the newest committed bundle whose ML-DSA-65 signature
+	// verified. Before switching to ed25519+mldsa65 it should equal
+	// applied_revision.
+	MLDSA65FloorRevision int64 `json:"mldsa65_floor_revision,omitempty"`
 }
 
 type NFTHelperStageResponse struct {

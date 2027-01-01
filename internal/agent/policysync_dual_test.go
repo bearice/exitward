@@ -25,16 +25,18 @@ type dualPolicyServer struct {
 	mu  sync.Mutex
 	env protocol.AgentPolicyEnvelope
 	srv *httptest.Server
+	// ignoreIfNoneMatch simulates a network attacker that always serves env.
+	ignoreIfNoneMatch bool
 }
 
 func newDualPolicyServer(t *testing.T) *dualPolicyServer {
 	p := &dualPolicyServer{}
 	p.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p.mu.Lock()
-		env := p.env
+		env, mitm := p.env, p.ignoreIfNoneMatch
 		p.mu.Unlock()
 		w.Header().Set("ETag", "\""+env.SHA256+"\"")
-		if r.Header.Get("If-None-Match") == w.Header().Get("ETag") {
+		if !mitm && r.Header.Get("If-None-Match") == w.Header().Get("ETag") {
 			w.WriteHeader(http.StatusNotModified)
 			return
 		}
@@ -364,5 +366,75 @@ func TestPolicySyncRemovingOldKeyTooEarlyFailsClosed(t *testing.T) {
 	r := f.syncer(f.cfg("ed25519", []ed25519.PublicKey{newPub}, nil), f.now)
 	if err := r.LoadCache(); err == nil || !strings.Contains(err.Error(), "manual reset") {
 		t.Fatalf("unverifiable high-water mark: %v", err)
+	}
+}
+
+// Re-review B1 for the agent's own mark: a network attacker strips the
+// ML-DSA-65 signature from the current bundle while the agent is in ed25519
+// mode, then replays an older genuine dual-signed bundle after the switch.
+func TestPolicySyncStrippedCopyCannotReopenReplayWindow(t *testing.T) {
+	f := newDualFixture(t)
+	edCfg := f.cfg("ed25519", []ed25519.PublicKey{f.pub}, []policytest.MLKey{f.ml})
+	s := f.syncer(edCfg, f.now.Add(time.Minute))
+	rev4 := f.dual(4, f.now)
+	f.srv.set(rev4)
+	if _, err := s.SyncOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	rev6 := f.dual(6, f.now.Add(time.Second))
+	f.srv.set(rev6)
+	if _, err := s.SyncOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	// A network attacker ignores If-None-Match and serves the stripped copy.
+	f.srv.mu.Lock()
+	f.srv.ignoreIfNoneMatch = true
+	f.srv.mu.Unlock()
+	f.srv.set(rev6.WithoutMLDSA65())
+	if _, err := s.SyncOnce(context.Background()); err == nil || !strings.Contains(err.Error(), "dual-signed") {
+		t.Fatalf("stripped copy of the current bundle must be refused: %v", err)
+	}
+	// Also after a restart in ed25519 mode.
+	r := f.syncer(edCfg, f.now.Add(time.Minute))
+	if err := r.LoadCache(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.SyncOnce(context.Background()); err == nil {
+		t.Fatal("stripped copy accepted after restart")
+	}
+	d := f.syncer(f.cfg("ed25519+mldsa65", []ed25519.PublicKey{f.pub}, []policytest.MLKey{f.ml}), f.now.Add(time.Minute))
+	if err := d.LoadCache(); err != nil || d.Status().Status != "ok" {
+		t.Fatalf("switch: %v %+v", err, d.Status())
+	}
+	f.srv.set(rev4)
+	if _, err := d.SyncOnce(context.Background()); err == nil || !strings.Contains(err.Error(), "rollback") {
+		t.Fatalf("replay of genuine revision 4 after the switch must be refused: %v", err)
+	}
+}
+
+// A newer genuine Ed25519-only bundle is accepted in ed25519 mode; the
+// dual-signed floor stays and still protects after the switch.
+func TestPolicySyncNewerEd25519OnlyBundleKeepsDualFloor(t *testing.T) {
+	f := newDualFixture(t)
+	at := f.now.Add(time.Minute)
+	s := f.syncer(f.cfg("ed25519", []ed25519.PublicKey{f.pub}, []policytest.MLKey{f.ml}), at)
+	rev4 := f.dual(4, f.now)
+	for _, env := range []protocol.AgentPolicyEnvelope{rev4, f.dual(6, f.now.Add(time.Second)), f.legacy(7, f.now.Add(2*time.Second))} {
+		f.srv.set(env)
+		if _, err := s.SyncOnce(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	d := f.syncer(f.cfg("ed25519+mldsa65", []ed25519.PublicKey{f.pub}, []policytest.MLKey{f.ml}), at)
+	if err := d.LoadCache(); err == nil || !strings.Contains(err.Error(), "revision 6") {
+		t.Fatalf("Ed25519-only cache must fall back to the dual floor: %v", err)
+	}
+	f.srv.set(rev4)
+	if _, err := d.SyncOnce(context.Background()); err == nil || !strings.Contains(err.Error(), "rollback") {
+		t.Fatalf("replay below the dual floor accepted: %v", err)
+	}
+	f.srv.set(f.dual(8, f.now.Add(3*time.Second)))
+	if _, err := d.SyncOnce(context.Background()); err != nil {
+		t.Fatalf("next dual-signed bundle: %v", err)
 	}
 }

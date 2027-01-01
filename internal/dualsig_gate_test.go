@@ -157,8 +157,21 @@ func TestSigningKeyRegistryGate(t *testing.T) {
 			if _, err := policy.LoadSigner(ctx, config.PolicyConfig{DataDir: dir}, "", st, nil, now); err == nil || !strings.Contains(err.Error(), s1.MLDSA65KeyID()) {
 				t.Fatalf("lost key not refused: %v", err)
 			}
-			s2, err := policy.LoadSigner(ctx, config.PolicyConfig{DataDir: dir, MLDSA65RotateFromKeyID: s1.MLDSA65KeyID()}, "", st, nil, now.Add(time.Minute))
-			if err != nil || s2.MLDSA65KeyID() == s1.MLDSA65KeyID() || s2.KeyID() != s1.KeyID() {
+			// A rotation never generates a key (re-review B2): with the new
+			// key file missing it fails and leaves the registry unchanged.
+			rot := config.PolicyConfig{DataDir: dir, MLDSA65RotateFromKeyID: s1.MLDSA65KeyID()}
+			if _, err := policy.LoadSigner(ctx, rot, "", st, nil, now.Add(time.Minute)); err == nil || !strings.Contains(err.Error(), "never generates") {
+				t.Fatalf("rotation without a key file: %v", err)
+			}
+			if after, _ := st.ListSigningKeys(ctx); len(after) != 2 {
+				t.Fatalf("registry changed by a refused rotation: %+v", after)
+			}
+			gk, err := policy.GenerateKeyFile(dir+"/policy_signing_mldsa65.pem", policy.AlgorithmMLDSA65)
+			if err != nil {
+				t.Fatal(err)
+			}
+			s2, err := policy.LoadSigner(ctx, rot, "", st, nil, now.Add(time.Minute))
+			if err != nil || s2.MLDSA65KeyID() != gk.KeyID || s2.KeyID() != s1.KeyID() {
 				t.Fatalf("deliberate rotation: %v", err)
 			}
 			keys, _ = st.ListSigningKeys(ctx)

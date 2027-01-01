@@ -260,7 +260,14 @@ func loadKey(k *keySpec, checked bool, logger *slog.Logger) (any, string, error)
 
 // mayGenerate refuses to create a key when one was already in use.
 func (k *keySpec) mayGenerate() error {
-	if k.active != nil && k.rotateFrom != k.active.KeyID {
+	if k.rotateFrom != "" {
+		// A rotation installs a key made with policy-keygen whose public key
+		// gateways already pin; a random key here would lock them out.
+		return fmt.Errorf("policy %s signing key file %s is missing, and %s is set: a rotation never generates a key. "+
+			"Create the new key at that path with exitward-cli policy-keygen (and pin its public key on every gateway) before restarting, or correct %s; nothing was changed",
+			k.label, k.path, k.rotateOpt, k.pathOpt)
+	}
+	if k.active != nil {
 		return fmt.Errorf("policy %s signing key file %s is missing, but key_id %s has been in use since %s and gateways may pin it; refusing to generate a new key. "+
 			"Restore the file (or set %s) from backup; or, to rotate on purpose, pin the new public key on every gateway first and set %s: %s",
 			k.label, k.path, k.active.KeyID, k.active.FirstUsedAt.Format(time.RFC3339), k.envOpt, k.rotateOpt, k.active.KeyID)
@@ -359,6 +366,17 @@ func writeNewKeyFile(path, alg string) (any, error) {
 	}
 	if err := f.Close(); err != nil {
 		return nil, err
+	}
+	// Make the directory entry durable before the caller registers the key,
+	// so a power loss cannot leave a registered key without its file.
+	if d, err := os.Open(filepath.Dir(path)); err == nil {
+		serr := d.Sync()
+		_ = d.Close()
+		if serr != nil {
+			return nil, fmt.Errorf("sync key directory: %w", serr)
+		}
+	} else {
+		return nil, fmt.Errorf("open key directory: %w", err)
 	}
 	return priv, nil
 }
