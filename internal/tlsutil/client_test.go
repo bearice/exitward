@@ -271,3 +271,69 @@ func TestServerClientAdapterExpiry(t *testing.T) {
 		t.Fatalf("with plenty of lifetime left: %+v", a)
 	}
 }
+
+// A long-lived keep-alive connection across a server renewal: the agent
+// must learn the renewed certificate (no false degraded) without
+// re-handshaking on every request.
+func TestServerClientLearnsRenewalOnLongLivedConnection(t *testing.T) {
+	ca := newTestCA(t, "ca")
+	old := ca.leaf(t, time.Now().Add(-80*24*time.Hour), time.Now().Add(10*24*time.Hour))
+	addr, certPath, keyPath := tlsServer(t, old, nil)
+	c, err := NewServerClient("https://"+addr, configTLS(writeFile(t, t.TempDir(), "ca.pem", ca.certPEM), ""), 5*time.Second, quietLogger())
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.maxConnAge, c.recycleRetry = 300*time.Millisecond, 10*time.Millisecond
+
+	requests := 0
+	do := func() {
+		t.Helper()
+		if err := get(c, "https://"+addr+"/"); err != nil {
+			t.Fatal(err)
+		}
+		requests++
+	}
+	// Steady traffic below maxConnAge reuses one connection.
+	for i := 0; i < 10; i++ {
+		do()
+		time.Sleep(10 * time.Millisecond)
+	}
+	if a, _ := c.Adapter(time.Now()); a.EventsRead != 1 || a.Status != "degraded" {
+		t.Fatalf("before renewal: want 1 handshake and degraded (10 of 90 days left), got %+v", a)
+	}
+
+	fresh := ca.leaf(t, time.Now().Add(-time.Hour), time.Now().Add(89*24*time.Hour))
+	replaceFile(t, keyPath, fresh.keyPEM)
+	replaceFile(t, certPath, fresh.certPEM)
+	waitFor(t, "renewed certificate reported", func() bool {
+		do()
+		a, _ := c.Adapter(time.Now())
+		return a.Status == "ok" && a.Counters["cert_not_after_unix"] == mustParseLeaf(fresh).NotAfter.Unix()
+	})
+	a, _ := c.Adapter(time.Now())
+	if a.EventsRead*4 > int64(requests) {
+		t.Fatalf("handshake churn: %d handshakes for %d requests", a.EventsRead, requests)
+	}
+}
+
+// A server whose renewal stopped keeps being reported after recycling.
+func TestServerClientStillReportsStalledRenewal(t *testing.T) {
+	ca := newTestCA(t, "ca")
+	old := ca.leaf(t, time.Now().Add(-80*24*time.Hour), time.Now().Add(10*24*time.Hour))
+	addr, _, _ := tlsServer(t, old, nil)
+	c, err := NewServerClient("https://"+addr, configTLS(writeFile(t, t.TempDir(), "ca.pem", ca.certPEM), ""), 5*time.Second, quietLogger())
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.maxConnAge, c.recycleRetry = 50*time.Millisecond, 10*time.Millisecond
+	waitFor(t, "several handshakes", func() bool {
+		if err := get(c, "https://"+addr+"/"); err != nil {
+			t.Fatal(err)
+		}
+		a, _ := c.Adapter(time.Now())
+		if a.Status != "degraded" {
+			t.Fatalf("stalled renewal not reported: %+v", a)
+		}
+		return a.EventsRead >= 3
+	})
+}

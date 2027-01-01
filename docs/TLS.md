@@ -39,8 +39,9 @@ off-host, bind `listen_addr` to loopback.
 
 The pair is loaded before the server starts listening. A missing, unreadable,
 unparsable or mismatched pair stops the server with an error; it never falls
-back to plain HTTP. An *expired* certificate is logged as a warning but served
-(agents will refuse it until it is renewed; the plain listener keeps working).
+back to plain HTTP. An *expired* (or not yet valid) certificate is logged as a
+warning but served (agents will refuse it until it is renewed; the plain
+listener keeps working).
 
 ### Rotation (external ACME client)
 
@@ -51,15 +52,21 @@ other tool renew the files; exitward picks them up by itself:
   files are `stat`ed, following symlinks. A changed inode, size or mtime, or
   a symlink that now points elsewhere, triggers a re-read. Files are also
   re-read every 5 minutes regardless.
-* New TLS handshakes use the new pair at once. Established connections are
-  not interrupted. **No restart or reload hook is needed.**
-* Replacement by rename (lego, `security.acme`), by per-file symlink swap
-  (certbot `live/`), or by swapping a directory symlink (Kubernetes secret
-  volumes) all work.
+* A changed, valid pair is installed once its files are unchanged for one
+  more check (about `reload_check_sec` later), so a file that is still being
+  written is never served. New TLS handshakes then use the new pair.
+  Established connections are not interrupted. **No restart or reload hook
+  is needed.**
+* In-place rewrites (NixOS `security.acme` copies `fullchain.pem` and then
+  `key.pem` over the existing files with `cp -p`), replacement by rename
+  (lego's own output), per-file symlink swaps (certbot `live/`) and directory
+  symlink swaps (Kubernetes secret volumes) all work.
 * If the new files are not a valid matching pair (for example the
-  certificate was replaced but the key not yet), are unreadable or missing,
+  certificate was rewritten but the key not yet), are unreadable or missing,
   or the new certificate is already expired, the **last good pair keeps
-  serving**. The server logs
+  serving**. A new certificate that is *not yet valid* (server clock behind,
+  or a mis-issued `NotBefore`) is also held back and installed automatically
+  once the clock reaches its `NotBefore`, without another file change. The server logs
   `tls certificate reload failed; keeping last good certificate` (repeated at
   most every 5 minutes while the error is unchanged) and retries every
   `reload_check_sec`. When the files become valid it logs
@@ -86,15 +93,18 @@ these files. Do not put the key in the Nix store.
     environmentFile = config.age.secrets.cloudflare-acme.path;
     group = "exitward";                    # key.pem becomes 0640 root/acme:exitward
     # No reloadServices / postRun: exitward re-reads the files itself.
-    # On first activation security.acme installs a short-lived self-signed
-    # placeholder; exitward serves it until the real certificate lands and
-    # then switches on its own.
+    # Depending on the nixpkgs release, the first activation may install a
+    # short-lived self-signed placeholder; exitward serves it until the real
+    # certificate lands and then switches on its own.
   };
 
-  # Make sure the first certificate exists before exitward starts.
+  # Start exitward after the certificate unit ran, so the files exist.
+  # (Current nixpkgs has no acme-finished-<cert>.target; ordering on a
+  # missing unit is silently ignored, and exitward would exit and restart
+  # until the files appear.)
   systemd.services.exitward-server = {
-    wants = [ "acme-finished-exitward.example.net.target" ];
-    after = [ "acme-finished-exitward.example.net.target" ];
+    wants = [ "acme-exitward.example.net.service" ];
+    after = [ "acme-exitward.example.net.service" ];
   };
 
   # Server config (rendered to YAML by your module):
@@ -142,7 +152,10 @@ With an `https://` server_url the agent reports a `server_tls` adapter in its
 health (visible in gateway health, the Console, MCP `get_gateway_health`):
 
 * `counters.cert_not_after_unix` — expiry of the server certificate from the
-  last verified handshake.
+  last verified handshake. The agent closes its idle pooled connections once
+  the last handshake is an hour old, so it re-handshakes about hourly (one
+  extra handshake per hour, no interrupted requests) and learns a renewed
+  certificate long before any warning threshold.
 * `degraded` with a reason when less than a sixth of that certificate's
   lifetime remains (ACME renewal on the server is failing), or when
   `server_tls.ca_file` could not be reloaded. Like other adapters this raises

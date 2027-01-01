@@ -23,6 +23,17 @@ import (
 // ServerTLSAdapter is the agent health adapter name for the server link.
 const ServerTLSAdapter = "server_tls"
 
+// connMaxAge bounds how long the agent relies on one verified connection
+// before it lets the pool re-handshake, so the server_tls health adapter sees
+// a renewed server certificate within about an hour (far below the days-long
+// expiry warning threshold). Only idle connections are closed: in-flight
+// requests (policy sync, ingest) are never interrupted, and steady traffic
+// costs one extra handshake per hour.
+const connMaxAge = time.Hour
+
+// recycleRetry spaces attempts when the connection was busy at the time.
+const recycleRetry = time.Minute
+
 // caCheckEvery bounds how often the agent's ca_file is checked for changes.
 const caCheckEvery = 10 * time.Second
 
@@ -40,11 +51,17 @@ type ServerClient struct {
 	https bool
 	tr    *rotatingTransport // nil for http://
 
-	mu        sync.Mutex
-	notBefore time.Time
-	notAfter  time.Time
-	subject   string
-	handshake int64
+	now          func() time.Time
+	maxConnAge   time.Duration
+	recycleRetry time.Duration
+
+	mu          sync.Mutex
+	notBefore   time.Time
+	notAfter    time.Time
+	subject     string
+	handshake   int64
+	handshakeAt time.Time
+	lastRecycle time.Time
 }
 
 // NewServerClient builds the client for serverURL. For https:// it verifies
@@ -60,7 +77,7 @@ func NewServerClient(serverURL string, cfg config.AgentTLSConfig, timeout time.D
 		return nil, fmt.Errorf("parse server_url: %w", err)
 	}
 	scheme := strings.ToLower(u.Scheme)
-	c := &ServerClient{https: scheme == "https"}
+	c := &ServerClient{https: scheme == "https", now: time.Now, maxConnAge: connMaxAge, recycleRetry: recycleRetry}
 	var inner http.RoundTripper
 	switch scheme {
 	case "https":
@@ -74,7 +91,7 @@ func NewServerClient(serverURL string, cfg config.AgentTLSConfig, timeout time.D
 		if err := c.tr.init(); err != nil {
 			return nil, err
 		}
-		inner = c.tr
+		inner = &recycler{c: c}
 	case "http":
 		if cfg.CAFile != "" || cfg.ServerName != "" {
 			return nil, errors.New("server_tls requires an https:// server_url")
@@ -103,6 +120,7 @@ func (c *ServerClient) observe(cs tls.ConnectionState) error {
 	c.mu.Lock()
 	c.notBefore, c.notAfter, c.subject = leaf.NotBefore, leaf.NotAfter, leaf.Subject.CommonName
 	c.handshake++
+	c.handshakeAt = c.now()
 	c.mu.Unlock()
 	return nil
 }
@@ -135,6 +153,33 @@ func (c *ServerClient) Adapter(now time.Time) (protocol.Adapter, bool) {
 		}
 	}
 	return a, true
+}
+
+// recycler closes idle pooled connections once the last verified handshake
+// is older than maxConnAge, so the next request handshakes again and the
+// health adapter reports the certificate the server serves now. A server
+// whose renewal really stopped keeps presenting the old certificate and
+// stays reported.
+type recycler struct{ c *ServerClient }
+
+func (r *recycler) RoundTrip(req *http.Request) (*http.Response, error) {
+	r.c.maybeRecycle()
+	return r.c.tr.RoundTrip(req)
+}
+
+func (r *recycler) CloseIdleConnections() { r.c.tr.CloseIdleConnections() }
+
+func (c *ServerClient) maybeRecycle() {
+	now := c.now()
+	c.mu.Lock()
+	due := c.handshake > 0 && now.Sub(c.handshakeAt) >= c.maxConnAge && now.Sub(c.lastRecycle) >= c.recycleRetry
+	if due {
+		c.lastRecycle = now
+	}
+	c.mu.Unlock()
+	if due {
+		c.tr.CloseIdleConnections()
+	}
 }
 
 // originGuard refuses requests outside the configured server origin.

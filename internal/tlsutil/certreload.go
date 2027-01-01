@@ -37,6 +37,9 @@ type CertReloader struct {
 	mu             sync.Mutex
 	certSig        fileSig
 	keySig         fileSig
+	pendCertSig    fileSig // a changed, valid pair waits one check
+	pendKeySig     fileSig // unchanged before it is installed
+	pendSince      time.Time
 	lastCheck      time.Time
 	lastFullReload time.Time
 	lastErr        string
@@ -67,6 +70,10 @@ func NewCertReloader(certFile, keyFile string, checkEvery time.Duration, logger 
 	logger.Info("tls certificate loaded", certAttrs(leaf, now)...)
 	if !now.Before(leaf.NotAfter) {
 		logger.Warn("tls certificate is expired; agents will refuse it until it is renewed", certAttrs(leaf, now)...)
+	}
+	if now.Before(leaf.NotBefore) {
+		logger.Warn("tls certificate is not valid yet; agents will refuse it until its not_before",
+			append(certAttrs(leaf, now), "not_before", leaf.NotBefore.UTC().Format(time.RFC3339))...)
 	}
 	return r, nil
 }
@@ -148,6 +155,24 @@ func (r *CertReloader) check(wait bool) {
 	}
 	if !now.Before(cert.Leaf.NotAfter) {
 		r.fail(fmt.Errorf("new certificate expired at %s", cert.Leaf.NotAfter.UTC().Format(time.RFC3339)), now)
+		return
+	}
+	if now.Before(cert.Leaf.NotBefore) {
+		// Retried every check (lastErr is set), so it is installed as soon
+		// as it becomes valid, without another file change.
+		r.fail(fmt.Errorf("new certificate is not valid before %s; keeping the current one until then",
+			cert.Leaf.NotBefore.UTC().Format(time.RFC3339)), now)
+		return
+	}
+	// Settle: install only a pair whose files did not change since the
+	// previous check. An in-place rewrite (security.acme uses cp -p) read
+	// half-way can still parse, e.g. a leaf without its intermediate when
+	// the key is reused; waiting one reload_check_sec avoids serving it.
+	if !cs.same(r.pendCertSig) || !ks.same(r.pendKeySig) {
+		r.pendCertSig, r.pendKeySig, r.pendSince = cs, ks, now
+		return
+	}
+	if now.Sub(r.pendSince) < r.checkEvery/2 {
 		return
 	}
 	r.install(cert, cs, ks, now)

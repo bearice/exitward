@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"log"
 	"log/slog"
 	"net"
 	"net/http"
@@ -351,6 +352,10 @@ func main() {
 			Handler:           httpSrv.Handler,
 			ReadHeaderTimeout: httpSrv.ReadHeaderTimeout,
 			TLSConfig:         reloader.TLSConfig(),
+			// Handshake failures from scanners and probes are routine on a
+			// TLS port: keep them at debug level instead of Go's default
+			// logger; other server errors stay warnings.
+			ErrorLog: log.New(tlsErrorLogWriter{logger: logger}, "", 0),
 		}
 		wg.Add(1)
 		go func() { defer wg.Done(); reloader.Run(ctx) }()
@@ -361,10 +366,15 @@ func main() {
 		<-ctx.Done()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
+		// Drain both listeners in parallel so one slow side does not use up
+		// the other's shutdown budget.
+		var sd sync.WaitGroup
 		if httpsSrv != nil {
-			_ = httpsSrv.Shutdown(shutdownCtx)
+			sd.Add(1)
+			go func() { defer sd.Done(); _ = httpsSrv.Shutdown(shutdownCtx) }()
 		}
 		_ = httpSrv.Shutdown(shutdownCtx)
+		sd.Wait()
 		close(shutdownDone)
 	}()
 
@@ -390,6 +400,20 @@ func main() {
 	<-shutdownDone
 	wg.Wait()
 	logger.Info("exitward-server stopped")
+}
+
+// tlsErrorLogWriter routes the HTTPS listener's http.Server error log to
+// slog: TLS handshake errors at debug, anything else as a warning.
+type tlsErrorLogWriter struct{ logger *slog.Logger }
+
+func (w tlsErrorLogWriter) Write(p []byte) (int, error) {
+	msg := strings.TrimSpace(string(p))
+	if strings.Contains(msg, "TLS handshake error") {
+		w.logger.Debug("https listener", "err", msg)
+	} else {
+		w.logger.Warn("https listener", "err", msg)
+	}
+	return len(p), nil
 }
 
 // defaultDataDir places an auto-generated signing key next to the SQLite DB,

@@ -136,3 +136,22 @@ func mustParseLeaf(l testLeaf) *x509.Certificate {
 	}
 	return c
 }
+
+// reissue returns a new chain (leaf + CA) for the same key as l.
+func reissue(t *testing.T, ca *testCA, l testLeaf) []byte {
+	t.Helper()
+	kb, _ := pem.Decode(l.keyPEM)
+	k, err := x509.ParsePKCS8PrivateKey(kb.Bytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := k.(*ecdsa.PrivateKey)
+	old := mustParseLeaf(l)
+	tmpl := *old
+	tmpl.SerialNumber = big.NewInt(serialCounter.Add(1))
+	der, err := x509.CreateCertificate(rand.Reader, &tmpl, ca.cert, &key.PublicKey, ca.key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return append(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), ca.certPEM...)
+}

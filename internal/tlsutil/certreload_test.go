@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -236,5 +237,80 @@ func TestLowRemaining(t *testing.T) {
 	}
 	if !lowRemaining(nb, na, na.Add(time.Hour)) {
 		t.Fatal("expired should be low")
+	}
+}
+
+func TestCertReloaderWaitsForNotYetValidCertificate(t *testing.T) {
+	ca := newTestCA(t, "ca")
+	roots := x509.NewCertPool()
+	roots.AddCert(ca.cert)
+	dir := t.TempDir()
+	good := ca.leaf(t, time.Time{}, time.Time{})
+	certPath := writeFile(t, dir, "fullchain.pem", good.certPEM)
+	keyPath := writeFile(t, dir, "key.pem", good.keyPEM)
+	r, err := NewCertReloader(certPath, keyPath, 20*time.Millisecond, quietLogger())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var offset atomic.Int64 // simulated clock advance
+	r.now = func() time.Time { return time.Now().Add(time.Duration(offset.Load())) }
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go r.Run(ctx)
+	addr := serveTLS(t, r)
+
+	future := ca.leaf(t, time.Now().Add(48*time.Hour), time.Now().Add(90*24*time.Hour))
+	replaceFile(t, keyPath, future.keyPEM)
+	replaceFile(t, certPath, future.certPEM)
+	waitFor(t, "not-yet-valid rejected", func() bool { return strings.Contains(r.LastError(), "not valid before") })
+	time.Sleep(100 * time.Millisecond)
+	if got := servedSerial(t, addr, roots); got != good.serial {
+		t.Fatalf("not-yet-valid certificate was installed (serial %d)", got)
+	}
+	// Once the server clock reaches NotBefore it is installed with no
+	// further file change.
+	offset.Store(int64(49 * time.Hour))
+	waitFor(t, "certificate installed once valid", func() bool { return r.Current().Leaf.SerialNumber.Int64() == future.serial })
+	if e := r.LastError(); e != "" {
+		t.Fatalf("LastError = %q", e)
+	}
+}
+
+func TestCertReloaderSettlesInPlaceRewrite(t *testing.T) {
+	// security.acme rewrites fullchain.pem in place (cp -p). A read in the
+	// middle can parse as a valid leaf-only pair when the key is reused; it
+	// must not be installed while the file is still changing.
+	ca := newTestCA(t, "ca")
+	dir := t.TempDir()
+	first := ca.leaf(t, time.Time{}, time.Time{})
+	certPath := writeFile(t, dir, "fullchain.pem", first.certPEM)
+	keyPath := writeFile(t, dir, "key.pem", first.keyPEM)
+	r, err := NewCertReloader(certPath, keyPath, time.Hour, quietLogger())
+	if err != nil {
+		t.Fatal(err)
+	}
+	clock := time.Now()
+	r.now = func() time.Time { return clock }
+	step := func() { clock = clock.Add(time.Hour); r.check(true) }
+
+	// Same key, new leaf; first only the leaf (partial write), in place.
+	renewed := reissue(t, ca, first)
+	leafOnly := renewed[:len(renewed)-len(ca.certPEM)]
+	if err := os.WriteFile(certPath, leafOnly, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	step()
+	if r.Current().Leaf.SerialNumber.Int64() == mustParseLeaf(testLeaf{certPEM: renewed}).SerialNumber.Int64() {
+		t.Fatal("partially written chain installed on first sight")
+	}
+	// The write completes (size changes) before the next check.
+	if err := os.WriteFile(certPath, renewed, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	step() // sees a new signature: waits again
+	step() // unchanged: installs the complete chain
+	cur := r.Current()
+	if cur.Leaf.SerialNumber.Int64() != mustParseLeaf(testLeaf{certPEM: renewed}).SerialNumber.Int64() || len(cur.Certificate) != 2 {
+		t.Fatalf("want complete renewed chain, got %d certs serial %d", len(cur.Certificate), cur.Leaf.SerialNumber.Int64())
 	}
 }
