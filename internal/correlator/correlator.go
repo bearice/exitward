@@ -2161,9 +2161,6 @@ func withFlowUpload(ctx context.Context, cur, delta int64) context.Context {
 	return context.WithValue(ctx, flowUploadKey{}, flowUpload{prev: max(cur-delta, 0), cur: cur})
 }
 
-// checkLargeUpload raises a critical large_upload finding when this update
-// takes the connection across triage.large_upload_bytes and the host had
-// no baseline for the destination before the connection started.
 // checkLargeUploadTo runs checkLargeUpload for destinations that can reach
 // the internet (not broadcast, multicast or link-local).
 func (e *Engine) checkLargeUploadTo(ctx context.Context, host *store.HostRecord, targetType, target, proto string, port int, existed bool, obsAt time.Time) error {
@@ -2173,6 +2170,9 @@ func (e *Engine) checkLargeUploadTo(ctx context.Context, host *store.HostRecord,
 	return e.checkLargeUpload(ctx, host, targetType, target, proto, port, existed, obsAt)
 }
 
+// checkLargeUpload raises a critical large_upload finding when this update
+// takes the connection across triage.large_upload_bytes and the host had
+// no baseline for the destination before the connection started.
 func (e *Engine) checkLargeUpload(ctx context.Context, host *store.HostRecord, targetType, target, proto string, port int, existed bool, obsAt time.Time) error {
 	thr := e.cfg.Triage.LargeUpload()
 	fu, ok := ctx.Value(flowUploadKey{}).(flowUpload)
