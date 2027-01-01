@@ -95,11 +95,16 @@ func TestRawIPDemotePorts(t *testing.T) {
 		{"workstation", "tcp", 443, true}, {"workstation", "udp", 443, true}, {"workstation", "tcp", 993, true},
 		{"workstation", "tcp", 4444, false}, {"workstation", "tcp", 8080, false}, {"workstation", "udp", 27036, false},
 		{"mobile", "tcp", 5223, true}, {"mobile", "udp", 50123, true}, {"mobile", "tcp", 8883, false}, {"mobile", "tcp", 53, false},
+		{"mobile", "udp", 53, false}, {"mobile", "udp", 853, false},
 		{"container", "tcp", 443, true}, {"container", "tcp", 4444, false},
 	} {
 		if got := tc.RawIPDemotesPort(c.role, c.proto, c.port); got != c.want {
 			t.Errorf("default RawIPDemotesPort(%s, %s/%d) = %v, want %v", c.role, c.proto, c.port, got, c.want)
 		}
+	}
+	tc.RawIPDemotePorts = map[string][]string{"workstation": {"udp/53"}}
+	if !tc.RawIPDemotesPort("workstation", "udp", 53) {
+		t.Fatal("an explicit udp/53 entry demotes")
 	}
 	tc.RawIPDemotePorts = map[string][]string{"workstation": {"TCP/8443"}, "mobile": {}}
 	if !tc.RawIPDemotesPort("workstation", "tcp", 8443) || tc.RawIPDemotesPort("workstation", "tcp", 443) || tc.RawIPDemotesPort("mobile", "udp", 443) {

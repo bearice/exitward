@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"fmt"
 	"log"
 	"log/slog"
 	"net"
@@ -36,6 +37,7 @@ import (
 
 func main() {
 	cfgPath := flag.String("config", "configs/server.example.yaml", "path to server YAML config")
+	checkOnly := flag.Bool("check-config", false, "load and validate the config (unknown keys under notifications or triage are errors), print the effective alert delivery mode, then exit")
 	flag.Parse()
 
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
@@ -43,6 +45,17 @@ func main() {
 	if err != nil {
 		logger.Error("load config failed", "err", err)
 		os.Exit(1)
+	}
+	for _, u := range cfg.UnknownKeys {
+		logger.Warn("unknown config key ignored", "key", u.Path, "line", u.Line)
+	}
+	if *checkOnly {
+		fmt.Printf("config ok: %s\n", *cfgPath)
+		fmt.Printf("alert delivery: %s\n", cfg.Notifications.DeliveryMode())
+		if len(cfg.UnknownKeys) > 0 {
+			fmt.Printf("warning: %d unknown key(s) outside notifications/triage were ignored (see above)\n", len(cfg.UnknownKeys))
+		}
+		return
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -161,11 +174,17 @@ func main() {
 			"resync_interval_sec", cfg.Kubernetes.ResyncIntervalSec)
 	}
 
-	dispatcher := notify.NewDispatcher(st, cfg.Notifications)
+	dispatcher := notify.NewDispatcher(st, cfg.Notifications).WithLogger(logger)
+	logger.Info("alert delivery", "mode", cfg.Notifications.DeliveryMode())
 	if !cfg.Notifications.AnyChannelEnabled() {
 		logger.Warn("no notification channel is enabled (notifications.smtp.enabled is false or has no host/recipient, and no webhook is enabled): alerts are recorded as undelivered and will not be sent later")
 	} else if len(cfg.Notifications.Categories) > 0 {
 		logger.Info("notifications limited to categories", "categories", cfg.Notifications.Categories)
+	}
+	if d := cfg.Notifications.Digest; d.Enabled {
+		h, m, _ := d.ClockTime()
+		logger.Info("daily alert digest enabled: review alerts below immediate_min_severity are held for one summary mail a day",
+			"immediate_min_severity", d.ImmediateSeverity(), "hour", h, "minute", m, "timezone", d.Location().String())
 	}
 	mcpSrv := mcp.NewServer(st, authorizer, cfg.TrustedOrigins).WithPolicy(policySvc)
 	apiSrv := api.NewServer(cfg, st, authorizer, cor, mcpSrv).WithPolicy(policySvc)
@@ -220,6 +239,11 @@ func main() {
 					logger.Warn("alert dispatcher error", "err", err)
 				} else if sent > 0 {
 					logger.Info("dispatched alerts", "count", sent)
+				}
+				if sent, err := dispatcher.RunDigest(ctx, time.Now()); err != nil {
+					logger.Warn("alert digest error", "err", err)
+				} else if sent {
+					logger.Info("sent alert digest")
 				}
 			}
 		}

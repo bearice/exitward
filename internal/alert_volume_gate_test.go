@@ -236,6 +236,12 @@ func runAVDemotion(t *testing.T, st store.Store) {
 	e.expectAlerts("laptop raw_ip tcp/8080", 1, "high")
 	e.send(e.flow(e.at(time.Second), "192.0.2.40", "198.51.100.46", 8883, 4000))
 	e.expectAlerts("phone raw_ip tcp/8883", 1, "high")
+	// Raw DNS from a phone to an outside IP (a DNS tunnel) is not covered
+	// by the udp/* wildcard.
+	e.send(e.udpFlow(e.at(time.Second), "192.0.2.40", "198.51.100.47", 53, 40000))
+	e.expectAlerts("phone raw udp/53", 1, "high")
+	e.send(e.udpFlow(e.at(time.Second), "192.0.2.40", "198.51.100.48", 853, 4000))
+	e.expectAlerts("phone raw udp/853", 1, "high")
 	// HTTP to a bare IP (sni_is_ip) on a phone: demoted too.
 	e.send(e.httpToIP(e.at(time.Minute), "192.0.2.40", "203.0.113.12"))
 	e.expectAlerts("phone sni_is_ip", 0, "")
@@ -439,7 +445,7 @@ func runAVStaleDNS(t *testing.T, st store.Store) {
 	e.send(e.dns(e.at(5*time.Hour), "192.0.2.41", "other.example.net", "203.0.113.58", 60))
 	e.send(e.flow(e.at(5*time.Hour+40*time.Minute), "192.0.2.41", "203.0.113.58", 8443, 4000))
 	e.expectAlerts("laptop hint without baseline", 1, "high")
-	e.send(e.flow(e.at(5*time.Hour+50*time.Minute), "192.0.2.41", "203.0.113.57", 8444, 50<<20))
+	e.send(e.flow(e.at(5*time.Hour+50*time.Minute), "192.0.2.41", "203.0.113.57", 8444, 20<<20))
 	e.expectAlerts("laptop large upload", 1, "high")
 
 	// Another host's lookup is no hint.

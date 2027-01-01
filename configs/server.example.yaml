@@ -182,6 +182,17 @@ notifications:
   # Optional: deliver only these kinds of alert ("gateway_health" = gateway
   # lost/recovered and adapter health, "review" = review alerts). Empty = all.
   # categories: ["gateway_health"]
+  # Daily digest: review alerts below immediate_min_severity that pass
+  # min_severity are not mailed one by one but summarised once a day at
+  # time (24-hour, in timezone). Gateway health notices are never held.
+  # Off by default (every review alert is mailed at once).
+  digest:
+    enabled: false
+    immediate_min_severity: "critical" # lower review alerts go to the digest
+    time: "09:00"
+    timezone: "UTC"                    # IANA name, e.g. "Asia/Tokyo"
+    max_items: 15                      # host/target lines, then "and N more"
+    # console_url: "https://exitward.example/"
   smtp:
     enabled: false
     host: "192.0.2.25"
@@ -252,6 +263,36 @@ triage:
   # Ordinary ports per role ("tcp/443", "udp/*"); unlisted roles use the
   # workstation list, a role with [] is never demoted. (defaults shown)
   raw_ip_demote_ports: {workstation: ["tcp/80", "tcp/443", "udp/443", "tcp/993"], mobile: ["tcp/80", "tcp/443", "udp/443", "tcp/993", "tcp/5223", "tcp/5228", "udp/*"]}
+  # Exact IDS SIDs whose critical signals score high, optionally only on
+  # some roles; protected hosts keep the reported severity. List only SIDs
+  # the data shows naming ordinary software, with the reason. There is no
+  # category-wide cap: "Potential Corporate Privacy Violation" also carries
+  # rclone exfiltration, 50/100 MB TLS uploads, PowerShell to a bare IP,
+  # remote-access tools and SSH/DNS tunnels, which must stay critical.
+  ids_noncritical_sids: []
+  # Example:
+  # ids_noncritical_sids:
+  #   - sid: 3300053
+  #     note: "HTTP connectivity check from an Apple device (captive.apple.com)"
+  #   - sid: 3300050
+  #     roles: ["mobile"]
+  #     note: "plain HTTP from Android (clients2.google.com, gvt1.com updates)"
+  # Roles whose raw_ip findings are critical on every port (protected hosts
+  # always are). A role left out scores high (daily digest when it is
+  # enabled), except on ports outside its raw_ip_high_ports list.
+  raw_ip_critical_roles: ["server", "infra", "iot"]
+  # Per role left out of raw_ip_critical_roles: the ports on which its
+  # raw_ip scores high; any other port stays critical (IoT C2 on telnet or
+  # IRC, a miner on a stratum port). Unlisted roles: high on every port.
+  # (default shown)
+  raw_ip_high_ports: {iot: ["tcp/80", "tcp/443", "udp/80", "udp/443"]}
+  # One connection sending at least this many bytes to a destination the
+  # host had no baseline for is a critical large_upload finding, on any
+  # host. It is a tripwire, not exfiltration detection: an upload split
+  # into smaller connections, or sent to a destination the host already
+  # used (a cloud bucket, a prior tiny connection), does not trigger it.
+  # -1 disables. (default 52428800 = 50 MiB)
+  large_upload_bytes: 52428800
   raw_ip_demote_max_bytes_out: 10485760 # 10 MiB
   beacon:
     enabled: true

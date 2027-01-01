@@ -497,12 +497,85 @@ type AlertOutboxRecord struct {
 	Severity     string     `json:"severity"`
 	Title        string     `json:"title"`
 	Body         string     `json:"body"`
-	Status       string     `json:"status"` // "pending" | "sent" | "failed"
+	Status       string     `json:"status"` // "pending" | "sent" | "failed" | "held" | "digested"
 	Attempts     int        `json:"attempts"`
 	LastError    string     `json:"last_error,omitempty"`
 	NextAttempt  time.Time  `json:"next_attempt"`
 	CreatedAt    time.Time  `json:"created_at"`
 	SentAt       *time.Time `json:"sent_at,omitempty"`
+}
+
+// AlertDigestRecord is one daily digest period (alert_digests).
+type AlertDigestRecord struct {
+	ID          string
+	PeriodKey   string // local date of the scheduled send, e.g. 2027-01-02
+	PeriodStart time.Time
+	PeriodEnd   time.Time // the scheduled send time
+	Status      string    // pending | sent | merged | skipped
+	ItemCount   int
+	Attempts    int
+	LastError   string
+	NextAttempt time.Time
+	LeaseUntil  time.Time
+	MergedInto  string
+	CreatedAt   time.Time
+	SentAt      *time.Time
+	// IgnoredFuture is set by OpenAlertDigest (not stored): the number of
+	// digest rows whose period ends more than DigestFutureTolerance after
+	// now, ignored as left behind by a clock that was stepped forward.
+	IgnoredFuture int
+}
+
+// DigestFutureTolerance: a digest period ending more than this after now
+// can only come from a clock that was wrong (stepped forward, then back).
+// OpenAlertDigest ignores such rows so digests resume at once instead of
+// waiting until real time reaches the false date.
+const DigestFutureTolerance = 25 * time.Hour
+
+// DigestPeriod asks OpenAlertDigest for the period ending at End (the
+// latest scheduled send time not after Now), keyed Key.
+type DigestPeriod struct {
+	Key string
+	End time.Time
+	Now time.Time
+}
+
+// DigestItem is one held alert of a digest with its review item and host.
+// Review and host fields are empty when the review no longer exists.
+type DigestItem struct {
+	AlertID         string
+	NetworkID       string
+	ReviewItemID    string
+	Severity        string
+	Title           string
+	CreatedAt       time.Time
+	HostID          string
+	HostName        string
+	HostRole        string
+	HostProtected   bool
+	TargetType      string
+	Target          string
+	Proto           string
+	Port            int
+	ReasonsJSON     string
+	EvidenceJSON    string
+	Risk            int
+	ReviewStatus    string
+	Occurrences     int
+	ReviewCreatedAt time.Time
+}
+
+// DigestStats is the context a digest reports besides its own items.
+type DigestStats struct {
+	// OpenReviews is the number of active review items (all networks).
+	OpenReviews int
+	// ConsoleOnly counts active review items with a sighting in the
+	// period that never produced an alert (below notifications.min_severity,
+	// e.g. medium): they are visible only in the Console.
+	ConsoleOnly int
+	// Immediate lists review alerts sent at once in the period at one of
+	// the given severities, oldest first.
+	Immediate []AlertOutboxRecord
 }
 
 type BaselineQuery struct {

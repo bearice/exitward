@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/smtp"
@@ -22,6 +23,20 @@ type Dispatcher struct {
 	store  store.Store
 	cfg    config.NotificationsConfig
 	client *http.Client
+	logger *slog.Logger
+}
+
+// WithLogger sets the logger for dispatcher warnings (default slog.Default).
+func (d *Dispatcher) WithLogger(l *slog.Logger) *Dispatcher {
+	d.logger = l
+	return d
+}
+
+func (d *Dispatcher) log() *slog.Logger {
+	if d.logger != nil {
+		return d.logger
+	}
+	return slog.Default()
 }
 
 func NewDispatcher(st store.Store, cfg config.NotificationsConfig) *Dispatcher {
@@ -199,6 +214,13 @@ func (d *Dispatcher) RunOnce(ctx context.Context) (int, error) {
 			}
 			continue
 		}
+		if Category(a) == config.AlertCategoryReview && d.cfg.HoldsForDigest(a.Severity) {
+			// Kept for the daily digest: neither sent alone nor failed.
+			if err := d.store.HoldAlert(ctx, a.ID); err != nil {
+				return sentCount, err
+			}
+			continue
+		}
 		if prefixes := LivenessKeyPrefixes(a); prefixes != nil {
 			found, next, err := d.store.OlderPendingAlert(ctx, prefixes, a)
 			if err != nil {
@@ -276,6 +298,15 @@ func (d *Dispatcher) sendAlert(ctx context.Context, a store.AlertOutboxRecord) (
 }
 
 func (d *Dispatcher) sendSMTP(ctx context.Context, a store.AlertOutboxRecord) error {
+	return d.sendMail(ctx, a.Title, a.Body, "alert-"+a.ID)
+}
+
+// sendMail delivers one text mail to every notifications.smtp recipient.
+func (d *Dispatcher) sendMail(ctx context.Context, subject, body, idPart string) error {
+	msg, err := buildMessage(d.cfg.SMTP.From, d.cfg.SMTP.To, subject, body, idPart, time.Now())
+	if err != nil {
+		return err
+	}
 	port := d.cfg.SMTP.Port
 	if port <= 0 {
 		port = 587
@@ -323,13 +354,7 @@ func (d *Dispatcher) sendSMTP(ctx context.Context, a store.AlertOutboxRecord) er
 	if err != nil {
 		return err
 	}
-	msg := fmt.Sprintf("From: %s\r\nTo: %s\r\nSubject: %s\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n%s",
-		sanitizeHeader(d.cfg.SMTP.From),
-		sanitizeHeader(strings.Join(d.cfg.SMTP.To, ", ")),
-		sanitizeHeader(a.Title),
-		a.Body,
-	)
-	if _, err := io.WriteString(w, msg); err != nil {
+	if _, err := w.Write(msg); err != nil {
 		_ = w.Close()
 		return err
 	}
@@ -340,7 +365,8 @@ func (d *Dispatcher) sendSMTP(ctx context.Context, a store.AlertOutboxRecord) er
 }
 
 func (d *Dispatcher) sendWebhook(ctx context.Context, wh config.WebhookConfig, a store.AlertOutboxRecord) error {
-	payload := map[string]any{
+	return d.postWebhook(ctx, wh, map[string]any{
+		"type":           "alert",
 		"id":             a.ID,
 		"network_id":     a.NetworkID,
 		"review_item_id": a.ReviewItemID,
@@ -348,7 +374,11 @@ func (d *Dispatcher) sendWebhook(ctx context.Context, wh config.WebhookConfig, a
 		"title":          a.Title,
 		"body":           a.Body,
 		"created_at":     a.CreatedAt.UTC().Format(time.RFC3339),
-	}
+	})
+}
+
+// postWebhook POSTs payload as JSON to wh.
+func (d *Dispatcher) postWebhook(ctx context.Context, wh config.WebhookConfig, payload map[string]any) error {
 	b, err := json.Marshal(payload)
 	if err != nil {
 		return err
@@ -379,6 +409,13 @@ func (d *Dispatcher) sendWebhook(ctx context.Context, wh config.WebhookConfig, a
 	return nil
 }
 
+// sanitizeHeader makes an address or list header value safe: every
+// control character (CR, LF, NUL, ...) is removed.
 func sanitizeHeader(s string) string {
-	return strings.NewReplacer("\r", "", "\n", "").Replace(strings.TrimSpace(s))
+	return strings.TrimSpace(strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, s))
 }
