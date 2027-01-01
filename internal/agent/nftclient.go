@@ -195,20 +195,22 @@ func (c *NFTClient) Reconcile(ctx context.Context, src EnvelopeSource) error {
 		return err
 	}
 	env, ok := src.CurrentEnvelope()
+	if st.Blocked {
+		// The helper refuses every update until its stored marks are fixed;
+		// pushing only replaces its reason with a bare 409. It is checked
+		// before the agent's own policy so a blocked agent does not hide it.
+		// Enforcement of what it already applied continues, and so does
+		// eviction for it.
+		err = errors.New("nft helper refuses policy updates: " + st.BlockedReason)
+		c.record(st, "error", err)
+		if ok && c.evictor != nil && st.BundleSHA256 == env.SHA256 && st.Mode == "active" {
+			c.evictor.Apply(ctx, env)
+		}
+		return err
+	}
 	if !ok {
 		err = errors.New("no current verified policy to enforce")
 		c.record(st, "degraded", err)
-		return err
-	}
-	if st.Blocked {
-		// The helper refuses every update until its stored marks are fixed;
-		// pushing only replaces its reason with a bare 409. Enforcement of
-		// what it already applied continues, and so does eviction for it.
-		err = errors.New("nft helper refuses policy updates: " + st.BlockedReason)
-		c.record(st, "error", err)
-		if c.evictor != nil && st.BundleSHA256 == env.SHA256 && st.Mode == "active" {
-			c.evictor.Apply(ctx, env)
-		}
 		return err
 	}
 	if st.BundleSHA256 != env.SHA256 || st.Mode == "bootstrap" {

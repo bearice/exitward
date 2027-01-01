@@ -67,8 +67,11 @@ type Server struct {
 	// agent can overwrite with any request the helper refuses).
 	blocked       bool
 	blockedReason string
-	applied       applied
-	lastError     string
+	// floorIgnored says why a dual-signed floor file was ignored at start
+	// (its ML-DSA-65 key is no longer pinned). Informational, not blocking.
+	floorIgnored string
+	applied      applied
+	lastError    string
 	// check is the signature check of the applied signed bundle (nil in
 	// bootstrap); lastRejection is the latest stage/commit rejection.
 	check         *protocol.SignatureCheck
@@ -126,6 +129,8 @@ func (s *Server) statusLocked() protocol.NFTHelperStatus {
 	}
 	if s.dualFloor != nil {
 		st.MLDSA65FloorRevision = s.dualFloor.PolicyRevision
+	} else {
+		st.MLDSA65FloorIgnored = s.floorIgnored
 	}
 	if s.check != nil {
 		ok := s.check.MLDSA65Verified()
@@ -209,7 +214,7 @@ func (s *Server) Start(ctx context.Context) error {
 				floor = "revision " + fmt.Sprint(s.dualFloor.PolicyRevision)
 			}
 			s.logger.Warn("ignoring Ed25519-only helper high-water mark under dual signature mode", "revision", b.PolicyRevision, "mldsa65_error", chk.MLDSA65Error, "dual_signed_floor", floor)
-			s.lastError = "helper high-water mark (revision " + fmt.Sprint(b.PolicyRevision) + ") is not signed with ML-DSA-65 and signature_mode is " + string(s.trust.Mode()) + "; ignored it (dual-signed rollback floor: " + floor + "), strict bootstrap loaded until the agent stages a dual-signed bundle"
+			s.lastError = "helper high-water mark (revision " + fmt.Sprint(b.PolicyRevision) + ") is not signed with ML-DSA-65 by a pinned key (" + chk.MLDSA65Error + ") and signature_mode is " + string(s.trust.Mode()) + "; ignored it (dual-signed rollback floor: " + floor + "), strict bootstrap loaded until the agent stages a dual-signed bundle"
 			break
 		}
 		s.hwm = &h
@@ -445,6 +450,8 @@ func (s *Server) loadDualFloorLocked() {
 	}
 	if !chk.MLDSA65Verified() {
 		s.logger.Warn("ignoring dual-signed high-water mark whose ML-DSA-65 signature no longer verifies", "revision", b.PolicyRevision, "mldsa65_error", chk.MLDSA65Error)
+		s.floorIgnored = "dual-signed floor " + s.dualFloorPath() + " (revision " + fmt.Sprint(b.PolicyRevision) + ") ignored: " +
+			chk.MLDSA65Error + "; the next bundle with a valid ML-DSA-65 signature re-seeds it"
 		return
 	}
 	h := highWaterOf(b, env.SHA256)
@@ -473,9 +480,16 @@ func (s *Server) blockLocked(path, what, problem string) {
 // moved aside, which gives up the rollback floor it held.
 func recoveryHint(problem string) string {
 	if strings.Contains(problem, "is not pinned") {
-		return "To recover, pin the key named above again (as an additional key, next to the current one), restart the helper, wait until a bundle signed with the current key is applied, then remove the old key; or stop the helper and move the file aside."
+		return "To recover, pin the key named above again (as an additional key, next to the current one) and restart the helper. " +
+			"Remove the old key only once this helper's status shows mldsa65_floor_revision == applied_revision " +
+			"(a bundle signed with the current key and carrying a valid ML-DSA-65 signature was applied); a newer Ed25519-only bundle " +
+			"does not move the floor, so if the server cannot sign with ML-DSA-65 yet, keep the old key pinned until it can. " +
+			"Alternatively stop the helper and move the file aside, which gives up the rollback floor it held."
 	}
-	return "To recover, stop the helper, move the file aside (keep it for inspection) and start the helper again; it then re-seeds the file from the next verified bundle."
+	return "To recover, stop the helper, move the file aside (keep it for inspection) and start the helper again. " +
+		"For hwm_path.mldsa65 the helper re-seeds the floor from hwm_path if that is dual-signed, otherwise from the next bundle " +
+		"with a valid ML-DSA-65 signature; until then the rollback floor it held is given up (do this in ed25519 mode, or make sure " +
+		"the agent relays the current server revision). For hwm_path the helper starts in strict bootstrap until the agent stages a bundle."
 }
 
 func (s *Server) blockedErrLocked() error { return errors.New(errBlockedPrefix + s.blockedReason) }

@@ -148,9 +148,19 @@ func (s *PolicySyncer) block(reason string) error {
 
 func agentRecoveryHint(reason string) string {
 	if strings.Contains(reason, "is not pinned") {
-		return "To recover, pin the key named above again (as an additional key, next to the current one), restart the agent, wait until a bundle signed with the current key is accepted, then remove the old key; or stop the agent and move the file aside."
+		return "To recover, pin the key named above again (as an additional key, next to the current one) and restart the agent. " +
+			"Remove the old key only once <cache_path>.hwm.mldsa65 holds a bundle signed with the current key and carrying a valid " +
+			"ML-DSA-65 signature (the helper status then shows mldsa65_floor_revision == applied_revision); a newer Ed25519-only " +
+			"bundle does not move the floor, so if the server cannot sign with ML-DSA-65 yet, keep the old key pinned until it can. " +
+			"Alternatively stop the agent and move the file aside, which gives up the rollback floor it held."
 	}
-	return "To recover, stop the agent, move the file aside (keep it for inspection) and start the agent again."
+	if strings.HasPrefix(reason, "policy cache ") {
+		return "To recover, stop the agent, move both files aside (keep them for inspection) and start the agent again; " +
+			"it then accepts the next verified bundle from the server like a fresh install."
+	}
+	return "To recover, stop the agent, move the file aside (keep it for inspection) and start the agent again; it re-seeds " +
+		"the floor from <cache_path>.hwm if that is dual-signed, otherwise from the next bundle with a valid ML-DSA-65 signature, " +
+		"and until then the rollback floor it held is given up."
 }
 
 func (s *PolicySyncer) setError(err error) {

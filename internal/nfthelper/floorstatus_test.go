@@ -124,25 +124,72 @@ func TestHelperDualFloorSignedByRemovedEd25519KeyBlocksVisibly(t *testing.T) {
 	if err := s.Start(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	st := assertBlocked(t, s, floorPath, protocol.ExpectedKeyID(oldK.pub), "is not pinned", "pin the key named above again")
+	st := assertBlocked(t, s, floorPath, protocol.ExpectedKeyID(oldK.pub), "is not pinned", "pin the key named above again",
+		"mldsa65_floor_revision == applied_revision", "keep the old key pinned")
 	if st.Mode != ModeActive || st.AppliedRevision != 17 {
 		t.Fatalf("the restored policy must stay enforced: %+v", st)
 	}
 	if _, err := s.Stage(context.Background(), dualEnvelope(t, newK, ml, revAt(newK, 18))); httpCode(err) != http.StatusConflict {
 		t.Fatalf("updates must be refused while blocked: %v", err)
 	}
-	// Recovery as documented: pin the old key again, wait for a dual-signed
-	// bundle from the new key, then remove the old key.
+	// Follow the hint step by step. 1: pin the old key again and restart.
 	s, _, _ = newTestServer(t, oldK, both(cfg.HWMPath))
 	if err := s.Start(context.Background()); err != nil || s.Status().Blocked {
 		t.Fatalf("re-pinned old key: %v %+v", err, s.Status())
 	}
-	if st := stageCommit(t, s, dualEnvelope(t, newK, ml, revAt(newK, 18))); st.MLDSA65FloorRevision != 18 {
+	// 2: the server is still rolled back, so the next bundle from the new
+	// key is Ed25519-only. It applies, but the floor stays on the old key:
+	// the hint's condition is not met yet.
+	if st := stageCommit(t, s, makeEnvelope(newK, revAt(newK, 18))); st.AppliedRevision != 18 || st.MLDSA65FloorRevision != 15 {
+		t.Fatalf("Ed25519-only bundle must not move the floor: %+v", st)
+	}
+	// Removing the old key now (what the earlier hint allowed) blocks again.
+	early, _, _ := newTestServer(t, newK, onlyNew)
+	if err := early.Start(context.Background()); err != nil || !early.Status().Blocked {
+		t.Fatalf("removing the old key before floor == applied must block: %v %+v", err, early.Status())
+	}
+	// 3: keep the old key pinned; once the server signs with ML-DSA-65
+	// again the floor catches up and floor == applied.
+	s, _, _ = newTestServer(t, oldK, both(cfg.HWMPath))
+	if err := s.Start(context.Background()); err != nil || s.Status().Blocked {
+		t.Fatalf("re-pinned old key: %v %+v", err, s.Status())
+	}
+	if st := stageCommit(t, s, dualEnvelope(t, newK, ml, revAt(newK, 19))); st.MLDSA65FloorRevision != 19 || st.AppliedRevision != 19 {
 		t.Fatalf("floor must move to the new key: %+v", st)
 	}
+	// 4: now remove the old key.
 	s, _, _ = newTestServer(t, newK, onlyNew)
 	if err := s.Start(context.Background()); err != nil || s.Status().Blocked || s.Status().Mode != ModeActive {
 		t.Fatalf("after removing the old key again: %v %+v", err, s.Status())
+	}
+}
+
+// Review N3: a floor whose ML-DSA-65 key was unpinned is ignored without
+// blocking, and the status says so; the next dual-signed bundle clears it.
+func TestHelperIgnoredDualFloorShownInStatus(t *testing.T) {
+	k := newTestKey(t)
+	oldML, newML := policytest.NewMLKey(t), policytest.NewMLKey(t)
+	pin := func(ml policytest.MLKey, hwm string) func(*Config) {
+		return func(c *Config) {
+			if hwm != "" {
+				c.HWMPath = hwm
+			}
+			c.MLDSA65PublicKeys = []string{base64.StdEncoding.EncodeToString(ml.Pub.Bytes())}
+		}
+	}
+	s, _, cfg := newTestServer(t, k, pin(oldML, ""))
+	stageCommit(t, s, dualEnvelope(t, k, oldML, revAt(k, 3)))
+	s, _, _ = newTestServer(t, k, pin(newML, cfg.HWMPath))
+	if err := s.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	st := s.Status()
+	if st.Blocked || st.MLDSA65FloorRevision != 0 || !strings.Contains(st.MLDSA65FloorIgnored, "revision 3") ||
+		!strings.Contains(st.MLDSA65FloorIgnored, oldML.ID) || !strings.Contains(st.MLDSA65FloorIgnored, "is not pinned") {
+		t.Fatalf("ignored floor must be shown as information: %+v", st)
+	}
+	if st := stageCommit(t, s, dualEnvelope(t, k, newML, revAt(k, 4))); st.MLDSA65FloorRevision != 4 || st.MLDSA65FloorIgnored != "" {
+		t.Fatalf("a new dual-signed bundle must re-seed the floor: %+v", st)
 	}
 }
 

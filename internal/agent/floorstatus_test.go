@@ -85,7 +85,8 @@ func TestPolicySyncDualFloorSignedByRemovedKeyNamesKey(t *testing.T) {
 	if err := r.LoadCache(); err == nil {
 		t.Fatal("floor signed by a removed key must fail closed")
 	}
-	assertSyncBlocked(t, r, f.cache+".hwm.mldsa65", protocol.ExpectedKeyID(f.pub), "pin the key named above again")
+	assertSyncBlocked(t, r, f.cache+".hwm.mldsa65", protocol.ExpectedKeyID(f.pub), "pin the key named above again",
+		"mldsa65_floor_revision == applied_revision", "keep the old key pinned")
 }
 
 // Both the cache and the normal mark unusable: the reason names both files.
@@ -106,7 +107,7 @@ func TestPolicySyncCorruptCacheAndMarkNamesFiles(t *testing.T) {
 	if err := r.LoadCache(); err == nil {
 		t.Fatal("must fail closed")
 	}
-	assertSyncBlocked(t, r, f.cache+".hwm", "corrupt")
+	assertSyncBlocked(t, r, f.cache+".hwm", "corrupt", "move both files aside")
 }
 
 // fakeHelper serves a fixed helper status on a unix socket and counts stages.
@@ -166,6 +167,18 @@ func TestNFTClientReportsBlockedHelper(t *testing.T) {
 	sum := gatewayhealth.Summarize(store.AgentRecord{HealthJSON: string(h), LastHeartbeatAt: time.Now().UTC()}, time.Now().UTC())
 	if sum.Status != "error" || !strings.Contains(strings.Join(sum.Reasons, "\n"), "nft_helper error: nft helper refuses policy updates: helper dual-signed high-water mark /var/lib/h/policy.hwm.mldsa65") {
 		t.Fatalf("gateway health must show the blocked helper: %+v", sum)
+	}
+}
+
+// Review N1: with the agent blocked too (no current policy), the helper's
+// own reason is still reported, not hidden behind the agent's.
+func TestNFTClientBlockedHelperShownWhenAgentHasNoPolicy(t *testing.T) {
+	reason := "helper dual-signed high-water mark /x/policy.hwm.mldsa65 cannot be loaded"
+	sock, stages := fakeHelper(t, protocol.NFTHelperStatus{Mode: "active", BundleSHA256: "abc", Blocked: true, BlockedReason: reason})
+	c := NewNFTClient(config.EnforcementConfig{Enabled: true, HelperSocket: sock, TimeoutSec: 5})
+	err := c.Reconcile(context.Background(), &staticEnvelope{})
+	if a := c.Adapter(); err == nil || a.Status != "error" || !strings.Contains(a.LastError, reason) || stages.Load() != 0 {
+		t.Fatalf("helper reason hidden: %v %+v", err, a)
 	}
 }
 

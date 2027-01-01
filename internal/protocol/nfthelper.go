@@ -64,6 +64,12 @@ type NFTHelperStatus struct {
 	// changed over the socket. Absent from older helpers.
 	Blocked       bool   `json:"blocked,omitempty"`
 	BlockedReason string `json:"blocked_reason,omitempty"`
+	// MLDSA65FloorIgnored is informational: the dual-signed floor file was
+	// ignored at start because its ML-DSA-65 signature no longer verifies
+	// (its key was unpinned). Nothing is blocked; the next bundle with a
+	// valid ML-DSA-65 signature re-seeds the floor, which clears it.
+	// Absent from older helpers.
+	MLDSA65FloorIgnored string `json:"mldsa65_floor_ignored,omitempty"`
 }
 
 type NFTHelperStageResponse struct {

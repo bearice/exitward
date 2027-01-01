@@ -210,7 +210,8 @@ The helper status has `signature_mode`, `mldsa65_verified`,
 `mldsa65_key_id`, `mldsa65_error` (why it did not verify, for example
 `ml-dsa-65 key_id "…" is not pinned`), `trusted_mldsa65_key_ids`,
 `last_rejection`, `mldsa65_floor_revision` (the revision of its dual-signed
-rollback floor, see below), and `blocked` / `blocked_reason`.
+rollback floor, see below), `mldsa65_floor_ignored` (informational, see
+below), and `blocked` / `blocked_reason`.
 `mldsa65_verified` is absent while the helper runs its bootstrap ruleset.
 
 - `blocked: true` means the helper refuses **every** stage and commit because
@@ -263,7 +264,10 @@ is pinned, in either mode).
   `nft_helper` adapter is `error` with the same reason, and so is the
   gateway `health_summary`. See "Recovering from a blocked high-water mark".
   A dual-signed floor whose ML-DSA-65 key is no longer pinned is ignored
-  with a warning (every bundle signed with the new key is newer than it).
+  with a warning (every bundle signed with the new key is newer than it);
+  the helper status shows this as information in `mldsa65_floor_ignored`
+  (not `blocked`) until the next bundle with a valid ML-DSA-65 signature
+  re-seeds the floor.
 
 Why Ed25519-only marks are ignored in dual mode: if the Ed25519 key was ever
 compromised, an attacker could have written a mark with a huge revision
