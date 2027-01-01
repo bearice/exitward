@@ -57,7 +57,11 @@ type PolicySyncer struct {
 	status         string
 	lastError      string
 	requireFresher bool
-	blocked        bool
+	// blocked refuses every bundle until an operator fixes the stored marks
+	// and restarts the agent; blockedReason names the file, the problem and
+	// the recovery. It is set only by LoadCache and no later error hides it.
+	blocked       bool
+	blockedReason string
 }
 
 func NewPolicySyncer(client *http.Client, serverURL, token string, cfg config.PolicySyncConfig) (*PolicySyncer, error) {
@@ -71,7 +75,15 @@ func (s *PolicySyncer) SetClock(now func() time.Time) { s.mu.Lock(); defer s.mu.
 func (s *PolicySyncer) Status() protocol.Adapter {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return protocol.Adapter{Name: "policy_sync", Status: s.status, LastError: s.lastError, Counters: s.signatureCountersLocked()}
+	a := protocol.Adapter{Name: "policy_sync", Status: s.status, LastError: s.lastError, Counters: s.signatureCountersLocked()}
+	if s.blocked {
+		a.Status = "error"
+		a.Reason = s.blockedReason
+		if a.LastError == "" {
+			a.LastError = s.blockedReason
+		}
+	}
+	return a
 }
 
 // Trust returns the verifier trust set shared with the proxy, evictor and
@@ -119,6 +131,38 @@ func (s *PolicySyncer) CurrentEnvelope() (protocol.AgentPolicyEnvelope, bool) {
 	}
 	return s.currentEnv, true
 }
+
+// block marks the syncer blocked because a stored mark failed to load and
+// returns the error to report. The file is left untouched.
+func (s *PolicySyncer) block(reason string) error {
+	err := errors.New(reason + "; every policy update is refused until it is fixed (manual reset required). " + agentRecoveryHint(reason) +
+		" (docs/POLICY_SIGNING.md, \"Recovering from a blocked high-water mark\")")
+	s.mu.Lock()
+	s.requireFresher = true
+	s.blocked = true
+	s.blockedReason = err.Error()
+	s.mu.Unlock()
+	s.setError(err)
+	return err
+}
+
+func agentRecoveryHint(reason string) string {
+	if strings.Contains(reason, "is not pinned") {
+		return "To recover, pin the key named above again (as an additional key, next to the current one) and restart the agent. " +
+			"Remove the old key only once <cache_path>.hwm.mldsa65 holds a bundle signed with the current key and carrying a valid " +
+			"ML-DSA-65 signature (the helper status then shows mldsa65_floor_revision == applied_revision); a newer Ed25519-only " +
+			"bundle does not move the floor, so if the server cannot sign with ML-DSA-65 yet, keep the old key pinned until it can. " +
+			"Alternatively stop the agent and move the file aside, which gives up the rollback floor it held."
+	}
+	if strings.HasPrefix(reason, "policy cache ") {
+		return "To recover, stop the agent, move both files aside (keep them for inspection) and start the agent again; " +
+			"it then accepts the next verified bundle from the server like a fresh install."
+	}
+	return "To recover, stop the agent, move the file aside (keep it for inspection) and start the agent again; it re-seeds " +
+		"the floor from <cache_path>.hwm if that is dual-signed, otherwise from the next bundle with a valid ML-DSA-65 signature, " +
+		"and until then the rollback floor it held is given up."
+}
+
 func (s *PolicySyncer) setError(err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -218,13 +262,7 @@ func (s *PolicySyncer) loadDualFloor() error {
 		sp, err = s.verifyStored(env)
 	}
 	if err != nil {
-		err = fmt.Errorf("dual-signed policy high-water mark invalid (%v); manual reset required", err)
-		s.mu.Lock()
-		s.requireFresher = true
-		s.blocked = true
-		s.mu.Unlock()
-		s.setError(err)
-		return err
+		return s.block(fmt.Sprintf("dual-signed policy high-water mark %s cannot be loaded (%v)", s.dualFloorPath(), err))
 	}
 	if sp.check.MLDSA65Verified() {
 		h := sp.hwm
@@ -266,8 +304,16 @@ func (s *PolicySyncer) LoadCache() error {
 	var sideEnv protocol.AgentPolicyEnvelope
 	var sideH policyHighWater
 	sideValid, legacy := false, false
-	if sideErr == nil && json.Unmarshal(sideRaw, &sideEnv) == nil {
-		if sp, err := s.verifyStored(sideEnv); err == nil {
+	sideProblem := "missing"
+	if sideErr != nil && !errors.Is(sideErr, os.ErrNotExist) {
+		sideProblem = sideErr.Error()
+	}
+	if sideErr == nil {
+		if jerr := json.Unmarshal(sideRaw, &sideEnv); jerr != nil {
+			sideProblem = "corrupt: " + jerr.Error()
+		} else if sp, err := s.verifyStored(sideEnv); err != nil {
+			sideProblem = err.Error()
+		} else {
 			s.seedDualFloor(sideEnv, sp)
 			if sp.enforceable {
 				sideH, sideValid = sp.hwm, true
@@ -306,13 +352,8 @@ func (s *PolicySyncer) LoadCache() error {
 		return err
 	}
 	if !sideValid && !cacheValid {
-		err := errors.New("policy cache and signed high-water mark unavailable or invalid; manual reset required")
-		s.mu.Lock()
-		s.requireFresher = true
-		s.blocked = true
-		s.mu.Unlock()
-		s.setError(err)
-		return err
+		return s.block(fmt.Sprintf("policy cache %s and signed high-water mark %s are unavailable or invalid (%s)",
+			s.cfg.CachePath, s.highWaterPath(), "high-water mark: "+sideProblem))
 	}
 	if !sideValid {
 		// Upgrade legacy cache files, or repair a damaged sidecar, only from
@@ -431,7 +472,7 @@ func (s *PolicySyncer) SyncOnce(ctx context.Context) (bool, error) {
 	}
 	h := s.hwm
 	if err == nil && s.blocked {
-		err = errors.New("signed policy high-water mark unavailable; manual reset required")
+		err = errors.New("policy update refused: " + s.blockedReason)
 	}
 	if err == nil && h.AgentID != "" && (b.AgentID != h.AgentID || b.NetworkID != h.NetworkID) {
 		err = errors.New("agent policy identity mismatch")
