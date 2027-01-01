@@ -2117,6 +2117,15 @@ func (e *Engine) enqueueReviewAlert(ctx context.Context, host *store.HostRecord,
 	if name, _ := trig.evidence["dns_stale_name"].(string); name != "" {
 		body += fmt.Sprintf("DNS hint: the host resolved %s to this address earlier (answer expired, not verified; not used for matching)\n", name)
 	}
+	status := "pending"
+	if n := e.cfg.Notifications; n.HoldsReviewAlerts() {
+		if rule := n.DigestHostRuleFor(host.ID, trig.reasons, evidenceSID(trig.evidence), proto, port); rule != nil {
+			// Held for the daily digest whatever the severity (an operator's
+			// host-scoped choice); the review itself is unchanged.
+			status = "held"
+			body += fmt.Sprintf("Digest: held by a notifications.digest.host_rules entry for %s (%s)\n", rule.Host, rule.Note)
+		}
+	}
 	_, err := e.store.EnqueueAlert(ctx, store.AlertOutboxRecord{
 		NetworkID:    host.NetworkID,
 		ReviewItemID: reviewID,
@@ -2124,9 +2133,27 @@ func (e *Engine) enqueueReviewAlert(ctx context.Context, host *store.HostRecord,
 		Severity:     trig.severity,
 		Title:        title,
 		Body:         body,
+		Status:       status,
 		NextAttempt:  time.Now().UTC(),
 	})
 	return err
+}
+
+// evidenceSID returns the IDS SID recorded in a trigger's evidence (0 if
+// none).
+func evidenceSID(ev map[string]any) int {
+	switch v := ev["sid"].(type) {
+	case int:
+		return v
+	case int64:
+		return int(v)
+	case float64:
+		return int(v)
+	case json.Number:
+		n, _ := v.Int64()
+		return int(n)
+	}
+	return 0
 }
 
 // overflowTarget is the target of the per-host cardinality overflow review.

@@ -637,6 +637,118 @@ type DigestConfig struct {
 	MaxItems int `yaml:"max_items"`
 	// ConsoleURL, when set, is linked at the end of the digest.
 	ConsoleURL string `yaml:"console_url"`
+	// HostRules send named signals of one host to the digest whatever their
+	// severity, including critical and protected hosts. The review is still
+	// raised and scored as before; only the mail is held. See DigestHostRule.
+	HostRules []DigestHostRule `yaml:"host_rules"`
+}
+
+// DigestHostRule holds the review alerts of one host for the daily digest
+// when every signal behind the alert is named by the rule:
+//   - each strong signal must be an IDS alert whose SID is in SIDs (any
+//     other strong signal, such as ti_hit, policy_denied, beacon_suspected,
+//     large_upload, newly_registered_domain or an unlisted SID, keeps the
+//     alert immediate);
+//   - raw_ip, sni_is_ip and no_sni count only when the connection's
+//     protocol and port match RawIPPorts;
+//   - first_seen and unapproved_egress neither match nor block.
+//
+// At least one signal must match. The rule never changes severity, review
+// creation or what is recorded, and applies only while review alerts are
+// delivered (digest enabled, a channel enabled, "review" in categories).
+type DigestHostRule struct {
+	// Host is the exact host id (required).
+	Host string `yaml:"host"`
+	// SIDs are exact IDS signature ids.
+	SIDs []int `yaml:"sids"`
+	// RawIPPorts are "tcp/N", "udp/N" or a range "udp/N-M" (no wildcard).
+	RawIPPorts []string `yaml:"raw_ip_ports"`
+	// Note says why (required; shown in the held alert's body).
+	Note string `yaml:"note"`
+}
+
+// rawIPFamilyReasons are the bare-IP reasons a DigestHostRule matches by
+// port.
+var rawIPFamilyReasons = map[string]bool{"raw_ip": true, "sni_is_ip": true, "no_sni": true}
+
+// neutralDigestReasons neither match nor block a DigestHostRule.
+var neutralDigestReasons = map[string]bool{"first_seen": true, "unapproved_egress": true}
+
+// DigestHostRuleFor returns the first host rule that holds a review alert
+// of hostID with these trigger reasons (sid is the IDS SID behind an
+// ids_alert reason, 0 if none) on proto/port, or nil. It does not check
+// whether review alerts are delivered at all (HoldsReviewAlerts).
+func (n NotificationsConfig) DigestHostRuleFor(hostID string, reasons []string, sid int, proto string, port int) *DigestHostRule {
+	for i := range n.Digest.HostRules {
+		r := &n.Digest.HostRules[i]
+		if r.Host == hostID && r.holds(reasons, sid, proto, port) {
+			return r
+		}
+	}
+	return nil
+}
+
+func (r *DigestHostRule) holds(reasons []string, sid int, proto string, port int) bool {
+	matched := false
+	for _, reason := range reasons {
+		switch {
+		case neutralDigestReasons[reason]:
+		case rawIPFamilyReasons[reason]:
+			if !portRangeListMatches(r.RawIPPorts, proto, port) {
+				return false
+			}
+			matched = true
+		case reason == "ids_alert":
+			if sid <= 0 || !slices.Contains(r.SIDs, sid) {
+				return false
+			}
+			matched = true
+		default:
+			return false
+		}
+	}
+	return matched
+}
+
+// portRangeListMatches reports whether proto/port is in list ("tcp/N",
+// "udp/N" or "udp/N-M"; validated by validPortRange).
+func portRangeListMatches(list []string, proto string, port int) bool {
+	proto = strings.ToLower(proto)
+	for _, e := range list {
+		p, lo, hi, ok := parsePortRange(e)
+		if ok && p == proto && port >= lo && port <= hi {
+			return true
+		}
+	}
+	return false
+}
+
+func parsePortRange(e string) (proto string, lo, hi int, ok bool) {
+	p, portStr, found := strings.Cut(strings.ToLower(strings.TrimSpace(e)), "/")
+	if !found || (p != "tcp" && p != "udp") {
+		return "", 0, 0, false
+	}
+	loStr, hiStr, isRange := strings.Cut(portStr, "-")
+	lo, err := strconv.Atoi(loStr)
+	if err != nil {
+		return "", 0, 0, false
+	}
+	hi = lo
+	if isRange {
+		if hi, err = strconv.Atoi(hiStr); err != nil {
+			return "", 0, 0, false
+		}
+	}
+	if lo < 1 || hi > 65535 || lo > hi {
+		return "", 0, 0, false
+	}
+	return p, lo, hi, true
+}
+
+// HoldsReviewAlerts reports whether review alerts are delivered with the
+// digest on, so an alert matched by a host rule can be held at once.
+func (n NotificationsConfig) HoldsReviewAlerts() bool {
+	return n.Digest.Enabled && n.AnyChannelEnabled() && n.DeliversCategory(AlertCategoryReview)
 }
 
 // Digest defaults.
@@ -781,6 +893,15 @@ func (n NotificationsConfig) DeliveryMode() string {
 		}
 	default:
 		parts = append(parts, fmt.Sprintf("review alerts: every alert at %s and above mailed at once (no digest)", min))
+	}
+	if n.Digest.Enabled && n.DeliversCategory(AlertCategoryReview) && len(n.Digest.HostRules) > 0 {
+		var hosts []string
+		for _, r := range n.Digest.HostRules {
+			if !slices.Contains(hosts, r.Host) {
+				hosts = append(hosts, r.Host)
+			}
+		}
+		parts = append(parts, fmt.Sprintf("digest host rules: %d, holding named signals of %s at any severity", len(n.Digest.HostRules), strings.Join(hosts, ", ")))
 	}
 	return strings.Join(parts, "; ")
 }
@@ -1493,6 +1614,28 @@ func (d DigestConfig) validate() error {
 		u, err := url.Parse(d.ConsoleURL)
 		if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
 			return fmt.Errorf("notifications.digest.console_url %q: want an absolute http(s) URL", d.ConsoleURL)
+		}
+	}
+	for i, r := range d.HostRules {
+		where := fmt.Sprintf("notifications.digest.host_rules[%d]", i)
+		if strings.TrimSpace(r.Host) == "" {
+			return fmt.Errorf("%s: host is required (an exact host id)", where)
+		}
+		if strings.TrimSpace(r.Note) == "" {
+			return fmt.Errorf("%s (host %s): note is required", where, r.Host)
+		}
+		if len(r.SIDs) == 0 && len(r.RawIPPorts) == 0 {
+			return fmt.Errorf("%s (host %s): list sids, raw_ip_ports or both", where, r.Host)
+		}
+		for _, sid := range r.SIDs {
+			if sid <= 0 {
+				return fmt.Errorf("%s (host %s): sid %d must be positive", where, r.Host, sid)
+			}
+		}
+		for _, e := range r.RawIPPorts {
+			if _, _, _, ok := parsePortRange(e); !ok {
+				return fmt.Errorf("%s (host %s): raw_ip_ports entry %q: want tcp/N, udp/N or udp/N-M (1-65535, no wildcard)", where, r.Host, e)
+			}
 		}
 	}
 	return nil

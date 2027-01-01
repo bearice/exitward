@@ -193,6 +193,21 @@ notifications:
     timezone: "UTC"                    # IANA name, e.g. "Asia/Tokyo"
     max_items: 15                      # host/target lines, then "and N more"
     # console_url: "https://exitward.example/"
+    # host_rules: send named signals of ONE host to the digest at any
+    # severity, including critical and protected hosts. The review is still
+    # raised and scored as before; only its mail is held. An alert is held
+    # only when every signal behind it is named: each strong signal must be
+    # an IDS alert with a listed SID (ti_hit, policy_denied, beacon,
+    # large_upload, new domain or an unlisted SID stay immediate), and
+    # raw_ip / sni_is_ip / no_sni count only on a listed tcp/N, udp/N or
+    # udp/N-M port. host and note are required.
+    host_rules: []
+    #   - host: eth-docker
+    #     sids: [3303749, 3317263]
+    #     note: "Ethereum node P2P peers on peer reputation lists"
+    #   - host: gina
+    #     raw_ip_ports: ["udp/30303-30313", "udp/9000"]
+    #     note: "Ethereum discovery to peers"
   smtp:
     enabled: false
     host: "192.0.2.25"
