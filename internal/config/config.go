@@ -594,12 +594,14 @@ type NeighborSyncConfig struct {
 }
 
 type SpoolConfig struct {
-	Dir                  string `yaml:"dir"`
-	MaxBytes             int64  `yaml:"max_bytes"`
-	MaxBatchBytes        int64  `yaml:"max_batch_bytes"`
-	FlushIntervalMs      int    `yaml:"flush_interval_ms"`
-	MaxBatchEvents       int    `yaml:"max_batch_events"`
-	HeartbeatIntervalSec int    `yaml:"heartbeat_interval_sec"`
+	Dir             string `yaml:"dir"`
+	MaxBytes        int64  `yaml:"max_bytes"`
+	MaxBatchBytes   int64  `yaml:"max_batch_bytes"`
+	FlushIntervalMs int    `yaml:"flush_interval_ms"`
+	MaxBatchEvents  int    `yaml:"max_batch_events"`
+	// HeartbeatIntervalSec (default 30) must stay well below the server's
+	// fixed 5-minute gateway-lost threshold (at most about 60).
+	HeartbeatIntervalSec int `yaml:"heartbeat_interval_sec"`
 }
 
 type SuricataConfig struct {

@@ -37,9 +37,13 @@ func NewDispatcher(st store.Store, cfg config.NotificationsConfig) *Dispatcher {
 	}
 }
 
+// ClaimLease is how long a claimed alert is held by one dispatcher before
+// another may claim it again; an in-flight send finishes well within it.
+const ClaimLease = 2 * time.Minute
+
 // RunOnce atomically leases due alerts from alert_outbox and dispatches them.
 func (d *Dispatcher) RunOnce(ctx context.Context) (int, error) {
-	alerts, err := d.store.ClaimPendingAlerts(ctx, 20, time.Now().UTC(), 2*time.Minute)
+	alerts, err := d.store.ClaimPendingAlerts(ctx, 20, time.Now().UTC(), ClaimLease)
 	if err != nil {
 		return 0, err
 	}

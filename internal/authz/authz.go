@@ -153,6 +153,35 @@ func NewFromConfig(cfg *config.ServerConfig) (*Authorizer, error) {
 	return a, nil
 }
 
+// EnrolledAgents returns agent ID -> network ID for every agent with a
+// usable credential that is not revoked. Agents removed from the config, or
+// whose token resolved to nothing, are absent.
+func (a *Authorizer) EnrolledAgents() map[string]string {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	out := make(map[string]string, len(a.agents))
+	for _, ag := range a.agents {
+		if !ag.Revoked {
+			out[ag.AgentID] = ag.NetworkID
+		}
+	}
+	return out
+}
+
+// RevokeAgent immediately revokes an agent credential by agent ID.
+func (a *Authorizer) RevokeAgent(agentID string) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	found := false
+	for _, ag := range a.agents {
+		if ag.AgentID == agentID {
+			ag.Revoked = true
+			found = true
+		}
+	}
+	return found
+}
+
 // RevokeToken immediately revokes an API token by its TokenID.
 func (a *Authorizer) RevokeToken(tokenID string) bool {
 	a.mu.Lock()

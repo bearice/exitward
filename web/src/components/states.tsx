@@ -5,7 +5,8 @@ import type { Gateway, PolicyRule } from '../types/api';
 import { Badge } from './ui';
 
 export function gwStatus(a: Gateway) {
-  const t = parseTs(a.last_heartbeat_at);
+  if (a.health_summary?.lost) return { key: 'lost', label: 'Lost', color: 'var(--crit)', cls: 'b-crit' };
+  const t = parseTs(a.health_summary?.last_seen_at || a.last_heartbeat_at);
   const age = t ? Date.now() - t : Infinity;
   if (age < ONLINE_MS) return { key: 'online', label: 'Online', color: 'var(--ok)', cls: 'b-ok' };
   if (age < STALE_MS) return { key: 'stale', label: 'Stale', color: 'var(--med)', cls: 'b-med' };

@@ -23,6 +23,7 @@ import (
 	"github.com/bearice/exitward/internal/correlator"
 	"github.com/bearice/exitward/internal/enrich"
 	"github.com/bearice/exitward/internal/export/crowdsec"
+	"github.com/bearice/exitward/internal/gatewayhealth"
 	"github.com/bearice/exitward/internal/mcp"
 	"github.com/bearice/exitward/internal/notify"
 	"github.com/bearice/exitward/internal/policy"
@@ -169,6 +170,16 @@ func main() {
 		Handler:           apiSrv.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
+
+	// Gateway liveness: server-side, clock-driven "agent lost" alerts and
+	// recovery notices through the alert outbox (independent of what the
+	// agent reports). The startup grace begins now.
+	liveness := gatewayhealth.NewLivenessMonitor(st, authorizer, cfg.Notifications.MinSeverity, logger)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		liveness.Run(ctx)
+	}()
 
 	// Isolate pending-DNS reconciliation from external alert I/O.
 	wg.Add(2)

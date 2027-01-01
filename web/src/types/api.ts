@@ -209,13 +209,20 @@ export interface Gateway {
   installed_revision?: number;
   acked_revision?: number;
   health_json?: string;
+  /** When the server's liveness monitor declared this gateway lost (absent when not lost). */
+  lost_at?: string;
+  /** Last heartbeat received before that outage. */
+  lost_last_heartbeat_at?: string;
   /** Derived by the server (absent from servers before this field existed). */
   health_summary?: GatewaySummary;
 }
 
 export interface GatewayAdapter {
   name: string;
+  /** "unknown" in health_summary when the report is too old to be current. */
   status?: string;
+  /** The status the agent last reported, set when status is "unknown". */
+  reported_status?: string;
   events_read?: number;
   last_error?: string;
   reason?: string;
@@ -243,6 +250,12 @@ export interface GatewaySummary {
   status: string;
   reasons?: string[];
   heartbeat_age_sec?: number;
+  /** Server receive time of the latest heartbeat. */
+  last_seen_at?: string;
+  /** True while the server has declared the gateway lost and nothing was received since. */
+  lost?: boolean;
+  lost_since?: string;
+  lost_declared_at?: string;
   capture?: CaptureHealth;
   adapters?: GatewayAdapter[];
 }

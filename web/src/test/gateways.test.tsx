@@ -67,3 +67,38 @@ describe('Gateways health', () => {
     expect(screen.getAllByText('Last event').length).toBe(2);
   });
 });
+
+describe('Gateways liveness', () => {
+  const lostSince = new Date(Date.now() - 20 * 60 * 1000).toISOString();
+  const declared = new Date(Date.now() - 15 * 60 * 1000).toISOString();
+  const lostGw: Gateway = {
+    ...gw, last_heartbeat_at: lostSince, lost_at: declared, lost_last_heartbeat_at: lostSince,
+    health_summary: {
+      status: 'error', reasons: ['gateway lost: no heartbeat received since x (20m0s); adapter statuses are last reported, not current'],
+      last_seen_at: lostSince, lost: true, lost_since: lostSince, lost_declared_at: declared,
+      adapters: [
+        { name: 'suricata_eve', status: 'unknown', reported_status: 'ok', events_read: 900, reason: 'no heartbeat for 20m0s; last reported ok' },
+        { name: 'dnstap', status: 'unknown', reported_status: 'degraded', events_read: 0, reason: 'no heartbeat for 20m0s; last reported degraded: no producer' },
+      ],
+    },
+  };
+
+  it('shows a lost gateway as Lost with last-seen time and adapters that do not read as ok', async () => {
+    mockApi({ 'GET /api/v1/gateways': { agents: [lostGw] } });
+    renderConsole(<GatewaysPage />);
+    const card = await screen.findByText('lynx').then(el => el.closest('[data-gateway]') as HTMLElement);
+    expect(card).toHaveTextContent('Lost');
+    expect(card).toHaveTextContent('no heartbeat since 20m ago');
+    expect(card).toHaveTextContent('alerted 15m ago');
+    expect(card).toHaveTextContent('gateway lost: no heartbeat received since');
+    const suricata = card.querySelector('[data-adapter="suricata_eve"]') as HTMLElement;
+    expect(suricata).toHaveTextContent('unknown (last reported ok)');
+    expect(card.querySelector('[data-adapter="neighbors_netlink"]')).toBeNull(); // summary adapters, not the raw report
+  });
+
+  it('drawer shows the lost state and unknown adapter statuses', () => {
+    render(<ConsoleProvider me={null} onLogout={() => {}}><GatewayDetail a={lostGw} /></ConsoleProvider>);
+    expect(screen.getAllByText('Lost').length).toBeGreaterThanOrEqual(1);
+    expect(screen.getByText('unknown (last reported degraded)')).toBeInTheDocument();
+  });
+});
