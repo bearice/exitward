@@ -166,6 +166,9 @@ api_tokens:
 notifications:
   dedup_window_sec: 3600
   min_severity: "medium" # "info" | "medium" | "high" | "critical"
+  # Optional: deliver only these kinds of alert ("gateway_health" = gateway
+  # lost/recovered and adapter health, "review" = review alerts). Empty = all.
+  # categories: ["gateway_health"]
   smtp:
     enabled: false
     host: "192.0.2.25"

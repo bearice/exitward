@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -343,8 +344,47 @@ type APITokenConfig struct {
 type NotificationsConfig struct {
 	DedupWindowSec int             `yaml:"dedup_window_sec"`
 	MinSeverity    string          `yaml:"min_severity"`
+	// Categories limits which kinds of alert are delivered, on every
+	// channel: AlertCategoryGatewayHealth (gateway lost / recovered and
+	// adapter health) and AlertCategoryReview (review alerts). Empty means
+	// every category. min_severity still applies. An excluded alert is
+	// recorded as undelivered and never sent later.
+	Categories []string        `yaml:"categories"`
 	SMTP           SMTPConfig      `yaml:"smtp"`
 	Webhooks       []WebhookConfig `yaml:"webhooks"`
+}
+
+// Alert categories for notifications.categories.
+const (
+	AlertCategoryGatewayHealth = "gateway_health"
+	AlertCategoryReview        = "review"
+)
+
+// AlertCategories lists every valid notifications.categories value.
+var AlertCategories = []string{AlertCategoryGatewayHealth, AlertCategoryReview}
+
+// AnyChannelEnabled reports whether at least one notification channel is
+// usable: SMTP enabled with a host and a recipient, or an enabled webhook
+// with a URL.
+func (n NotificationsConfig) AnyChannelEnabled() bool {
+	if n.SMTP.Enabled && n.SMTP.Host != "" && len(n.SMTP.To) > 0 {
+		return true
+	}
+	for _, wh := range n.Webhooks {
+		if wh.Enabled && wh.URL != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// DeliversCategory reports whether notifications.categories lets alerts of
+// category through.
+func (n NotificationsConfig) DeliversCategory(category string) bool {
+	if len(n.Categories) == 0 {
+		return true
+	}
+	return slices.Contains(n.Categories, category)
 }
 
 type SMTPConfig struct {
@@ -955,6 +995,11 @@ func (c *ServerConfig) Validate() error {
 	for _, f := range c.Enrichment.TIFeeds {
 		if strings.TrimSpace(f) == "" {
 			return errors.New("enrichment.ti_feeds entries must be non-empty file paths")
+		}
+	}
+	for _, cat := range c.Notifications.Categories {
+		if !slices.Contains(AlertCategories, cat) {
+			return fmt.Errorf("notifications.categories: unknown category %q (want %s)", cat, strings.Join(AlertCategories, ", "))
 		}
 	}
 	return nil

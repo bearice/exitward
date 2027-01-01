@@ -1984,7 +1984,15 @@ func (s *Store) PruneRetention(ctx context.Context, cfg config.RetentionConfig, 
 	if err != nil {
 		return stats, err
 	}
-	stats.AlertsDeleted = sentDeleted + failedDeleted
+	// Alerts recorded as undelivered without a send attempt (no channel,
+	// excluded category, too old) are kept only as long as a dedup key can
+	// still recur, so a server without channels does not pile them up.
+	undeliveredCutoff := nowUTC.Add(-max(24*time.Hour, 2*alertDedupWindow))
+	undeliveredDeleted, err := delChunked("alert_outbox", `status = 'failed' AND last_error LIKE 'undelivered:%' AND next_attempt < $1`, undeliveredCutoff)
+	if err != nil {
+		return stats, err
+	}
+	stats.AlertsDeleted = sentDeleted + failedDeleted + undeliveredDeleted
 	if stats.NoncesDeleted, err = delChunked("confirmation_nonces", `expires_at < $1`, nowUTC.Add(-24*time.Hour)); err != nil {
 		return stats, err
 	}

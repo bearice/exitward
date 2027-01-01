@@ -74,16 +74,58 @@ const (
 	LivenessRetryFor      = 72 * time.Hour
 	LivenessMaxBackoff    = 5 * time.Minute
 	PartialDeliveryPrefix = "partially delivered: "
+	// MaxOrdinaryAge is the age after which an ordinary alert is no longer
+	// sent: it can only still be pending if no dispatcher ran for that long
+	// (server down, or rows written before a channel existed), and a burst of
+	// stale alerts must not follow.
+	MaxOrdinaryAge = time.Hour
+	// UndeliveredPrefix starts last_error of an alert recorded as failed
+	// without any send attempt (no channel, excluded category, too old).
+	// Such rows are never retried and are pruned after a day.
+	UndeliveredPrefix = "undelivered: "
 	// OrderRecheck is the shortest time a liveness notice waiting for an
 	// earlier notice about the same gateway is put back for.
 	OrderRecheck = 15 * time.Second
 )
 
-// IsLivenessAlert reports whether dedupKey belongs to a gateway liveness
-// notice (agent_lost:<network>:<agent>:<lost_at> or agent_recovered:...).
-func IsLivenessAlert(dedupKey string) bool {
-	_, ok := livenessGroup(dedupKey)
-	return ok
+// IsLivenessAlert reports whether a is a gateway liveness notice
+// (dedup key agent_lost:<network>:<agent>:<lost_at> or agent_recovered:...,
+// and not tied to a review).
+func IsLivenessAlert(a store.AlertOutboxRecord) bool {
+	_, ok := livenessGroup(a.DedupKey)
+	return ok && a.ReviewItemID == ""
+}
+
+// Category classifies a for notifications.categories by how it was
+// produced, never by its title: review alerts carry their review item ID;
+// gateway health alerts (liveness notices and adapter health) are not tied
+// to a review and have an agent_lost:, agent_recovered: or agent_health:
+// dedup key. Anything else is "other", which only an empty filter delivers.
+func Category(a store.AlertOutboxRecord) string {
+	if a.ReviewItemID != "" {
+		return config.AlertCategoryReview
+	}
+	for _, p := range []string{"agent_lost:", "agent_recovered:", "agent_health:"} {
+		if strings.HasPrefix(a.DedupKey, p) {
+			return config.AlertCategoryGatewayHealth
+		}
+	}
+	return "other"
+}
+
+// undeliverable returns why a cannot be delivered now and never will be
+// (recorded with UndeliveredPrefix and not retried), or "".
+func (d *Dispatcher) undeliverable(a store.AlertOutboxRecord, now time.Time) string {
+	if !d.cfg.AnyChannelEnabled() {
+		return "no notification channel is enabled"
+	}
+	if cat := Category(a); !d.cfg.DeliversCategory(cat) {
+		return fmt.Sprintf("category %s is not in notifications.categories", cat)
+	}
+	if !IsLivenessAlert(a) && now.Sub(a.CreatedAt) > MaxOrdinaryAge {
+		return fmt.Sprintf("older than %s before it could be sent", MaxOrdinaryAge)
+	}
+	return ""
 }
 
 // livenessGroup returns the "<network>:<agent>:" part of a liveness dedup key.
@@ -101,10 +143,10 @@ func livenessGroup(dedupKey string) (string, bool) {
 }
 
 // LivenessKeyPrefixes returns the dedup key prefixes of every liveness notice
-// about the same gateway as dedupKey (nil if it is not a liveness notice).
-func LivenessKeyPrefixes(dedupKey string) []string {
-	g, ok := livenessGroup(dedupKey)
-	if !ok {
+// about the same gateway as a (nil if it is not a liveness notice).
+func LivenessKeyPrefixes(a store.AlertOutboxRecord) []string {
+	g, ok := livenessGroup(a.DedupKey)
+	if !ok || a.ReviewItemID != "" {
 		return nil
 	}
 	return []string{"agent_lost:" + g, "agent_recovered:" + g}
@@ -115,7 +157,7 @@ func LivenessKeyPrefixes(dedupKey string) []string {
 // when some channel has accepted the alert.
 func NextRetry(a store.AlertOutboxRecord, partial bool, now time.Time) *time.Time {
 	backoff := time.Duration(1<<min(a.Attempts, 5)) * RetryBaseBackoff
-	if IsLivenessAlert(a.DedupKey) && !partial {
+	if IsLivenessAlert(a) && !partial {
 		backoff = min(backoff, LivenessMaxBackoff)
 		if now.Sub(a.CreatedAt) >= LivenessRetryFor {
 			return nil
@@ -132,6 +174,12 @@ func NextRetry(a store.AlertOutboxRecord, partial bool, now time.Time) *time.Tim
 
 // RunOnce atomically leases due alerts from alert_outbox and dispatches them.
 //
+// An alert that cannot be delivered (no usable channel, a category excluded
+// by notifications.categories, or an ordinary alert older than
+// MaxOrdinaryAge) is recorded as failed with an UndeliveredPrefix reason and
+// never retried, so enabling a channel later sends no burst of old alerts.
+// An alert is only recorded as sent when every channel accepted it.
+//
 // Liveness notices about one gateway are delivered in the order they were
 // created: one is not sent while an earlier one about the same gateway is
 // still pending (for example a recovery notice waiting for the internet
@@ -145,7 +193,13 @@ func (d *Dispatcher) RunOnce(ctx context.Context) (int, error) {
 	}
 	sentCount := 0
 	for _, a := range alerts {
-		if prefixes := LivenessKeyPrefixes(a.DedupKey); prefixes != nil {
+		if why := d.undeliverable(a, time.Now().UTC()); why != "" {
+			if err := d.store.MarkAlertResult(ctx, a.ID, false, UndeliveredPrefix+why, nil); err != nil {
+				return sentCount, err
+			}
+			continue
+		}
+		if prefixes := LivenessKeyPrefixes(a); prefixes != nil {
 			found, next, err := d.store.OlderPendingAlert(ctx, prefixes, a)
 			if err != nil {
 				return sentCount, err
@@ -161,18 +215,19 @@ func (d *Dispatcher) RunOnce(ctx context.Context) (int, error) {
 			}
 		}
 		delivered, accepted, err := d.sendAlert(ctx, a)
+		if err == nil && !delivered {
+			err = errors.New("no notification channel is enabled")
+		}
 		if err == nil {
 			if err := d.store.MarkAlertResult(ctx, a.ID, true, "", nil); err != nil {
 				return sentCount, err
 			}
-			if delivered {
-				sentCount++
-			}
+			sentCount++
 			continue
 		}
 		msg := err.Error()
 		partial := false
-		if IsLivenessAlert(a.DedupKey) && (accepted > 0 || strings.HasPrefix(a.LastError, PartialDeliveryPrefix)) {
+		if IsLivenessAlert(a) && (accepted > 0 || strings.HasPrefix(a.LastError, PartialDeliveryPrefix)) {
 			partial = true
 			msg = PartialDeliveryPrefix + msg
 		}

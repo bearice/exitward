@@ -49,13 +49,36 @@ func TestNextRetrySchedule(t *testing.T) {
 }
 
 func TestLivenessKeyPrefixes(t *testing.T) {
-	got := LivenessKeyPrefixes("agent_recovered:net:a:gw:1:1700000000000000")
+	got := LivenessKeyPrefixes(store.AlertOutboxRecord{DedupKey: "agent_recovered:net:a:gw:1:1700000000000000"})
 	if len(got) != 2 || got[0] != "agent_lost:net:a:gw:1:" || got[1] != "agent_recovered:net:a:gw:1:" {
 		t.Fatalf("prefixes: %q", got)
 	}
 	for _, k := range []string{"review:x", "agent_health:net:gw:1", "agent_lost:", "agent_lost:nocolon"} {
-		if LivenessKeyPrefixes(k) != nil || IsLivenessAlert(k) {
+		if LivenessKeyPrefixes(store.AlertOutboxRecord{DedupKey: k}) != nil || IsLivenessAlert(store.AlertOutboxRecord{DedupKey: k}) {
 			t.Fatalf("%q treated as a liveness notice", k)
 		}
+	}
+}
+
+func TestCategory(t *testing.T) {
+	cases := []struct {
+		a    store.AlertOutboxRecord
+		want string
+	}{
+		{store.AlertOutboxRecord{DedupKey: "agent_lost:net:gw:1"}, "gateway_health"},
+		{store.AlertOutboxRecord{DedupKey: "agent_recovered:net:gw:1"}, "gateway_health"},
+		{store.AlertOutboxRecord{DedupKey: "agent_health:net:gw:dnstap:error:1"}, "gateway_health"},
+		{store.AlertOutboxRecord{DedupKey: "net:host:1.2.3.4:tcp:443:new_destination:1", ReviewItemID: "r1"}, "review"},
+		// A network named like a prefix cannot make a review look like health.
+		{store.AlertOutboxRecord{DedupKey: "agent_lost:host:1.2.3.4:tcp:443:x:1", ReviewItemID: "r1"}, "review"},
+		{store.AlertOutboxRecord{DedupKey: "something-else"}, "other"},
+	}
+	for _, c := range cases {
+		if got := Category(c.a); got != c.want {
+			t.Fatalf("Category(%+v) = %q, want %q", c.a, got, c.want)
+		}
+	}
+	if IsLivenessAlert(store.AlertOutboxRecord{DedupKey: "agent_lost:host:x:1", ReviewItemID: "r1"}) {
+		t.Fatal("review alert treated as a liveness notice")
 	}
 }
