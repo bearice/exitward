@@ -200,6 +200,17 @@ func (c *NFTClient) Reconcile(ctx context.Context, src EnvelopeSource) error {
 		c.record(st, "degraded", err)
 		return err
 	}
+	if st.Blocked {
+		// The helper refuses every update until its stored marks are fixed;
+		// pushing only replaces its reason with a bare 409. Enforcement of
+		// what it already applied continues, and so does eviction for it.
+		err = errors.New("nft helper refuses policy updates: " + st.BlockedReason)
+		c.record(st, "error", err)
+		if c.evictor != nil && st.BundleSHA256 == env.SHA256 && st.Mode == "active" {
+			c.evictor.Apply(ctx, env)
+		}
+		return err
+	}
 	if st.BundleSHA256 != env.SHA256 || st.Mode == "bootstrap" {
 		if st, err = c.Push(ctx, env); err != nil {
 			c.record(nil, "error", err)
@@ -216,6 +227,8 @@ func (c *NFTClient) Reconcile(ctx context.Context, src EnvelopeSource) error {
 // recordApplied maps a helper status to the nft_helper adapter status.
 func (c *NFTClient) recordApplied(st *protocol.NFTHelperStatus) {
 	switch {
+	case st.Blocked:
+		c.record(st, "error", errors.New("nft helper refuses policy updates: "+st.BlockedReason))
 	case st.Mode == "dry_run":
 		c.record(st, "degraded", errors.New("nft helper in dry_run mode"))
 	case st.LastError != "":

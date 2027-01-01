@@ -45,13 +45,25 @@ type NFTHelperStatus struct {
 	TrustedMLDSA65KeyIDs []string `json:"trusted_mldsa65_key_ids,omitempty"`
 	// LastRejection is the most recent stage or commit rejection (for
 	// example a missing ML-DSA-65 signature); it is not cleared by a later
-	// success, so a transient rejection stays visible.
+	// success, so a transient rejection stays visible. It is informational
+	// only: the agent can overwrite it with any request the helper refuses
+	// (for example an unknown stage_id), so it cannot be relied on to keep
+	// an earlier signature or rollback rejection visible. Use Blocked and
+	// BlockedReason for the helper's own stored-state errors.
 	LastRejection string `json:"last_rejection,omitempty"`
 	// MLDSA65FloorRevision is the revision of the helper's dual-signed
 	// rollback floor: the newest committed bundle whose ML-DSA-65 signature
 	// verified. Before switching to ed25519+mldsa65 it should equal
 	// applied_revision.
 	MLDSA65FloorRevision int64 `json:"mldsa65_floor_revision,omitempty"`
+	// Blocked reports that the helper refuses every stage and commit because
+	// one of its stored high-water marks (hwm_path or hwm_path.mldsa65) could
+	// not be loaded; the policy already applied, if any, stays enforced.
+	// BlockedReason names the file, the problem and how to recover. Both are
+	// set only at helper start from the helper's own files and cannot be
+	// changed over the socket. Absent from older helpers.
+	Blocked       bool   `json:"blocked,omitempty"`
+	BlockedReason string `json:"blocked_reason,omitempty"`
 }
 
 type NFTHelperStageResponse struct {
