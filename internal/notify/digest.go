@@ -6,8 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/bearice/exitward/internal/config"
 	"github.com/bearice/exitward/internal/store"
@@ -61,8 +63,13 @@ func (d *Dispatcher) RunDigest(ctx context.Context, now time.Time) (bool, error)
 		return false, nil
 	}
 	key, end := DigestPeriodFor(d.cfg.Digest, now)
-	if _, err := d.store.OpenAlertDigest(ctx, store.DigestPeriod{Key: key, End: end, Now: now.UTC()}); err != nil {
+	opened, err := d.store.OpenAlertDigest(ctx, store.DigestPeriod{Key: key, End: end, Now: now.UTC()})
+	if err != nil {
 		return false, err
+	}
+	if opened != nil && opened.IgnoredFuture > 0 {
+		d.log().Warn("alert digest: ignored digest periods dated in the future (the clock was stepped forward earlier); digests continue from now",
+			"ignored", opened.IgnoredFuture, "period", key)
 	}
 	dg, err := d.store.ClaimAlertDigest(ctx, now.UTC(), ClaimLease)
 	if err != nil || dg == nil {
@@ -114,6 +121,7 @@ type DigestMessage struct {
 	NewGroups      int
 	OpenReviews    int
 	ImmediateCount int
+	ConsoleOnly    int
 }
 
 func (d *Dispatcher) sendDigest(ctx context.Context, dg store.AlertDigestRecord, m DigestMessage) (int, error) {
@@ -142,6 +150,7 @@ func (d *Dispatcher) sendDigest(ctx context.Context, dg store.AlertDigestRecord,
 			"new_targets":     m.NewGroups,
 			"open_reviews":    m.OpenReviews,
 			"immediate_count": m.ImmediateCount,
+			"console_only":    m.ConsoleOnly,
 		}
 		if err := d.postWebhook(ctx, wh, payload); err != nil {
 			errs = append(errs, fmt.Sprintf("webhook(%s): %v", wh.Name, err))
@@ -171,6 +180,30 @@ type digestGroup struct {
 	first              time.Time
 }
 
+// strongDigestReasons are evidence of possible harm; a pair with one of
+// them is listed before pairs that only looked unusual.
+var strongDigestReasons = map[string]bool{
+	"ids_alert": true, "ti_hit": true, "beacon_suspected": true, "large_upload": true,
+	"policy_denied": true, "newly_registered_domain": true, "cardinality_overflow": true,
+}
+
+// tier ranks a pair for the digest: 2 strong signal (IDS, threat
+// intelligence, beacon, large upload, policy deny, new domain, a flood of
+// new destinations); 1 new behaviour of a device (first contact); 0 only
+// how the connection looked (bare IP, no SNI, not on the allow list).
+func (g *digestGroup) tier() int {
+	t := 0
+	for _, r := range g.reasons {
+		if strongDigestReasons[r] {
+			return 2
+		}
+		if r == "first_seen" {
+			t = 1
+		}
+	}
+	return t
+}
+
 // reasonWords explains trigger reasons in plain words.
 var reasonWords = map[string]string{
 	"raw_ip":                  "connection to a bare IP (no DNS name seen)",
@@ -192,7 +225,7 @@ func plainReasons(g *digestGroup) string {
 		if r == "ids_alert" {
 			s := "IDS alert"
 			if g.signature != "" {
-				s = "IDS: " + g.signature
+				s = "IDS: " + readableSignature(g.signature)
 			}
 			parts = append(parts, s)
 			continue
@@ -288,11 +321,14 @@ func RenderDigest(c config.DigestConfig, dg store.AlertDigestRecord, items []sto
 	}
 	sort.SliceStable(list, func(i, j int) bool {
 		a, b := list[i], list[j]
-		if a.isNew != b.isNew {
-			return a.isNew
+		if ta, tb := a.tier(), b.tier(); ta != tb {
+			return ta > tb
 		}
 		if ra, rb := config.SeverityRank(a.severity), config.SeverityRank(b.severity); ra != rb {
 			return ra > rb
+		}
+		if a.isNew != b.isNew {
+			return a.isNew
 		}
 		if a.risk != b.risk {
 			return a.risk > b.risk
@@ -357,13 +393,17 @@ func RenderDigest(c config.DigestConfig, dg store.AlertDigestRecord, items []sto
 			fmt.Fprintf(&b, "    %s\n", truncRunes(cleanText(plainReasons(g)), 200))
 		}
 	}
+	if st.ConsoleOnly > 0 {
+		fmt.Fprintf(&b, "\nOnly in the Console: %s below the mail threshold (medium) with activity in this period.\n",
+			plural(st.ConsoleOnly, "open finding", "open findings"))
+	}
 	if c.ConsoleURL != "" {
 		fmt.Fprintf(&b, "\nConsole: %s\n", c.ConsoleURL)
 	}
 	subject := fmt.Sprintf("[Exitward] Daily digest %s: %s, %s, %s",
 		dg.PeriodEnd.In(loc).Format("2006-01-02"), plural(len(items), "alert", "alerts"), plural(newGroups, "new target", "new targets"), plural(st.OpenReviews, "open review", "open reviews"))
 	return DigestMessage{Subject: subject, Body: b.String(), Alerts: len(items), Groups: len(list), NewGroups: newGroups,
-		OpenReviews: st.OpenReviews, ImmediateCount: len(st.Immediate)}
+		OpenReviews: st.OpenReviews, ImmediateCount: len(st.Immediate), ConsoleOnly: st.ConsoleOnly}
 }
 
 func plural(n int, one, many string) string {
@@ -380,4 +420,54 @@ func containsStr(xs []string, s string) bool {
 		}
 	}
 	return false
+}
+
+// readableSignature turns an IDS signature into plain text for a phone:
+// drops the leading "SID:<n>" (shown as "(SID n)" at the end), emoji and
+// pictographs, and the separators they leave behind.
+func readableSignature(sig string) string {
+	sid := ""
+	rest := strings.TrimSpace(sig)
+	if strings.HasPrefix(rest, "SID:") {
+		f := strings.Fields(strings.TrimPrefix(rest, "SID:"))
+		if len(f) > 0 {
+			if _, err := strconv.Atoi(f[0]); err == nil {
+				sid = f[0]
+				rest = strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(rest, "SID:"), f[0]))
+			}
+		}
+	}
+	rest = strings.Map(func(r rune) rune {
+		switch {
+		case r == '\u200d' || r == '\u20e3' || (r >= '\ufe00' && r <= '\ufe0f'):
+			return -1 // joiners, keycaps, variation selectors
+		case r >= 0x1f3fb && r <= 0x1f3ff, r >= 0x1f1e6 && r <= 0x1f1ff, r >= 0xe0020 && r <= 0xe007f:
+			return -1 // skin tones, regional indicators, tag characters
+		case unicode.Is(unicode.So, r) || unicode.Is(unicode.Sk, r) && r > 0x2000 || unicode.Is(unicode.Co, r):
+			return ' '
+		}
+		return r
+	}, rest)
+	// Collapse the separators emoji leave behind: "- -", "()", doubled spaces.
+	rest = strings.Join(strings.Fields(rest), " ")
+	for {
+		prev := rest
+		rest = strings.ReplaceAll(rest, "- -", "-")
+		rest = strings.ReplaceAll(rest, "()", "")
+		rest = strings.ReplaceAll(rest, "[]", "")
+		rest = strings.ReplaceAll(rest, "( ", "(")
+		rest = strings.ReplaceAll(rest, " )", ")")
+		rest = strings.Join(strings.Fields(rest), " ")
+		if rest == prev {
+			break
+		}
+	}
+	rest = strings.Trim(rest, " -:|")
+	if rest == "" {
+		rest = "IDS signature"
+	}
+	if sid != "" {
+		rest += " (SID " + sid + ")"
+	}
+	return rest
 }

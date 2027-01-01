@@ -199,6 +199,45 @@ func runAlertDigestGate(t *testing.T, st store.Store) {
 		t.Fatalf("stats %+v", stats)
 	}
 
+	// Clock stepped forward a year and back: the digest row opened at the
+	// false time must not stop digests until real time catches up.
+	tFuture := t2.Add(365 * 24 * time.Hour)
+	digest(tFuture)
+	e.send(e.flow(e.at(time.Hour), "192.0.2.41", "198.51.100.73", 4444, 4000))
+	run()
+	if n := len(sink.take("alert")); n != 0 {
+		t.Fatalf("high alert must be held, %d sent", n)
+	}
+	if !digest(t2.Add(48 * time.Hour)) {
+		t.Fatal("after a clock step back, the next scheduled digest must be sent")
+	}
+	got = sink.take("digest")
+	if len(got) != 1 || !strings.Contains(got[0]["body"].(string), "198.51.100.73") {
+		t.Fatalf("digest after the clock step: %v", got)
+	}
+
+	// Findings below min_severity that never alerted are counted as
+	// visible only in the Console.
+	coStats := func() int {
+		t.Helper()
+		s, err := st.AlertDigestStats(ctx, e.at(-time.Hour), time.Now().UTC().Add(time.Hour), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s.ConsoleOnly
+	}
+	before := coStats()
+	e.send(e.flow(e.at(2*time.Hour), "192.0.2.40", "198.51.100.74", 443, 4000)) // phone, demoted to medium
+	run()
+	if got := coStats(); got != before+1 {
+		t.Fatalf("medium finding: console-only %d -> %d, want +1", before, got)
+	}
+	e.send(e.flow(e.at(2*time.Hour), "192.0.2.41", "198.51.100.75", 4444, 4000)) // laptop, high: held alert
+	run()
+	if got := coStats(); got != before+1 {
+		t.Fatalf("a finding that alerted is not console-only: %d -> %d", before, got)
+	}
+
 	// Digest off (the default): the same high alert is sent at once.
 	var plain config.NotificationsConfig
 	e2 := newAVEnv(t, st, func(c *config.ServerConfig) {

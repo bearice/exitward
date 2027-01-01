@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/smtp"
@@ -22,6 +23,20 @@ type Dispatcher struct {
 	store  store.Store
 	cfg    config.NotificationsConfig
 	client *http.Client
+	logger *slog.Logger
+}
+
+// WithLogger sets the logger for dispatcher warnings (default slog.Default).
+func (d *Dispatcher) WithLogger(l *slog.Logger) *Dispatcher {
+	d.logger = l
+	return d
+}
+
+func (d *Dispatcher) log() *slog.Logger {
+	if d.logger != nil {
+		return d.logger
+	}
+	return slog.Default()
 }
 
 func NewDispatcher(st store.Store, cfg config.NotificationsConfig) *Dispatcher {

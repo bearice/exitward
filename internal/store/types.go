@@ -520,7 +520,17 @@ type AlertDigestRecord struct {
 	MergedInto  string
 	CreatedAt   time.Time
 	SentAt      *time.Time
+	// IgnoredFuture is set by OpenAlertDigest (not stored): the number of
+	// digest rows whose period ends more than DigestFutureTolerance after
+	// now, ignored as left behind by a clock that was stepped forward.
+	IgnoredFuture int
 }
+
+// DigestFutureTolerance: a digest period ending more than this after now
+// can only come from a clock that was wrong (stepped forward, then back).
+// OpenAlertDigest ignores such rows so digests resume at once instead of
+// waiting until real time reaches the false date.
+const DigestFutureTolerance = 25 * time.Hour
 
 // DigestPeriod asks OpenAlertDigest for the period ending at End (the
 // latest scheduled send time not after Now), keyed Key.
@@ -559,6 +569,10 @@ type DigestItem struct {
 type DigestStats struct {
 	// OpenReviews is the number of active review items (all networks).
 	OpenReviews int
+	// ConsoleOnly counts active review items with a sighting in the
+	// period that never produced an alert (below notifications.min_severity,
+	// e.g. medium): they are visible only in the Console.
+	ConsoleOnly int
 	// Immediate lists review alerts sent at once in the period at one of
 	// the given severities, oldest first.
 	Immediate []AlertOutboxRecord

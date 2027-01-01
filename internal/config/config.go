@@ -39,6 +39,11 @@ type ServerConfig struct {
 	Export         ExportConfig        `yaml:"export"`
 	CrowdSecLAPI   CrowdSecLAPIConfig  `yaml:"crowdsec_lapi"`
 	Kubernetes     KubernetesConfig    `yaml:"kubernetes"`
+
+	// UnknownKeys are config keys outside notifications and triage that no
+	// field reads (set by LoadServerConfig; logged as warnings at startup).
+	// Unknown keys under notifications or triage fail the load instead.
+	UnknownKeys []UnknownKey `yaml:"-"`
 }
 
 // CrowdSecLAPIConfig enables the read-only CrowdSec LAPI decision poller.
@@ -186,23 +191,51 @@ type TriageConfig struct {
 	// list is never demoted. nil uses DefaultRawIPDemotePorts.
 	RawIPDemotePorts map[string][]string `yaml:"raw_ip_demote_ports"`
 
-	// IDSNonCriticalCategories lists IDS signal categories (Suricata
-	// classtype text, exact, case-insensitive) whose critical signals score
-	// high instead. Policy-style rulesets mark ordinary traffic critical
-	// under "Potential Corporate Privacy Violation" (SSLv2 probes, apt over
-	// HTTP, remote-access tools). Protected hosts keep the signal's
-	// severity. Empty (default) keeps every IDS severity as reported.
-	IDSNonCriticalCategories []string `yaml:"ids_noncritical_categories"`
+	// IDSNonCriticalSIDs lists exact IDS SIDs whose critical signals score
+	// high instead, optionally only on some host roles. It is meant for
+	// policy-style rules that a ruleset marks critical although they name
+	// ordinary software (an OS connectivity check, apt over HTTP, a push
+	// service, a browser version): each entry should be justified by data.
+	// There is no category-wide cap: a category such as "Potential
+	// Corporate Privacy Violation" also carries exfiltration (rclone, large
+	// TLS uploads), PowerShell stagers, remote-access tools and tunnels.
+	// Protected hosts always keep the reported severity. Empty (default)
+	// keeps every IDS severity as reported.
+	IDSNonCriticalSIDs []IDSSIDRule `yaml:"ids_noncritical_sids"`
 	// RawIPCriticalRoles lists the host roles whose raw_ip findings score
 	// critical (protected hosts always do). nil defaults to
 	// DefaultRawIPCriticalRoles; a role left out scores high, so its
 	// raw_ip findings go to the daily digest when it is enabled.
 	RawIPCriticalRoles *[]string `yaml:"raw_ip_critical_roles"`
+	// RawIPHighPorts limits, per role left out of raw_ip_critical_roles,
+	// the destination ports ("tcp/443", "udp/*"; a wildcard never covers 53
+	// or 853) on which its raw_ip findings score high; raw_ip to any other
+	// port stays critical (IoT C2 on telnet/IRC, a miner on a stratum
+	// port). A role not listed scores high on every port. nil uses
+	// DefaultRawIPHighPorts; an empty map disables this.
+	RawIPHighPorts map[string][]string `yaml:"raw_ip_high_ports"`
 	// LargeUploadBytes raises a critical large_upload finding when one
 	// connection sends at least this many bytes to a destination the host
 	// had no baseline for before that connection started, on any host. 0
 	// defaults to DefaultLargeUploadBytes; negative disables.
 	LargeUploadBytes int64 `yaml:"large_upload_bytes"`
+}
+
+// IDSSIDRule is one triage.ids_noncritical_sids entry.
+type IDSSIDRule struct {
+	SID int `yaml:"sid"`
+	// Roles limits the cap to these host roles; empty means every role.
+	Roles []string `yaml:"roles"`
+	// Note records why the SID is ordinary traffic (documentation only).
+	Note string `yaml:"note"`
+}
+
+// DefaultRawIPHighPorts: IoT devices reach their vendor clouds on web ports
+// (on home-lan every unprotected IoT raw_ip alert in 24 h was on tcp/443,
+// udp/80, tcp/80 or udp/443), so raw_ip on any other port stays critical
+// even when iot is left out of raw_ip_critical_roles.
+var DefaultRawIPHighPorts = map[string][]string{
+	"iot": {"tcp/80", "tcp/443", "udp/80", "udp/443"},
 }
 
 // DefaultRawIPCriticalRoles are the roles whose raw_ip is critical.
@@ -214,27 +247,40 @@ var validHostRoles = []string{"server", "workstation", "mobile", "infra", "iot",
 // DefaultLargeUploadBytes is the large_upload threshold (50 MiB).
 const DefaultLargeUploadBytes = 50 << 20
 
-// IDSCategoryNonCritical reports whether category is capped at high.
-func (t TriageConfig) IDSCategoryNonCritical(category string) bool {
-	category = strings.TrimSpace(category)
-	if category == "" {
+// IDSSIDNonCritical reports whether a critical signal with sid on a host of
+// role is capped at high.
+func (t TriageConfig) IDSSIDNonCritical(sid int, role string) bool {
+	if sid <= 0 {
 		return false
 	}
-	for _, c := range t.IDSNonCriticalCategories {
-		if strings.EqualFold(strings.TrimSpace(c), category) {
+	for _, r := range t.IDSNonCriticalSIDs {
+		if r.SID == sid && (len(r.Roles) == 0 || slices.Contains(r.Roles, role)) {
 			return true
 		}
 	}
 	return false
 }
 
-// RawIPCritical reports whether raw_ip findings of role score critical.
-func (t TriageConfig) RawIPCritical(role string) bool {
+// RawIPCritical reports whether raw_ip findings of role to proto/port
+// score critical: every port for a role in raw_ip_critical_roles, otherwise
+// ports outside the role's raw_ip_high_ports list.
+func (t TriageConfig) RawIPCritical(role, proto string, port int) bool {
 	roles := DefaultRawIPCriticalRoles
 	if t.RawIPCriticalRoles != nil {
 		roles = *t.RawIPCriticalRoles
 	}
-	return slices.Contains(roles, role)
+	if slices.Contains(roles, role) {
+		return true
+	}
+	m := DefaultRawIPHighPorts
+	if t.RawIPHighPorts != nil {
+		m = t.RawIPHighPorts
+	}
+	list, ok := m[role]
+	if !ok {
+		return false
+	}
+	return !portListMatches(list, proto, port)
 }
 
 // LargeUpload returns the large_upload threshold in bytes (0 = off).
@@ -273,6 +319,13 @@ func (t TriageConfig) RawIPDemotesPort(role, proto string, port int) bool {
 	if !ok {
 		list = DefaultRawIPDemotePorts["workstation"]
 	}
+	return portListMatches(list, proto, port)
+}
+
+// portListMatches reports whether proto/port is in list ("tcp/443",
+// "udp/*"). A wildcard never covers DNS (53) or DNS over TLS/QUIC (853):
+// raw DNS to an outside IP is how a DNS tunnel looks; list them explicitly.
+func portListMatches(list []string, proto string, port int) bool {
 	proto = strings.ToLower(proto)
 	for _, e := range list {
 		p, portStr, _ := strings.Cut(strings.ToLower(strings.TrimSpace(e)), "/")
@@ -282,9 +335,6 @@ func (t TriageConfig) RawIPDemotesPort(role, proto string, port int) bool {
 		if portStr == strconv.Itoa(port) {
 			return true
 		}
-		// A wildcard never covers DNS (53) or DNS over TLS/QUIC (853): raw
-		// DNS to an outside IP is how a DNS tunnel looks. List them
-		// explicitly to demote them anyway.
 		if portStr == "*" && port != 53 && port != 853 {
 			return true
 		}
@@ -694,6 +744,47 @@ func (n NotificationsConfig) AnyChannelEnabled() bool {
 	return false
 }
 
+// DeliveryMode describes in one line what is mailed and when, for the
+// startup log and -check-config: a digest that was meant to be on but is
+// not (a misplaced key) shows here before it floods anyone.
+func (n NotificationsConfig) DeliveryMode() string {
+	if !n.AnyChannelEnabled() {
+		return "off: no notification channel is enabled (nothing is mailed; alerts are recorded as undelivered)"
+	}
+	min := n.MinSeverity
+	if min == "" {
+		min = "info"
+	}
+	var parts []string
+	if n.DeliversCategory(AlertCategoryGatewayHealth) {
+		parts = append(parts, "gateway health: at once")
+	} else {
+		parts = append(parts, "gateway health: not delivered (categories)")
+	}
+	switch {
+	case !n.DeliversCategory(AlertCategoryReview):
+		parts = append(parts, "review alerts: not delivered (categories)")
+	case n.Digest.Enabled:
+		h, m, _ := n.Digest.ClockTime()
+		imm := n.Digest.ImmediateSeverity()
+		if SeverityRank(min) >= SeverityRank(imm) {
+			parts = append(parts, fmt.Sprintf("review alerts: %s and above at once; digest enabled but holds nothing (min_severity %s >= immediate_min_severity %s)", min, min, imm))
+		} else {
+			var held []string
+			for _, sev := range []string{"info", "medium", "high", "critical"} {
+				if SeverityRank(sev) >= SeverityRank(min) && SeverityRank(sev) < SeverityRank(imm) {
+					held = append(held, sev)
+				}
+			}
+			parts = append(parts, fmt.Sprintf("review alerts: %s and above at once, %s held for a daily digest at %02d:%02d %s",
+				imm, strings.Join(held, " and "), h, m, n.Digest.Location().String()))
+		}
+	default:
+		parts = append(parts, fmt.Sprintf("review alerts: every alert at %s and above mailed at once (no digest)", min))
+	}
+	return strings.Join(parts, "; ")
+}
+
 // DeliversCategory reports whether notifications.categories lets alerts of
 // category through.
 func (n NotificationsConfig) DeliversCategory(category string) bool {
@@ -1027,6 +1118,11 @@ func LoadServerConfig(path string) (*ServerConfig, error) {
 	if err := yaml.Unmarshal(b, &cfg); err != nil {
 		return nil, fmt.Errorf("parse server config: %w", err)
 	}
+	unknown, err := checkServerConfigKeys(b)
+	if err != nil {
+		return nil, err
+	}
+	cfg.UnknownKeys = unknown
 	cfg.ApplyDefaults()
 	if err := cfg.Validate(); err != nil {
 		return nil, err
@@ -1205,6 +1301,31 @@ func (c *ServerConfig) Validate() error {
 		for _, r := range *c.Triage.RawIPCriticalRoles {
 			if !slices.Contains(validHostRoles, r) {
 				return fmt.Errorf("triage.raw_ip_critical_roles: unknown role %q", r)
+			}
+		}
+	}
+	for role, list := range c.Triage.RawIPHighPorts {
+		if !slices.Contains(validHostRoles, role) {
+			return fmt.Errorf("triage.raw_ip_high_ports: unknown role %q", role)
+		}
+		for _, e := range list {
+			if !validRawIPDemotePort(e) {
+				return fmt.Errorf("triage.raw_ip_high_ports.%s: %q: want tcp/<port>, udp/<port> or udp/*", role, e)
+			}
+		}
+	}
+	seenSID := map[int]bool{}
+	for i, r := range c.Triage.IDSNonCriticalSIDs {
+		if r.SID <= 0 {
+			return fmt.Errorf("triage.ids_noncritical_sids[%d]: sid must be a positive integer", i)
+		}
+		if seenSID[r.SID] {
+			return fmt.Errorf("triage.ids_noncritical_sids: sid %d listed twice (merge its roles into one entry)", r.SID)
+		}
+		seenSID[r.SID] = true
+		for _, role := range r.Roles {
+			if !slices.Contains(validHostRoles, role) {
+				return fmt.Errorf("triage.ids_noncritical_sids[%d] (sid %d): unknown role %q", i, r.SID, role)
 			}
 		}
 	}

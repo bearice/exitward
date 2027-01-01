@@ -212,27 +212,38 @@ func TestRenderDigest(t *testing.T) {
 		item("phone\r\nBcc: x@y", "evil.example", "high", 80, `["ids_alert"]`, `{}`, "needs_human", start.Add(2*time.Hour)),
 		item("tv", "203.0.113.9", "medium", 60, `["raw_ip"]`, `{"dns_stale_name":"api.tv.example"}`, "suppressed", start.Add(time.Hour)),
 	}
+	// An older review that got a threat-intelligence match today ranks
+	// above every new bare-IP pair.
+	items = append(items, item("cam", "c2.example", "high", 85, `["ti_hit"]`, `{}`, "needs_human", old))
+	items[len(items)-1].CreatedAt = start.Add(4 * time.Hour)
+	items = append(items, item("iphone", "exfil.example", "high", 80, `["ids_alert"]`,
+		`{"signature":"SID:3321447 \ud83d\udc3e - \ud83d\udd14 Potential DNS Exfiltration \ud83e\udd77 - T1048"}`, "needs_human", start.Add(time.Hour)))
 	for i := 0; i < 20; i++ {
 		items = append(items, item("bulk", "192.0.2."+string(rune('a'+i)), "high", 70, `["raw_ip"]`, `{}`, "needs_human", start.Add(3*time.Hour)))
 	}
 	crit := store.AlertOutboxRecord{Title: "[Exitward][CRITICAL] cam -> 1.2.3.4 (raw_ip)", CreatedAt: start.Add(5 * time.Hour)}
 	m := RenderDigest(config.DigestConfig{Timezone: "Asia/Tokyo", MaxItems: 5, ConsoleURL: "https://egress.example/"}, dg, items,
-		store.DigestStats{OpenReviews: 62, Immediate: []store.AlertOutboxRecord{crit}})
+		store.DigestStats{OpenReviews: 62, ConsoleOnly: 3, Immediate: []store.AlertOutboxRecord{crit}})
 	t.Log("\n" + m.Subject + "\n\n" + m.Body)
-	if m.Subject != "[Exitward] Daily digest 2027-01-02: 24 alerts, 21 new targets, 62 open reviews" {
+	if m.Subject != "[Exitward] Daily digest 2027-01-02: 26 alerts, 22 new targets, 62 open reviews" {
 		t.Fatalf("subject %q", m.Subject)
 	}
 	for _, want := range []string{
 		"2027-01-01 09:00 to 2027-01-02 09:00 (Asia/Tokyo)",
-		"Alerts held for this digest: 24 (23 high, 1 medium)",
-		"Still open: 22 host/target pairs on 3 hosts, 21 new in this period",
+		"Alerts held for this digest: 26 (25 high, 1 medium)",
+		"Still open: 24 host/target pairs on 5 hosts, 22 new in this period",
 		"Already resolved or dismissed: 1 pair (not listed)",
 		"Open review queue: 62",
 		"Critical alerts already mailed in this period: 1",
 		"CRITICAL] cam -> 1.2.3.4",
 		" 1. NEW HIGH phone  Bcc: x@y -> evil.example tcp/443, 2 alerts",
-		"IDS: SID:1 ET MALWARE Injected",
-		"and 17 more host/target pairs.",
+		" 2. NEW HIGH iphone -> exfil.example",
+		" 3. HIGH cam -> c2.example tcp/443, 1 alert",
+		" 4. NEW HIGH bulk -> ",
+		"IDS: ET MALWARE Injected (SID 1)",
+		"IDS: Potential DNS Exfiltration - T1048 (SID 3321447)",
+		"and 19 more host/target pairs.",
+		"Only in the Console: 3 open findings below the mail threshold (medium) with activity in this period.",
 		"Console: https://egress.example/",
 	} {
 		if !strings.Contains(m.Body, want) {
@@ -245,6 +256,25 @@ func TestRenderDigest(t *testing.T) {
 		}
 	}
 	if strings.Contains(m.Body, "laptop") && strings.Index(m.Body, "laptop") < strings.Index(m.Body, "evil.example") {
-		t.Fatal("new targets must come first")
+		t.Fatal("strong signals must come first")
+	}
+	if strings.ContainsAny(m.Body, "\U0001F43E\U0001F514\U0001F977") {
+		t.Fatal("emoji must be stripped from signatures")
+	}
+}
+
+func TestReadableSignature(t *testing.T) {
+	for in, want := range map[string]string{
+		"SID:3321420 \U0001F43E - \U0001F6A8 Possible Rclone TLS connection \U0001F310 - Possible file exfiltration \U0001F5C3": "Possible Rclone TLS connection - Possible file exfiltration (SID 3321420)",
+		"SID:3300053 \U0001F43E - \U0001F6A8 HTTP Connectivity Check from \U0001F4F1 iPhone, iPad or iPod \U0001F34F":           "HTTP Connectivity Check from iPhone, iPad or iPod (SID 3300053)",
+		"SID:3300239 \U0001F43E - \U0001F6A8 Powershell \U0001F310 (Windows 11 \U0001FA9F) - TLSv1.2 connection to IP address":  "Powershell (Windows 11) - TLSv1.2 connection to IP address (SID 3300239)",
+		"SID:3300182 \U0001F43E - \U0001F6A8 Network \U0001F575 scan \U0001F3A9 Nuclei \U0001F468\u200d\U0001F4BB":              "Network scan Nuclei (SID 3300182)",
+		"ET INFO Observed Telegram Domain (t .me in TLS SNI)":                                                                   "ET INFO Observed Telegram Domain (t .me in TLS SNI)",
+		"SID:2041933 ET INFO Observed Telegram Domain":                                                                          "ET INFO Observed Telegram Domain (SID 2041933)",
+		"\U0001F43E \U0001F6A8": "IDS signature",
+	} {
+		if got := readableSignature(in); got != want {
+			t.Errorf("readableSignature(%q) = %q, want %q", in, got, want)
+		}
 	}
 }

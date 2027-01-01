@@ -1077,12 +1077,13 @@ func (e *Engine) processEvent(ctx context.Context, agent *authz.AgentPrincipal, 
 			}
 		}
 		sev := ev.Signal.Severity
-		if strings.EqualFold(sev, "critical") && !host.Protected && e.cfg.Triage.IDSCategoryNonCritical(ev.Signal.Category) {
-			// triage.ids_noncritical_categories: a policy-style category
-			// (e.g. "Potential Corporate Privacy Violation") is reviewed
-			// as high; protected hosts keep the reported severity. (The
-			// response direction is not capped: it also covers a server's
-			// answer on an outbound connection, e.g. a C2 response.)
+		if strings.EqualFold(sev, "critical") && !host.Protected && hasSID && e.cfg.Triage.IDSSIDNonCritical(sid, host.Role) {
+			// triage.ids_noncritical_sids: an exact SID that the data
+			// shows naming ordinary software (a connectivity check, apt,
+			// a push service) is reviewed as high on the listed roles;
+			// protected hosts keep the reported severity. (The response
+			// direction is not capped: it also covers a server's answer
+			// on an outbound connection, e.g. a C2 response.)
 			sev, risk = "high", 80
 			evidence["severity_capped_from"] = "critical"
 		}
@@ -1455,7 +1456,7 @@ func (e *Engine) finalizeRawIPFlow(ctx context.Context, host *store.HostRecord, 
 		// leave the local segment (DHCP, mDNS, SSDP): not egress.
 		return e.recordObservation(ctx, host, "raw_ip", dstAddr.String(), fl.L4Proto, fl.DstPort, "flow_only", deltaOut, deltaIn, fl.DurationSec, flowStart, false, true, nil)
 	}
-	if host.Protected || e.cfg.Triage.RawIPCritical(host.Role) {
+	if host.Protected || e.cfg.Triage.RawIPCritical(host.Role, fl.L4Proto, fl.DstPort) {
 		risk = 90
 		sev = "critical"
 	} else if e.demoteRawIP(host, fl.L4Proto, fl.DstPort, bytesOut) {
@@ -1808,6 +1809,12 @@ func (e *Engine) recordObservation(ctx context.Context, host *store.HostRecord, 
 					return e.raiseReviewAndAlert(ctx, host, targetType, target, proto, port, denied, obsAt)
 				}
 			}
+			// The large-upload check runs before the cap: a host that has
+			// just contacted hundreds of new destinations must not hide a
+			// large upload to one more behind the overflow alert.
+			if err := e.checkLargeUploadTo(ctx, host, targetType, target, proto, port, false, obsAt); err != nil {
+				return err
+			}
 			if forceReview && trig != nil && trig.severity == "critical" {
 				// Still surface critical anomalies even under cardinality cap.
 				return e.raiseReviewAndAlert(ctx, host, targetType, target, proto, port, trig, obsAt)
@@ -1837,10 +1844,8 @@ func (e *Engine) recordObservation(ctx context.Context, host *store.HostRecord, 
 	if err != nil {
 		return err
 	}
-	if a, perr := netip.ParseAddr(target); !(targetType == "raw_ip" && perr == nil && nonRoutableDst(a)) {
-		if err := e.checkLargeUpload(ctx, host, targetType, target, proto, port, exists, obsAt); err != nil {
-			return err
-		}
+	if err := e.checkLargeUploadTo(ctx, host, targetType, target, proto, port, exists, obsAt); err != nil {
+		return err
 	}
 
 	if suppressReview {
@@ -2159,6 +2164,15 @@ func withFlowUpload(ctx context.Context, cur, delta int64) context.Context {
 // checkLargeUpload raises a critical large_upload finding when this update
 // takes the connection across triage.large_upload_bytes and the host had
 // no baseline for the destination before the connection started.
+// checkLargeUploadTo runs checkLargeUpload for destinations that can reach
+// the internet (not broadcast, multicast or link-local).
+func (e *Engine) checkLargeUploadTo(ctx context.Context, host *store.HostRecord, targetType, target, proto string, port int, existed bool, obsAt time.Time) error {
+	if a, err := netip.ParseAddr(target); targetType == "raw_ip" && err == nil && nonRoutableDst(a) {
+		return nil
+	}
+	return e.checkLargeUpload(ctx, host, targetType, target, proto, port, existed, obsAt)
+}
+
 func (e *Engine) checkLargeUpload(ctx context.Context, host *store.HostRecord, targetType, target, proto string, port int, existed bool, obsAt time.Time) error {
 	thr := e.cfg.Triage.LargeUpload()
 	fu, ok := ctx.Value(flowUploadKey{}).(flowUpload)
@@ -2355,9 +2369,13 @@ func (e *Engine) checkThreatIntel(ctx context.Context, host *store.HostRecord, d
 	if dom != "" {
 		targetType, target = "domain", dom
 	}
-	risk, sev := 85, "high"
-	if host.Protected || host.Role == "server" || host.Role == "infra" || host.Role == "iot" {
-		risk, sev = 95, "critical"
+	// A threat-intelligence match is critical on every host except an
+	// unprotected container: containers here are P2P nodes (a Tor relay,
+	// an Ethereum client) whose peers are on blocklists by design (41
+	// matches on 12-30 from one such container); theirs go to the digest.
+	risk, sev := 95, "critical"
+	if !host.Protected && host.Role == "container" {
+		risk, sev = 85, "high"
 	}
 	evidence := map[string]any{
 		"dst_ip":     dst.String(),

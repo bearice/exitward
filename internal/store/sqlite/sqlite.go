@@ -2396,14 +2396,15 @@ func (s *Store) OpenAlertDigest(ctx context.Context, p store.DigestPeriod) (*sto
 		if n > 0 {
 			return nil
 		}
-		var total int
+		var total, future int
 		var lastEnd sql.NullString
-		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*), MAX(period_end) FROM alert_digests`).Scan(&total, &lastEnd); err != nil {
+		cut := store.FormatTime(p.Now.UTC().Add(store.DigestFutureTolerance))
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*), MAX(CASE WHEN period_end <= ? THEN period_end END), COALESCE(SUM(CASE WHEN period_end > ? THEN 1 ELSE 0 END), 0) FROM alert_digests`, cut, cut).Scan(&total, &lastEnd, &future); err != nil {
 			return err
 		}
 		rec := store.AlertDigestRecord{
 			ID: store.NewID(), PeriodKey: p.Key, PeriodEnd: p.End.UTC(), NextAttempt: p.Now.UTC(),
-			LeaseUntil: time.Unix(0, 0).UTC(), CreatedAt: p.Now.UTC(),
+			LeaseUntil: time.Unix(0, 0).UTC(), CreatedAt: p.Now.UTC(), IgnoredFuture: future,
 		}
 		if total == 0 {
 			rec.Status, rec.PeriodStart, rec.LastError = "skipped", p.End.UTC(), "anchor: digest enabled; held alerts go into the next digest"
@@ -2412,15 +2413,19 @@ func (s *Store) OpenAlertDigest(ctx context.Context, p store.DigestPeriod) (*sto
 				return nil
 			}
 			var leased int
-			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM alert_digests WHERE status = 'pending' AND lease_until > ?`, now).Scan(&leased); err != nil {
+			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM alert_digests WHERE status = 'pending' AND lease_until > ? AND lease_until <= ?`, now, cut).Scan(&leased); err != nil {
 				return err
 			}
 			if leased > 0 {
 				return nil
 			}
-			rec.PeriodStart = store.ParseTime(lastEnd.String)
+			if lastEnd.Valid {
+				rec.PeriodStart = store.ParseTime(lastEnd.String)
+			} else {
+				rec.PeriodStart = p.End.UTC().Add(-24 * time.Hour) // every earlier row is a clock error
+			}
 			var minStart sql.NullString
-			if err := tx.QueryRowContext(ctx, `SELECT MIN(period_start) FROM alert_digests WHERE status = 'pending'`).Scan(&minStart); err != nil {
+			if err := tx.QueryRowContext(ctx, `SELECT MIN(period_start) FROM alert_digests WHERE status = 'pending' AND period_start <= ?`, cut).Scan(&minStart); err != nil {
 				return err
 			}
 			if minStart.Valid {
@@ -2438,7 +2443,7 @@ func (s *Store) OpenAlertDigest(ctx context.Context, p store.DigestPeriod) (*sto
 				rec.ID, store.FormatTime(rec.LeaseUntil), rec.ID); err != nil {
 				return err
 			}
-			res, err := tx.ExecContext(ctx, `UPDATE alert_outbox SET digest_id = ? WHERE status = 'held' AND created_at < ?`, rec.ID, end)
+			res, err := tx.ExecContext(ctx, `UPDATE alert_outbox SET digest_id = ? WHERE status = 'held' AND (created_at < ? OR created_at > ?)`, rec.ID, end, cut)
 			if err != nil {
 				return err
 			}
@@ -2524,6 +2529,14 @@ func (s *Store) AlertDigestStats(ctx context.Context, start, end time.Time, seve
 		args = append(args, v)
 	}
 	if err := s.reader.QueryRowContext(ctx, `SELECT COUNT(*) FROM review_items WHERE status IN (`+placeholders(len(act))+`)`, args...).Scan(&st.OpenReviews); err != nil {
+		return st, err
+	}
+	coArgs := append(append([]any{}, args...), store.FormatTime(start.UTC()), store.FormatTime(end.UTC()))
+	if err := s.reader.QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM review_items
+		WHERE status IN (`+placeholders(len(act))+`)
+		  AND COALESCE(last_occurrence_at, updated_at) >= ? AND COALESCE(last_occurrence_at, updated_at) < ?
+		  AND id NOT IN (SELECT review_item_id FROM alert_outbox WHERE review_item_id <> '')`, coArgs...).Scan(&st.ConsoleOnly); err != nil {
 		return st, err
 	}
 	if len(severities) == 0 {
