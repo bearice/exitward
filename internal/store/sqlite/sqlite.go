@@ -2589,3 +2589,28 @@ func (s *Store) MarkAlertDigestResult(ctx context.Context, id string, sent bool,
 		return err
 	})
 }
+
+func (s *Store) RecentFlowNames(ctx context.Context, networkID, hostID, dstIP, proto string, dstPort int, since, until time.Time) ([]string, error) {
+	rows, err := s.readExec(ctx).QueryContext(ctx, `
+		SELECT sni, http_host, matched_domain
+		FROM flow_summaries
+		WHERE network_id = ? AND dst_ip = ? AND host_id = ? AND l4_proto = ? AND dst_port = ?
+		  AND started_at >= ? AND started_at <= ?
+		  AND (sni <> '' OR http_host <> '' OR matched_domain <> '')
+		GROUP BY sni, http_host, matched_domain
+		ORDER BY MAX(started_at) DESC
+		LIMIT 50`, networkID, dstIP, hostID, proto, dstPort, store.FormatTime(since.UTC()), store.FormatTime(until.UTC()))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var names store.NameSet
+	for rows.Next() {
+		var sni, hh, md string
+		if err := rows.Scan(&sni, &hh, &md); err != nil {
+			return nil, err
+		}
+		names.Add(sni, hh, md)
+	}
+	return names.List(), rows.Err()
+}

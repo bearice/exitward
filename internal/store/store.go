@@ -92,6 +92,10 @@ type Store interface {
 	LookupStaleDNS(ctx context.Context, networkID, hostID, resolvedIP string, at time.Time, maxLookback time.Duration) ([]DNSObservationRecord, error)
 
 	UpsertFlowSummary(ctx context.Context, f FlowSummaryRecord) (FlowUpsertResult, error)
+	// RecentFlowNames returns up to 50 distinct (sni, http_host, matched_domain)
+	// tuples' non-empty names on the host's flows to dstIP over proto/dstPort
+	// that started within [since, until], ordered by each tuple's newest start.
+	RecentFlowNames(ctx context.Context, networkID, hostID, dstIP, proto string, dstPort int, since, until time.Time) ([]string, error)
 	UpdateFlowMatchedDomain(ctx context.Context, networkID, agentID, sensorInstanceID, sensorRunID, sensorFlowID, matchedDomain string) error
 	LookupFlowDomain(ctx context.Context, networkID, agentID, sensorInstanceID, sensorRunID, sensorFlowID string) (string, error)
 	// LookupPeerFlows returns flow rows sharing q's 5-tuple within the time

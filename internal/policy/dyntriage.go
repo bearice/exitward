@@ -258,6 +258,9 @@ func exemptionSummary(r store.FlowExemptionRecord) string {
 	if len(r.DstCIDRs) > 0 {
 		s += fmt.Sprintf(" dst_cidrs=%v", r.DstCIDRs)
 	}
+	if len(r.DstDomains) > 0 {
+		s += fmt.Sprintf(" dst_domains=%v", r.DstDomains)
+	}
 	if r.SkipBaseline {
 		s += " skip_baseline"
 	}
@@ -317,7 +320,7 @@ func (s *Service) CreateFlowExemption(ctx context.Context, p *authz.Principal, r
 		rec := store.FlowExemptionRecord{
 			ID: store.NewID(), NetworkID: req.NetworkID, ScopeType: sp.ScopeType, ScopeID: sp.ScopeID, Proto: sp.Proto,
 			SrcPorts: sp.SrcPorts, DstPorts: sp.DstPorts, SrcPortRanges: sp.SrcPortRanges, DstPortRanges: sp.DstPortRanges,
-			DstCIDRs: sp.DstCIDRs, SkipBaseline: skip, Reason: strings.TrimSpace(req.Reason), CreatedBy: principalRef(p), CreatedAt: now,
+			DstCIDRs: sp.DstCIDRs, DstDomains: sp.DstDomains, SkipBaseline: skip, Reason: strings.TrimSpace(req.Reason), CreatedBy: principalRef(p), CreatedAt: now,
 		}
 		if sp.TTLSec > 0 {
 			exp := now.Add(time.Duration(sp.TTLSec) * time.Second)

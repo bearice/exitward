@@ -1456,6 +1456,37 @@ func (e *Engine) finalizeRawIPFlow(ctx context.Context, host *store.HostRecord, 
 		// leave the local segment (DHCP, mDNS, SSDP): not egress.
 		return e.recordObservation(ctx, host, "raw_ip", dstAddr.String(), fl.L4Proto, fl.DstPort, "flow_only", deltaOut, deltaIn, fl.DurationSec, flowStart, false, true, nil)
 	}
+	// A deny is actionable even when the flow would otherwise be suppressed by
+	// a dst_domains exemption, as an unanswered probe, or as a low-risk
+	// infrastructure protocol.
+	rules, err := e.activeEvalRules(ctx, host.NetworkID)
+	if err != nil {
+		return err
+	}
+	q := observationQuery(host, "raw_ip", dstAddr.String(), fl.L4Proto, fl.DstPort)
+	dec := eval.Evaluate(q, rules)
+	denied := dec.Verdict == "deny" && dec.MatchedRuleID != ""
+	if !denied {
+		if exempt, skipBase, err := e.matchVerifiedNameExemption(ctx, host, fl, dstAddr, flowStart); err != nil {
+			return err
+		} else if exempt {
+			// Preserve large_upload detection even on dst_domains-exempted flows
+			// (for both skip_baseline values). beacon_suspected is intentionally
+			// skipped here because periodic gateway reconnects (e.g. Discord ~41s)
+			// trigger beacon_suspected on raw-IP flows; explicit denies above,
+			// IDS signals, and TI hits remain unaffected.
+			existed, err := e.store.BaselineExists(ctx, host.NetworkID, host.ID, "raw_ip", dstAddr.String(), fl.L4Proto, fl.DstPort)
+			if err != nil {
+				return err
+			}
+			if !skipBase {
+				if err := e.recordObservation(withExemptSighting(ctx), host, "raw_ip", dstAddr.String(), fl.L4Proto, fl.DstPort, "exempt_flow", deltaOut, deltaIn, fl.DurationSec, flowStart, false, true, nil); err != nil {
+					return err
+				}
+			}
+			return e.checkLargeUploadTo(ctx, host, "raw_ip", dstAddr.String(), fl.L4Proto, fl.DstPort, existed, flowStart)
+		}
+	}
 	if host.Protected || e.cfg.Triage.RawIPCritical(host.Role, fl.L4Proto, fl.DstPort) {
 		risk = 90
 		sev = "critical"
@@ -1469,15 +1500,6 @@ func (e *Engine) finalizeRawIPFlow(ctx context.Context, host *store.HostRecord, 
 			risk, sev = demotedRawIPRisk, "medium"
 		}
 	}
-	// A deny is actionable even when the flow would otherwise be suppressed as
-	// an unanswered probe or a low-risk infrastructure protocol.
-	rules, err := e.activeEvalRules(ctx, host.NetworkID)
-	if err != nil {
-		return err
-	}
-	q := observationQuery(host, "raw_ip", dstAddr.String(), fl.L4Proto, fl.DstPort)
-	dec := eval.Evaluate(q, rules)
-	denied := dec.Verdict == "deny" && dec.MatchedRuleID != ""
 	if !denied && ts.SuppressZeroReplyRawIP && isRejectedTCPProbe(fl) {
 		// Unanswered SYN retries and firewall-rejected (single RST) TCP attempts never
 		// complete a handshake and cannot carry SNI; skip high-risk raw_ip reviews.
@@ -1584,6 +1606,42 @@ func (e *Engine) matchExemptFlow(ctx context.Context, networkID string, host *st
 	}
 	if ce, ok := dyntriage.FirstMatch(dbRules, networkID, host, proto, dstIP, srcPort, dstPort); ok {
 		return true, ce.SkipBaseline, nil
+	}
+	return false, false, nil
+}
+
+// matchVerifiedNameExemption reports whether a name-scoped DB exemption
+// (dst_domains) covers this raw-IP flow: its scope, protocol, ports and
+// optional prefixes match, and the same host reached the same address over
+// the same protocol and port by one of its names (SNI, HTTP Host or in-TTL
+// DNS recorded on an earlier flow) within dyntriage.VerifiedNameWindow
+// before flowStart. Expired DNS answers alone never prove a name.
+func (e *Engine) matchVerifiedNameExemption(ctx context.Context, host *store.HostRecord, fl protocol.FlowSummary, dst netip.Addr, flowStart time.Time) (bool, bool, error) {
+	rules, err := e.activeExemptions(ctx, host.NetworkID)
+	if err != nil {
+		return false, false, err
+	}
+	cands := dyntriage.NameCandidates(rules, host.NetworkID, host, fl.L4Proto, dst, fl.SrcPort, fl.DstPort)
+	if len(cands) == 0 {
+		return false, false, nil
+	}
+	// +5s upper bound tolerates small clock skew / batch reordering between a
+	// TLS handshake and a simultaneous raw-IP reconnect.
+	names, err := e.store.RecentFlowNames(ctx, host.NetworkID, host.ID, dst.String(), config.NormalizeL4Proto(fl.L4Proto), fl.DstPort,
+		flowStart.Add(-dyntriage.VerifiedNameWindow), flowStart.Add(5*time.Second))
+	if err != nil {
+		return false, false, err
+	}
+	for _, raw := range names {
+		name, err := domain.Normalize(raw)
+		if err != nil {
+			continue
+		}
+		for _, ce := range cands {
+			if ce.MatchesName(name) {
+				return true, ce.SkipBaseline, nil
+			}
+		}
 	}
 	return false, false, nil
 }
