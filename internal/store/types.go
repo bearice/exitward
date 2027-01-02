@@ -982,23 +982,27 @@ type ExternalDecisionRecord struct {
 // flow_summary / l7_observation events never raise reviews (and, with
 // SkipBaseline, are not baselined at all). It never alters egress policy.
 type FlowExemptionRecord struct {
-	ID            string     `json:"id"`
-	NetworkID     string     `json:"network_id"`
-	ScopeType     string     `json:"scope_type"` // "host" | "role" | "network"
-	ScopeID       string     `json:"scope_id"`
-	Proto         string     `json:"proto"` // "any" | "tcp" | "udp" | "icmp" | "icmpv6"
-	SrcPorts      []int      `json:"src_ports"`
-	DstPorts      []int      `json:"dst_ports"`
-	SrcPortRanges []string   `json:"src_port_ranges"`
-	DstPortRanges []string   `json:"dst_port_ranges"`
-	DstCIDRs      []string   `json:"dst_cidrs,omitempty"` // empty = any destination IP
-	SkipBaseline  bool       `json:"skip_baseline"`
-	Reason        string     `json:"reason"`
-	CreatedBy     string     `json:"created_by"`
-	CreatedAt     time.Time  `json:"created_at"`
-	ExpiresAt     *time.Time `json:"expires_at,omitempty"`
-	RevokedAt     *time.Time `json:"revoked_at,omitempty"`
-	RevokedBy     string     `json:"revoked_by,omitempty"`
+	ID            string   `json:"id"`
+	NetworkID     string   `json:"network_id"`
+	ScopeType     string   `json:"scope_type"` // "host" | "role" | "network"
+	ScopeID       string   `json:"scope_id"`
+	Proto         string   `json:"proto"` // "any" | "tcp" | "udp" | "icmp" | "icmpv6"
+	SrcPorts      []int    `json:"src_ports"`
+	DstPorts      []int    `json:"dst_ports"`
+	SrcPortRanges []string `json:"src_port_ranges"`
+	DstPortRanges []string `json:"dst_port_ranges"`
+	DstCIDRs      []string `json:"dst_cidrs,omitempty"` // empty = any destination IP
+	// DstDomains, when set, limits the exemption to raw-IP flows whose
+	// destination this host reached by one of these names (exact, or
+	// "*.suffix") within the verification window; see dyntriage.
+	DstDomains   []string   `json:"dst_domains,omitempty"`
+	SkipBaseline bool       `json:"skip_baseline"`
+	Reason       string     `json:"reason"`
+	CreatedBy    string     `json:"created_by"`
+	CreatedAt    time.Time  `json:"created_at"`
+	ExpiresAt    *time.Time `json:"expires_at,omitempty"`
+	RevokedAt    *time.Time `json:"revoked_at,omitempty"`
+	RevokedBy    string     `json:"revoked_by,omitempty"`
 }
 
 // IsActiveAt reports whether the exemption applies at now.

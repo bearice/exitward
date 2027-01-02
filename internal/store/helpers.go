@@ -307,3 +307,31 @@ func HostContextText(raw json.RawMessage) string {
 	}
 	return string(raw)
 }
+
+// NameSet collects distinct non-empty names in first-seen order.
+type NameSet struct {
+	seen map[string]bool
+	list []string
+}
+
+// Add records each non-empty name once.
+func (n *NameSet) Add(names ...string) {
+	for _, v := range names {
+		if v == "" || n.seen[v] {
+			continue
+		}
+		if n.seen == nil {
+			n.seen = map[string]bool{}
+		}
+		n.seen[v] = true
+		n.list = append(n.list, v)
+	}
+}
+
+// List returns the collected names (never nil).
+func (n *NameSet) List() []string {
+	if n.list == nil {
+		return []string{}
+	}
+	return n.list
+}

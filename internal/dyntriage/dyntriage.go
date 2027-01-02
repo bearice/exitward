@@ -15,11 +15,13 @@ import (
 	"net/netip"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/bearice/exitward/internal/config"
 	"github.com/bearice/exitward/internal/domain"
 	"github.com/bearice/exitward/internal/store"
 	"github.com/bearice/exitward/internal/suppression"
+	"golang.org/x/net/publicsuffix"
 )
 
 // ErrInvalid wraps every validation failure.
@@ -55,7 +57,15 @@ type ExemptionSpec struct {
 	// DstCIDRs optionally narrows the exemption to destination IPs inside at
 	// least one prefix; empty = any destination IP. It never replaces the
 	// port narrowing requirement.
-	DstCIDRs     []string `json:"dst_cidrs,omitempty"`
+	DstCIDRs []string `json:"dst_cidrs,omitempty"`
+	// DstDomains optionally limits the exemption to raw-IP flows (no SNI,
+	// HTTP Host or in-TTL DNS name of their own) whose destination address
+	// the same host reached by one of these names over the same protocol
+	// and port within VerifiedNameWindow. Entries are exact names or
+	// "*.example.com" (subdomains only, see domain.MatchesSuffix). Such a
+	// rule never matches on address alone, so it covers rotating addresses
+	// without exempting the provider's whole range.
+	DstDomains   []string `json:"dst_domains,omitempty"`
 	SkipBaseline *bool    `json:"skip_baseline,omitempty"` // nil defaults to true (same as YAML exempt_flows)
 	TTLSec       int      `json:"ttl_sec,omitempty"`
 }
@@ -94,6 +104,9 @@ func NormalizeExemption(sp *ExemptionSpec, networkID string) error {
 	if sp.DstCIDRs, err = NormalizeDstCIDRs(sp.DstCIDRs); err != nil {
 		return err
 	}
+	if sp.DstDomains, err = NormalizeDstDomains(sp.DstDomains); err != nil {
+		return err
+	}
 	if len(sp.SrcPorts)+len(sp.DstPorts)+len(sp.SrcPortRanges)+len(sp.DstPortRanges) == 0 {
 		// Same discipline as YAML exempt_flows, but stricter: a DB exemption
 		// must narrow by port; a proto-only rule would blind a whole scope.
@@ -126,6 +139,46 @@ func NormalizeDstCIDRs(raws []string) ([]string, error) {
 		}
 	}
 	store.SortCIDRs(out)
+	return out, nil
+}
+
+// maxDomainsPerExemption bounds dst_domains.
+const maxDomainsPerExemption = 16
+
+// VerifiedNameWindow is how far back a dst_domains exemption looks for a
+// flow from the same host to the same address, protocol and port that
+// carried one of its names (SNI, HTTP Host, or an in-TTL DNS attribution).
+const VerifiedNameWindow = 24 * time.Hour
+
+// NormalizeDstDomains validates and canonicalizes exemption destination
+// names: exact names or "*.name" (subdomains of name). A wildcard over a
+// public suffix ("*.com", "*.co.uk") is rejected. Output is deduplicated
+// and sorted; nil/empty stays empty.
+func NormalizeDstDomains(raws []string) ([]string, error) {
+	if len(raws) > maxDomainsPerExemption {
+		return nil, invalidf("dst_domains: at most %d names", maxDomainsPerExemption)
+	}
+	seen := map[string]bool{}
+	out := make([]string, 0, len(raws))
+	for _, raw := range raws {
+		raw = strings.TrimSpace(raw)
+		wild := strings.HasPrefix(raw, "*.")
+		name, err := domain.Normalize(strings.TrimPrefix(raw, "*."))
+		if err != nil {
+			return nil, invalidf("dst_domains: invalid name %q", raw)
+		}
+		if wild {
+			if ps, _ := publicsuffix.PublicSuffix(name); ps == name {
+				return nil, invalidf("dst_domains: %q covers a whole public suffix", raw)
+			}
+			name = "*." + name
+		}
+		if !seen[name] {
+			seen[name] = true
+			out = append(out, name)
+		}
+	}
+	sort.Strings(out)
 	return out, nil
 }
 
@@ -205,6 +258,7 @@ type CompiledExemption struct {
 	SrcRanges    []config.PortRange
 	DstRanges    []config.PortRange
 	DstPrefixes  []netip.Prefix // empty = any destination IP
+	DstDomains   []string       // non-empty: raw-IP flows with a verified name only (MatchesName)
 	SkipBaseline bool
 }
 
@@ -231,6 +285,9 @@ func CompileRecords(recs []store.FlowExemptionRecord) []CompiledExemption {
 		ce := CompiledExemption{ID: r.ID, NetworkID: r.NetworkID, ScopeType: r.ScopeType, ScopeID: r.ScopeID, Proto: config.NormalizeL4Proto(r.Proto),
 			SrcPorts: r.SrcPorts, DstPorts: r.DstPorts, SkipBaseline: r.SkipBaseline}
 		var err error
+		if ce.DstDomains, err = NormalizeDstDomains(r.DstDomains); err != nil {
+			continue // defensive: a malformed name list must not become match-any-name
+		}
 		if ce.SrcRanges, err = config.ParsePortRanges(r.SrcPortRanges); err != nil {
 			continue // defensive: never widen a malformed row into a match-all
 		}
@@ -264,7 +321,41 @@ func parseStoredPrefixes(raws []string) ([]netip.Prefix, error) {
 // dstIP may be the zero Addr when the destination IP is unknown (e.g. an
 // aggregate domain baseline); an exemption narrowed by DstPrefixes then
 // never matches, so an unknown destination is never silently exempted.
+// A name-scoped exemption (DstDomains) never matches here: the address
+// alone does not prove the name (see NameCandidates / MatchesName).
 func (ce CompiledExemption) Matches(networkID string, host *store.HostRecord, proto string, dstIP netip.Addr, srcPort, dstPort int) bool {
+	if len(ce.DstDomains) > 0 {
+		return false
+	}
+	return ce.matchesFlow(networkID, host, proto, dstIP, srcPort, dstPort)
+}
+
+// MatchesName reports whether name (already normalized) is one of the
+// exemption's destination names.
+func (ce CompiledExemption) MatchesName(name string) bool {
+	for _, p := range ce.DstDomains {
+		if domain.MatchesSuffix(name, p) {
+			return true
+		}
+	}
+	return false
+}
+
+// NameCandidates returns the name-scoped exemptions whose scope, protocol,
+// ports and (optional) prefixes match the flow. The caller must still prove
+// one of their names for the destination with MatchesName.
+func NameCandidates(rules []CompiledExemption, networkID string, host *store.HostRecord, proto string, dstIP netip.Addr, srcPort, dstPort int) []*CompiledExemption {
+	proto = config.NormalizeL4Proto(proto)
+	var out []*CompiledExemption
+	for i := range rules {
+		if len(rules[i].DstDomains) > 0 && rules[i].matchesFlow(networkID, host, proto, dstIP, srcPort, dstPort) {
+			out = append(out, &rules[i])
+		}
+	}
+	return out
+}
+
+func (ce CompiledExemption) matchesFlow(networkID string, host *store.HostRecord, proto string, dstIP netip.Addr, srcPort, dstPort int) bool {
 	if ce.NetworkID != "" && ce.NetworkID != networkID {
 		return false
 	}
