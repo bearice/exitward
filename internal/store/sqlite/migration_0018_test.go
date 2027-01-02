@@ -89,6 +89,20 @@ func TestMigration0017To0018ExemptionDstDomains(t *testing.T) {
 		t.Fatalf("RecentFlowNames = %v, want %s", names, want)
 	}
 
+	// Over 50 repeated flows to a single non-matching SNI must NOT evict an
+	// older matching SNI within the 24h window.
+	for i := 0; i < 60; i++ {
+		insFlow(fmt.Sprintf("busy-%02d", i), "net-a", "srv-1", "162.159.133.234", "tcp", 443,
+			now.Add(-time.Duration(60-i)*time.Second), "busy.example", "", "")
+	}
+	names, err = st.RecentFlowNames(ctx, "net-a", "srv-1", "162.159.133.234", "tcp", 443, now.Add(-24*time.Hour), now)
+	if err != nil {
+		t.Fatalf("RecentFlowNames after busy flows: %v", err)
+	}
+	if want := "busy.example,api.discord.gg,gateway-us-east1-d.discord.gg"; strings.Join(names, ",") != want {
+		t.Fatalf("RecentFlowNames evicted older match: got %v, want %s", names, want)
+	}
+
 	if got := dumpStrings(t, st.writer, `PRAGMA integrity_check`); len(got) != 1 || got[0] != "ok" {
 		t.Fatalf("integrity_check: %v", got)
 	}

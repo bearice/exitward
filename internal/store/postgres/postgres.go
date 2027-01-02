@@ -2268,7 +2268,8 @@ func (s *Store) RecentFlowNames(ctx context.Context, networkID, hostID, dstIP, p
 		WHERE network_id = $1 AND dst_ip = $2 AND host_id = $3 AND l4_proto = $4 AND dst_port = $5
 		  AND started_at >= $6 AND started_at <= $7
 		  AND (sni <> '' OR http_host <> '' OR matched_domain <> '')
-		ORDER BY started_at DESC
+		GROUP BY sni, http_host, matched_domain
+		ORDER BY MAX(started_at) DESC
 		LIMIT 50`, networkID, dstIP, hostID, proto, dstPort, since.UTC(), until.UTC())
 	if err != nil {
 		return nil, err

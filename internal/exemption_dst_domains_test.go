@@ -1,13 +1,17 @@
 package integration_test
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/bearice/exitward/internal/config"
 	"github.com/bearice/exitward/internal/protocol"
+	"github.com/bearice/exitward/internal/store"
 )
 
 func p2SNIFlow(id, src, dst, proto string, srcPort, dstPort int, sni string, start time.Time, durSec int) []protocol.TelemetryEvent {
@@ -129,6 +133,88 @@ func TestExemptionDstDomains(t *testing.T) {
 			e.send(t, p2Flow("dd-apex-raw", "192.0.2.21", "162.159.137.234", "tcp", 40013, 443, at.Add(10*time.Minute), 1))
 			if n := len(e.reviewsFor(t, "ws-1", "162.159.137.234")); n != 1 {
 				t.Fatalf("apex-SNI raw-IP flow: %d reviews, want 1", n)
+			}
+
+			// 9. Explicit IP deny MUST still raise a policy_denied review even
+			//    when a dst_domains exemption matches (both skip_baseline=true
+			//    and skip_baseline=false).
+			for _, skipBase := range []bool{true, false} {
+				hostID := "ws-1"
+				hostIP := "192.0.2.21"
+				dstIP := "162.159.140.234"
+				if !skipBase {
+					hostID = "ws-2"
+					hostIP = "192.0.2.23"
+					dstIP = "162.159.141.234"
+				}
+				code, _, created := e.hc.do("POST", "admin-secret", "/api/v1/exemptions", "", map[string]any{
+					"network_id": "net-p", "scope_type": "host", "scope_id": hostID,
+					"proto": "tcp", "dst_ports": []int{443},
+					"dst_domains":   []string{"*.discord.gg"},
+					"skip_baseline": skipBase,
+					"reason":        "deny regression",
+				})
+				if code != http.StatusCreated {
+					t.Fatalf("skip_baseline=%v create exemption: %d %v", skipBase, code, created)
+				}
+				if err := st.WithPolicyTx(context.Background(), func(tx store.PolicyTx) error {
+					return tx.InsertRule(context.Background(), store.PolicyRuleRecord{
+						ID: store.NewID(), NetworkID: "net-p", ScopeType: "host", ScopeID: hostID,
+						Action: "deny", MatchType: "ip_cidr", Pattern: dstIP + "/32", L4Proto: "tcp", DstPort: 443,
+						CreatedBy: "test", Reason: "explicit deny", Enabled: true, CreatedAt: at, Kind: "permanent",
+					})
+				}); err != nil {
+					t.Fatalf("insert deny rule: %v", err)
+				}
+				e.send(t, p2SNIFlow("deny-sni-"+hostID, hostIP, dstIP, "tcp", 41000, 443, "gateway-us-east1-d.discord.gg", at, 1)...)
+				e.send(t, p2Flow("deny-raw-"+hostID, hostIP, dstIP, "tcp", 41001, 443, at.Add(5*time.Minute), 1))
+				revs := e.reviewsFor(t, hostID, dstIP)
+				if len(revs) != 1 || !slices.Contains(revs[0].TriggerReasons, "policy_denied") {
+					t.Fatalf("skip_baseline=%v explicit deny hidden by dst_domains exemption: revs=%+v", skipBase, revs)
+				}
+			}
+
+			// 10. large_upload MUST still fire on a dst_domains-exempted raw-IP
+			//     flow (both skip_baseline=true and skip_baseline=false), while
+			//     periodic beacon_suspected reconnects stay suppressed.
+			for _, skipBase := range []bool{true, false} {
+				hostID := "ws-1"
+				hostIP := "192.0.2.21"
+				beaconIP := "162.159.142.234"
+				uploadIP := "162.159.143.234"
+				if !skipBase {
+					hostID = "ws-2"
+					hostIP = "192.0.2.23"
+					beaconIP = "162.159.144.234"
+					uploadIP = "162.159.145.234"
+				}
+				code, _, created := e.hc.do("POST", "admin-secret", "/api/v1/exemptions", "", map[string]any{
+					"network_id": "net-p", "scope_type": "host", "scope_id": hostID,
+					"proto": "tcp", "dst_ports": []int{443},
+					"dst_domains":   []string{"*.discord.gg"},
+					"skip_baseline": skipBase,
+					"reason":        "upload and beacon regression",
+				})
+				if code != http.StatusCreated {
+					t.Fatalf("skip_baseline=%v create exemption: %d %v", skipBase, code, created)
+				}
+				// Periodic ~41s raw-IP reconnects (like Discord gateway) stay suppressed.
+				e.send(t, p2SNIFlow("bcn-sni-"+hostID, hostIP, beaconIP, "tcp", 42000, 443, "gateway-us-east1-d.discord.gg", at, 1)...)
+				for i := 1; i <= 5; i++ {
+					e.send(t, p2Flow("bcn-raw-"+hostID+"-"+string(rune('0'+i)), hostIP, beaconIP, "tcp", 42000+i, 443, at.Add(time.Duration(i*41)*time.Second), 0))
+				}
+				if revs := e.reviewsFor(t, hostID, beaconIP); len(revs) != 0 {
+					t.Fatalf("skip_baseline=%v periodic gateway reconnects raised review: %+v", skipBase, revs)
+				}
+				// Large upload (> DefaultLargeUploadBytes) MUST still fire.
+				e.send(t, p2SNIFlow("upl-sni-"+hostID, hostIP, uploadIP, "tcp", 43000, 443, "gateway-us-east1-d.discord.gg", at, 1)...)
+				big := p2Flow("upl-raw-"+hostID, hostIP, uploadIP, "tcp", 43001, 443, at.Add(5*time.Minute), 10)
+				big.Flow.BytesOut = config.DefaultLargeUploadBytes + 1024
+				e.send(t, big)
+				revs := e.reviewsFor(t, hostID, uploadIP)
+				if len(revs) != 1 || !slices.Contains(revs[0].TriggerReasons, "large_upload") {
+					t.Fatalf("skip_baseline=%v large_upload suppressed by dst_domains exemption: revs=%+v", skipBase, revs)
+				}
 			}
 		})
 	}
